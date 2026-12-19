@@ -709,7 +709,7 @@ static std::string LLM_Build_Chat_Body(const std::string& model, const std::stri
 	std::string body;
 	body.reserve(prompt.size() + png.size() * 2 + 512);
 	body += "{\"model\":\"" + LLM_Json_Escape(model) + "\",";
-	body += "\"temperature\":0.1,\"max_tokens\":64,\"stream\":false,";
+	body += "\"temperature\":0.1,\"max_tokens\":512,\"stream\":false,";
 	body += "\"messages\":[";
 	body += "{\"role\":\"system\",\"content\":\"You are a concise military strategy analyst. Follow the output format strictly.\"},";
 	body += "{\"role\":\"user\",\"content\":";
