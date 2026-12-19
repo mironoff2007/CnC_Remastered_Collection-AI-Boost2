@@ -957,6 +957,10 @@ void HouseClass::AI(void)
 		IsStarted = true;
 		IsAlerted = true;
 	}
+	if (!IsHuman && IsBaseBuilding) {
+		// Start / refresh the LM Studio "useNavy" analysis as soon as the game starts.
+		AI_UpdateLLMNavyAnalysis();
+	}
 
 	/*
 	**	Check to see if the house wins.
@@ -9708,8 +9712,15 @@ void HouseClass::AI_UpdateLLMNavyAnalysis(void)
 
 	// Pick up a finished analysis result (written by the worker thread).
 	int decision = LLMStrategy_GetNavyDecision((int)ID);
-	if (decision != LLM_NAVY_UNKNOWN) {
+	if (decision != LLM_NAVY_UNKNOWN && decision != AILLMNavyDecision) {
 		AILLMNavyDecision = decision;
+		const char* decision_name = "unknown";
+		if (decision == LLM_NAVY_USE) decision_name = "use_navy";
+		else if (decision == LLM_NAVY_ONLY) decision_name = "only_navy";
+		else if (decision == LLM_NAVY_GROUND) decision_name = "ground_only";
+		char logbuf[256];
+		sprintf_s(logbuf, sizeof(logbuf), "house %d: picked up useNavy decision = %s (%d)", (int)ID, decision_name, decision);
+		LLMStrategy_Log(logbuf);
 	}
 
 	// Request an initial analysis, then refresh it at a configurable interval.
@@ -9735,9 +9746,6 @@ void HouseClass::AI_CalcDynamics(void)
 	assert(Houses.ID(this) == ID);
 
 	if (!IsHuman) {
-		// Start / poll the LM Studio "useNavy" analysis for this AI house.
-		AI_UpdateLLMNavyAnalysis();
-
 		//Dynamic calculations:
 
 		//Recalculate all enemies and friends stuff:
@@ -9860,6 +9868,7 @@ void HouseClass::AI_CalcDynamics(void)
 
 		// LM Studio (LLM) "useNavy" analysis result overrides the naval/ground war detection.
 		// 0 = use_navy (mixed war), 1 = only_navy (naval + air focus), 2 = ground_only.
+		int old_strategy_mode = AIPersonalStrategyMode;
 		if (Rule.AIUseLLM && AILLMNavyDecision >= 0) {
 			if (AILLMNavyDecision == LLM_NAVY_USE) {
 				AIDetectedNavalWar = true;
@@ -9882,6 +9891,11 @@ void HouseClass::AI_CalcDynamics(void)
 					AIPersonalStrategyMode = 1;
 				}
 			}
+		}
+		if (old_strategy_mode != AIPersonalStrategyMode) {
+			char logbuf[160];
+			sprintf_s(logbuf, sizeof(logbuf), "house %d: useNavy changed AIPersonalStrategyMode %d -> %d", (int)ID, old_strategy_mode, AIPersonalStrategyMode);
+			LLMStrategy_Log(logbuf);
 		}
 
 		if (!AIDetectedNavalWar) {

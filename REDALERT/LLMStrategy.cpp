@@ -47,6 +47,7 @@ void LLMStrategy_Reset(void)
 	}
 	InterlockedExchange(&g_last_water_pct, -1);
 	InterlockedExchange(&g_cooldown_until, 0);
+	LLMStrategy_Log("=== LLMStrategy_Reset: new game/scenario ===");
 }
 
 int LLMStrategy_GetNavyDecision(int house_id)
@@ -70,11 +71,32 @@ int LLMStrategy_GetLastWaterPercent(void)
 
 static void LLM_Debug_Log(bool enabled, const char* text)
 {
-	if (!enabled) return;
+	if (!enabled || text == NULL) return;
+
+	SYSTEMTIME st;
+	GetLocalTime(&st);
+
 	FILE* f = fopen("aiboost-llm.log", "a+");
 	if (f) {
-		fprintf(f, "%s\n", text);
+		fprintf(f, "[%04d-%02d-%02d %02d:%02d:%02d] %s\n",
+			(int)st.wYear, (int)st.wMonth, (int)st.wDay,
+			(int)st.wHour, (int)st.wMinute, (int)st.wSecond, text);
 		fclose(f);
+	}
+}
+
+void LLMStrategy_Log(const char* text)
+{
+	LLM_Debug_Log(Rule.AILLMDebug, text);
+}
+
+static const char* LLM_Navy_Decision_Name(int decision)
+{
+	switch (decision) {
+		case LLM_NAVY_USE:		return "use_navy";
+		case LLM_NAVY_ONLY:		return "only_navy";
+		case LLM_NAVY_GROUND:	return "ground_only";
+		default:				return "unknown";
 	}
 }
 
@@ -731,11 +753,21 @@ static unsigned __stdcall LLM_Navy_Thread_Proc(void* param)
 	LLM_Navy_Request* req = (LLM_Navy_Request*)param;
 	int decision = LLM_NAVY_UNKNOWN;
 	bool success = false;
+	DWORD started = GetTickCount();
+
+	if (req->debug && !req->png.empty()) {
+		FILE* pf = fopen("aiboost-llm-map.png", "wb");
+		if (pf) {
+			fwrite(&req->png[0], 1, req->png.size(), pf);
+			fclose(pf);
+		}
+	}
 
 	std::string body = LLM_Build_Chat_Body(req->model, req->prompt, req->png, req->png.size() > 0);
 	std::string response;
 	std::string error;
 	bool http_ok = LLM_Http_Post(req->endpoint, req->api_key, body, req->timeout_ms, response, error);
+	DWORD elapsed = GetTickCount() - started;
 
 	std::string content;
 	if (http_ok) {
@@ -746,17 +778,32 @@ static unsigned __stdcall LLM_Navy_Thread_Proc(void* param)
 	}
 
 	if (req->debug) {
-		std::string log = "----- useNavy request -----\n";
+		std::string log = "----- useNavy response -----\n";
 		log += "house: " + LLM_Num_To_String((long)req->house_id);
-		log += " generation: " + LLM_Num_To_String((long)req->generation) + "\n";
-		log += "endpoint: " + req->endpoint + "\n";
-		log += "model: " + req->model + "\n";
-		log += "prompt:\n" + req->prompt + "\n";
+		log += " generation: " + LLM_Num_To_String((long)req->generation);
+		log += " elapsed_ms: " + LLM_Num_To_String((long)elapsed) + "\n";
+		log += "http_ok: ";
+		log += (http_ok ? "yes" : "no");
+		log += " request_body_bytes: " + LLM_Num_To_String((long)body.size()) + "\n";
 		if (!error.empty()) log += "http error: " + error + "\n";
-		if (!content.empty()) log += "assistant content: " + content + "\n";
-		if (!http_ok) log += "raw response: " + response.substr(0, 2000) + "\n";
-		log += "decision: " + LLM_Num_To_String((long)decision) + (success ? " (ok)" : " (failed)") + "\n";
-		LLM_Debug_Log(req->debug, log.c_str());
+		log += "assistant content: ";
+		log += content.empty() ? "(empty)" : content;
+		log += "\n";
+		log += "decision: " + LLM_Num_To_String((long)decision);
+		log += " (" + std::string(LLM_Navy_Decision_Name(decision)) + ")";
+		log += success ? " [ok]" : " [failed]";
+		log += "\n";
+		if (!response.empty()) {
+			FILE* rf = fopen("aiboost-llm-response.json", "wb");
+			if (rf) {
+				fwrite(response.data(), 1, response.size(), rf);
+				fclose(rf);
+			}
+			log += "raw_response_bytes: " + LLM_Num_To_String((long)response.size());
+			log += " (saved to aiboost-llm-response.json)\n";
+			log += "raw_response:\n" + response.substr(0, 16384) + "\n";
+		}
+		LLM_Debug_Log(true, log.c_str());
 	}
 
 	LONG current_gen = InterlockedCompareExchange(&g_generation, 0, 0);
@@ -800,6 +847,7 @@ bool LLMStrategy_RequestNavyAnalysis(int house_id, int faction_is_soviet)
 	int map_w = 0;
 	int map_h = 0;
 	if (!LLM_Build_Map_Png(png, water_pct, tib_pct, map_w, map_h)) {
+		LLM_Debug_Log(Rule.AILLMDebug, "useNavy request aborted: failed to render map PNG");
 		InterlockedExchange(&g_busy, 0);
 		return false;
 	}
@@ -816,8 +864,29 @@ bool LLMStrategy_RequestNavyAnalysis(int house_id, int faction_is_soviet)
 	req->timeout_ms = Rule.AILLMTimeoutMs;
 	req->debug = Rule.AILLMDebug;
 
+	bool image_sent = Rule.AILLMSendMapImage && !req->png.empty();
 	if (!Rule.AILLMSendMapImage) {
 		req->png.clear();
+	}
+
+	if (Rule.AILLMDebug) {
+		std::string log;
+		log += "=== useNavy analysis request ===\n";
+		log += "house: " + LLM_Num_To_String((long)house_id);
+		log += " faction: ";
+		log += (faction_is_soviet ? "ussr" : "allies");
+		log += "\nmap: " + LLM_Num_To_String((long)map_w);
+		log += "x" + LLM_Num_To_String((long)map_h);
+		log += " cells, water " + LLM_Num_To_String((long)water_pct);
+		log += "%, ore/tiberium " + LLM_Num_To_String((long)tib_pct) + "%\n";
+		log += "image_sent: ";
+		log += (image_sent ? "yes" : "no");
+		log += ", png_bytes: " + LLM_Num_To_String((long)req->png.size()) + "\n";
+		log += "endpoint: " + req->endpoint + "\n";
+		log += "model: " + req->model + "\n";
+		log += "timeout_ms: " + LLM_Num_To_String((long)req->timeout_ms) + "\n";
+		log += "prompt:\n" + req->prompt;
+		LLM_Debug_Log(true, log.c_str());
 	}
 
 	unsigned thread_id = 0;
@@ -825,6 +894,7 @@ bool LLMStrategy_RequestNavyAnalysis(int house_id, int faction_is_soviet)
 	if (h == 0) {
 		delete req;
 		InterlockedExchange(&g_busy, 0);
+		LLM_Debug_Log(Rule.AILLMDebug, "useNavy request aborted: failed to create worker thread");
 		return false;
 	}
 	CloseHandle((HANDLE)h);

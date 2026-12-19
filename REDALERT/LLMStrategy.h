@@ -38,4 +38,7 @@ int LLMStrategy_GetNavyDecision(int house_id);
 // Water percentage of the last rendered map (0..100), or -1.
 int LLMStrategy_GetLastWaterPercent(void);
 
+// Appends a message to aiboost-llm.log when AILLMDebug is enabled.
+void LLMStrategy_Log(const char* text);
+
 #endif
