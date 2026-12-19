@@ -492,6 +492,11 @@ class HouseClass {
 		bool IncreaseLimitDone = false;
 		int IncreaseLimit = 1;
 		int AIPersonalStrategyMode = 0;
+		// LM Studio (LLM) strategy analysis result for this house
+		int AILLMNavyDecision = -1;
+		bool AILLMNavyRequested = false;
+		unsigned long AILLMNavyLastRequestTick = 0;
+		void AI_UpdateLLMNavyAnalysis(void);
 		void DoMyDebugStuff(void);
 
 		//Used for MCV base expansion:

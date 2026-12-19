@@ -396,6 +396,9 @@
     <ClCompile Include="LCWUNCMP.CPP">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="LLMStrategy.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="LINK.CPP">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -1236,6 +1239,9 @@
       <Filter>Source Files</Filter>
     </ClInclude>
     <ClInclude Include="LINT.H">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="LLMStrategy.h">
       <Filter>Source Files</Filter>
     </ClInclude>
     <ClInclude Include="LIST.H">

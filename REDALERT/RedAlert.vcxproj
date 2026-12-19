@@ -225,6 +225,7 @@
     <ClCompile Include="LCWPIPE.CPP" />
     <ClCompile Include="LCWSTRAW.CPP" />
     <ClCompile Include="LCWUNCMP.CPP" />
+    <ClCompile Include="LLMStrategy.cpp" />
     <ClCompile Include="LINK.CPP" />
     <ClCompile Include="LIST.CPP" />
     <ClCompile Include="LOADDLG.CPP" />
@@ -507,6 +508,7 @@
     <ClInclude Include="LED.H" />
     <ClInclude Include="LINK.H" />
     <ClInclude Include="LINT.H" />
+    <ClInclude Include="LLMStrategy.h" />
     <ClInclude Include="LIST.H" />
     <ClInclude Include="LISTNODE.H" />
     <ClInclude Include="LOADDLG.H" />

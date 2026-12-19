@@ -553,6 +553,16 @@ bool RulesClass::General(CCINIClass & ini)
 		AIMoreStartingCash = ini.Get_Int(MOREQOL, "AIMoreStartingCash", 0);
 		AIMoreStartingUnits = ini.Get_Int(MOREQOL, "AIMoreStartingUnits", 0);
 		AIStrategyMode = ini.Get_Int(MOREQOL, "AIStrategyMode", 1); // default no random strategy (in case .ini file not found or corrupt)
+		AIUseLLM = ini.Get_Bool(MOREQOL, "AIUseLLM", false);
+		AILLMDebug = ini.Get_Bool(MOREQOL, "AILLMDebug", false);
+		AILLMSendMapImage = ini.Get_Bool(MOREQOL, "AILLMSendMapImage", true);
+		AILLMApplyStrategy = ini.Get_Bool(MOREQOL, "AILLMApplyStrategy", true);
+		AILLMTimeoutMs = ini.Get_Int(MOREQOL, "AILLMTimeoutMs", 60000);
+		AILLMNavyAnalysisInterval = ini.Get_Int(MOREQOL, "AILLMNavyAnalysisInterval", 120);
+		AILLMOnlyNavyMinWaterPercent = ini.Get_Int(MOREQOL, "AILLMOnlyNavyMinWaterPercent", 10);
+		ini.Get_String(MOREQOL, "AILLMEndpoint", "http://localhost:1234/v1/chat/completions", AILLMEndpoint, sizeof(AILLMEndpoint));
+		ini.Get_String(MOREQOL, "AILLMModel", "local-model", AILLMModel, sizeof(AILLMModel));
+		ini.Get_String(MOREQOL, "AILLMApiKey", "lm-studio", AILLMApiKey, sizeof(AILLMApiKey));
 		//AIBOostIQLevelMCVFallback = ini.Get_Int(MOREQOL, "AIBOostIQLevelMCVFallback", 2);
 		AIAttackInterval = ini.Get_Int(MOREQOL, "AIAttackInterval", 5);
 		AIAttackFirstTime = ini.Get_Int(MOREQOL, "AIAttackFirstTime", 5);

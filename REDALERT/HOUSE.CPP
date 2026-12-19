@@ -132,6 +132,7 @@
 
 #include	"function.h"
 #include	"vortex.h"
+#include	"LLMStrategy.h"
 
 //#include "WolDebug.h"
 
@@ -912,6 +913,8 @@ void HouseClass::Init(void)
 	for (HousesType index = HOUSE_FIRST; index < HOUSE_COUNT; index++) {
 		HouseTriggers[index].Clear();
 	}
+
+	LLMStrategy_Reset();
 }
 
 // Object selection list is switched with player context for GlyphX. ST - 8/7/2019 10:11AM
@@ -9695,11 +9698,46 @@ void HouseClass::Free_Unit_Trackers(void)
 }
 
 
+void HouseClass::AI_UpdateLLMNavyAnalysis(void)
+{
+	assert(Houses.ID(this) == ID);
+
+	if (!Rule.AIUseLLM) {
+		return;
+	}
+
+	// Pick up a finished analysis result (written by the worker thread).
+	int decision = LLMStrategy_GetNavyDecision((int)ID);
+	if (decision != LLM_NAVY_UNKNOWN) {
+		AILLMNavyDecision = decision;
+	}
+
+	// Request an initial analysis, then refresh it at a configurable interval.
+	unsigned long now = (unsigned long)GetTickCount();
+	int interval_seconds = Rule.AILLMNavyAnalysisInterval;
+	if (interval_seconds <= 0) {
+		interval_seconds = 60;
+	}
+	unsigned long interval = (unsigned long)interval_seconds * 1000UL;
+	if (AILLMNavyRequested && (now - AILLMNavyLastRequestTick) < interval) {
+		return;
+	}
+
+	int faction_is_soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD) ? 1 : 0;
+	if (LLMStrategy_RequestNavyAnalysis((int)ID, faction_is_soviet)) {
+		AILLMNavyRequested = true;
+		AILLMNavyLastRequestTick = now;
+	}
+}
+
 void HouseClass::AI_CalcDynamics(void)
 {
 	assert(Houses.ID(this) == ID);
 
 	if (!IsHuman) {
+		// Start / poll the LM Studio "useNavy" analysis for this AI house.
+		AI_UpdateLLMNavyAnalysis();
+
 		//Dynamic calculations:
 
 		//Recalculate all enemies and friends stuff:
@@ -9818,6 +9856,32 @@ void HouseClass::AI_CalcDynamics(void)
 		// Force to naval war ? (dynamic with naval=2, naval rush= 3)
 		if (AIPersonalStrategyMode == 2 || AIPersonalStrategyMode == 3) {
 			AIDetectedNavalWar = true;
+		}
+
+		// LM Studio (LLM) "useNavy" analysis result overrides the naval/ground war detection.
+		// 0 = use_navy (mixed war), 1 = only_navy (naval + air focus), 2 = ground_only.
+		if (Rule.AIUseLLM && AILLMNavyDecision >= 0) {
+			if (AILLMNavyDecision == LLM_NAVY_USE) {
+				AIDetectedNavalWar = true;
+				AIDetectHumanGroundWar = true;
+			}
+			else if (AILLMNavyDecision == LLM_NAVY_ONLY) {
+				AIDetectedNavalWar = true;
+				AIDetectHumanGroundWar = false;
+				if (Rule.AILLMApplyStrategy && Rule.AIStrategyMode == 0
+					&& (AIPersonalStrategyMode == 1 || AIPersonalStrategyMode == 2)
+					&& LLMStrategy_GetLastWaterPercent() >= Rule.AILLMOnlyNavyMinWaterPercent) {
+					AIPersonalStrategyMode = 3; // Naval rush. Only when the map actually has water.
+				}
+			}
+			else if (AILLMNavyDecision == LLM_NAVY_GROUND) {
+				AIDetectedNavalWar = false;
+				AIDetectHumanGroundWar = true;
+				if (Rule.AILLMApplyStrategy && Rule.AIStrategyMode == 0
+					&& (AIPersonalStrategyMode == 2 || AIPersonalStrategyMode == 3)) {
+					AIPersonalStrategyMode = 1;
+				}
+			}
 		}
 
 		if (!AIDetectedNavalWar) {
@@ -10239,6 +10303,7 @@ void HouseClass::DoMyDebugStuff(void) {
 
 				//Personal limits:
 				fprintf(MyFile, "AIPersonalStrategyMode: %d\n", (int)AIPersonalStrategyMode); // %d for decimal
+				fprintf(MyFile, "AILLMNavyDecision: %d (0=use_navy, 1=only_navy, 2=ground_only, -1=none)\n", (int)AILLMNavyDecision); // %d for decimal
 				fprintf(MyFile, "AIPersonal AIDogKennelLimit: %d\n", (int)AIDogKennelLimit); // %d for decimal
 				fprintf(MyFile, "AIPersonal AIBarracksLimit: %d\n", (int)AIBarracksLimit); // %d for decimal
 				fprintf(MyFile, "AIPersonal AIWarFactoryLimit: %d\n", (int)AIWarFactoryLimit); // %d for decimal

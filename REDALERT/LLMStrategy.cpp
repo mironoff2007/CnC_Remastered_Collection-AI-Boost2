@@ -1,0 +1,838 @@
+/*
+**	LM Studio strategy analysis integration for AI-Boost.
+**
+**	Sends a text prompt + rendered map PNG to a local LM Studio server
+**	(OpenAI compatible /v1/chat/completions endpoint) and parses the
+**	returned strategy decision.
+**
+**	Network work happens on a background Win32 thread so the game loop
+**	never blocks. Only the game thread touches Map / Rule / House data.
+*/
+
+#include "function.h"
+#include "LLMStrategy.h"
+
+#include <winsock.h>
+#include <process.h>
+#include <string>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// Module state (shared between game thread and worker thread)
+// ---------------------------------------------------------------------------
+
+static volatile LONG g_busy = 0;
+static volatile LONG g_generation = 0;
+static volatile LONG g_decisions[HOUSE_COUNT];
+static volatile LONG g_last_water_pct = -1;
+static volatile LONG g_cooldown_until = 0;
+static bool g_state_initialized = false;
+
+static void Ensure_State_Initialized(void)
+{
+	if (!g_state_initialized) {
+		for (int i = 0; i < HOUSE_COUNT; i++) {
+			InterlockedExchange(&g_decisions[i], (LONG)LLM_NAVY_UNKNOWN);
+		}
+		g_state_initialized = true;
+	}
+}
+
+void LLMStrategy_Reset(void)
+{
+	Ensure_State_Initialized();
+	InterlockedIncrement(&g_generation);
+	for (int i = 0; i < HOUSE_COUNT; i++) {
+		InterlockedExchange(&g_decisions[i], (LONG)LLM_NAVY_UNKNOWN);
+	}
+	InterlockedExchange(&g_last_water_pct, -1);
+	InterlockedExchange(&g_cooldown_until, 0);
+}
+
+int LLMStrategy_GetNavyDecision(int house_id)
+{
+	if (house_id < 0 || house_id >= HOUSE_COUNT) {
+		return LLM_NAVY_UNKNOWN;
+	}
+	Ensure_State_Initialized();
+	return (int)InterlockedCompareExchange(&g_decisions[house_id], 0, 0);
+}
+
+int LLMStrategy_GetLastWaterPercent(void)
+{
+	Ensure_State_Initialized();
+	return (int)InterlockedCompareExchange(&g_last_water_pct, 0, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+static void LLM_Debug_Log(bool enabled, const char* text)
+{
+	if (!enabled) return;
+	FILE* f = fopen("aiboost-llm.log", "a+");
+	if (f) {
+		fprintf(f, "%s\n", text);
+		fclose(f);
+	}
+}
+
+static std::string LLM_Num_To_String(long value)
+{
+	char buf[32];
+	sprintf_s(buf, sizeof(buf), "%ld", value);
+	return std::string(buf);
+}
+
+static std::string LLM_Json_Escape(const std::string& in)
+{
+	std::string out;
+	out.reserve(in.size() + 16);
+	for (size_t i = 0; i < in.size(); i++) {
+		unsigned char c = (unsigned char)in[i];
+		if (c == '"') {
+			out += "\\\"";
+		} else if (c == '\\') {
+			out += "\\\\";
+		} else if (c == '\n') {
+			out += "\\n";
+		} else if (c == '\r') {
+			out += "\\r";
+		} else if (c == '\t') {
+			out += "\\t";
+		} else if (c < 0x20) {
+			char buf[8];
+			sprintf_s(buf, sizeof(buf), "\\u%04x", (unsigned int)c);
+			out += buf;
+		} else {
+			out += (char)c;
+		}
+	}
+	return out;
+}
+
+static std::string LLM_Base64_Encode(const unsigned char* data, size_t len)
+{
+	static const char* table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	std::string out;
+	out.reserve(((len + 2) / 3) * 4);
+	size_t i = 0;
+	while (i + 3 <= len) {
+		unsigned int n = ((unsigned int)data[i] << 16) | ((unsigned int)data[i + 1] << 8) | (unsigned int)data[i + 2];
+		out += table[(n >> 18) & 63];
+		out += table[(n >> 12) & 63];
+		out += table[(n >> 6) & 63];
+		out += table[n & 63];
+		i += 3;
+	}
+	size_t rem = len - i;
+	if (rem == 1) {
+		unsigned int n = (unsigned int)data[i] << 16;
+		out += table[(n >> 18) & 63];
+		out += table[(n >> 12) & 63];
+		out += "==";
+	} else if (rem == 2) {
+		unsigned int n = ((unsigned int)data[i] << 16) | ((unsigned int)data[i + 1] << 8);
+		out += table[(n >> 18) & 63];
+		out += table[(n >> 12) & 63];
+		out += table[(n >> 6) & 63];
+		out += '=';
+	}
+	return out;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal PNG writer (uncompressed deflate blocks)
+// ---------------------------------------------------------------------------
+
+static unsigned long LLM_Crc32(unsigned long crc, const unsigned char* data, size_t len)
+{
+	crc ^= 0xFFFFFFFFUL;
+	for (size_t i = 0; i < len; i++) {
+		crc ^= (unsigned long)data[i];
+		for (int k = 0; k < 8; k++) {
+			if (crc & 1UL) {
+				crc = (crc >> 1) ^ 0xEDB88320UL;
+			} else {
+				crc = (crc >> 1);
+			}
+		}
+	}
+	return crc ^ 0xFFFFFFFFUL;
+}
+
+static unsigned long LLM_Adler32(const unsigned char* data, size_t len)
+{
+	unsigned long a = 1;
+	unsigned long b = 0;
+	for (size_t i = 0; i < len; i++) {
+		a = (a + (unsigned long)data[i]) % 65521UL;
+		b = (b + a) % 65521UL;
+	}
+	return (b << 16) | a;
+}
+
+static void LLM_Put_BE32(std::vector<unsigned char>& out, unsigned long value)
+{
+	out.push_back((unsigned char)((value >> 24) & 0xFF));
+	out.push_back((unsigned char)((value >> 16) & 0xFF));
+	out.push_back((unsigned char)((value >> 8) & 0xFF));
+	out.push_back((unsigned char)(value & 0xFF));
+}
+
+static void LLM_Png_Chunk(std::vector<unsigned char>& out, const char type[4], const std::vector<unsigned char>& data)
+{
+	LLM_Put_BE32(out, (unsigned long)data.size());
+	size_t start = out.size();
+	out.insert(out.end(), type, type + 4);
+	out.insert(out.end(), data.begin(), data.end());
+	unsigned long crc = LLM_Crc32(0, &out[start], 4 + data.size());
+	LLM_Put_BE32(out, crc);
+}
+
+static bool LLM_Encode_Png(int width, int height, const std::vector<unsigned char>& rgb, std::vector<unsigned char>& png)
+{
+	if (width <= 0 || height <= 0) return false;
+	if (rgb.size() < (size_t)width * (size_t)height * 3) return false;
+
+	// Raw scanlines: filter byte (0) + RGB data.
+	std::vector<unsigned char> raw;
+	raw.reserve((size_t)height * ((size_t)width * 3 + 1));
+	for (int y = 0; y < height; y++) {
+		raw.push_back(0);
+		size_t row = (size_t)y * (size_t)width * 3;
+		raw.insert(raw.end(), rgb.begin() + row, rgb.begin() + row + (size_t)width * 3);
+	}
+
+	// Zlib stream with stored (uncompressed) deflate blocks.
+	std::vector<unsigned char> z;
+	z.reserve(raw.size() + 64);
+	z.push_back(0x78);
+	z.push_back(0x01);
+	size_t pos = 0;
+	while (pos < raw.size()) {
+		size_t chunk = raw.size() - pos;
+		if (chunk > 65535) chunk = 65535;
+		bool final_block = (pos + chunk >= raw.size());
+		z.push_back(final_block ? 0x01 : 0x00);
+		z.push_back((unsigned char)(chunk & 0xFF));
+		z.push_back((unsigned char)((chunk >> 8) & 0xFF));
+		unsigned short nlen = (unsigned short)(~chunk);
+		z.push_back((unsigned char)(nlen & 0xFF));
+		z.push_back((unsigned char)((nlen >> 8) & 0xFF));
+		z.insert(z.end(), raw.begin() + pos, raw.begin() + pos + chunk);
+		pos += chunk;
+	}
+	LLM_Put_BE32(z, LLM_Adler32(raw.data(), raw.size()));
+
+	png.clear();
+	static const unsigned char signature[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+	png.insert(png.end(), signature, signature + 8);
+
+	std::vector<unsigned char> ihdr;
+	LLM_Put_BE32(ihdr, (unsigned long)width);
+	LLM_Put_BE32(ihdr, (unsigned long)height);
+	ihdr.push_back(8); // bit depth
+	ihdr.push_back(2); // color type: truecolor RGB
+	ihdr.push_back(0); // compression
+	ihdr.push_back(0); // filter
+	ihdr.push_back(0); // interlace
+	LLM_Png_Chunk(png, "IHDR", ihdr);
+	LLM_Png_Chunk(png, "IDAT", z);
+	std::vector<unsigned char> empty;
+	LLM_Png_Chunk(png, "IEND", empty);
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Map rendering: build a small top-down PNG from the game map cells
+// ---------------------------------------------------------------------------
+
+static bool LLM_Build_Map_Png(std::vector<unsigned char>& png, int& water_pct, int& tib_pct, int& out_w, int& out_h)
+{
+	int cells_w = Map.MapCellWidth;
+	int cells_h = Map.MapCellHeight;
+	int off_x = Map.MapCellX;
+	int off_y = Map.MapCellY;
+
+	if (cells_w <= 0 || cells_h <= 0) {
+		cells_w = MAP_CELL_W;
+		cells_h = MAP_CELL_H;
+		off_x = 0;
+		off_y = 0;
+	}
+	if (off_x < 0) off_x = 0;
+	if (off_y < 0) off_y = 0;
+	if (cells_w > MAP_CELL_W - off_x) cells_w = MAP_CELL_W - off_x;
+	if (cells_h > MAP_CELL_H - off_y) cells_h = MAP_CELL_H - off_y;
+	if (cells_w <= 0 || cells_h <= 0) return false;
+
+	int max_dim = (cells_w > cells_h) ? cells_w : cells_h;
+	int scale = 256 / max_dim;
+	if (scale < 1) scale = 1;
+	if (scale > 4) scale = 4;
+
+	out_w = cells_w * scale;
+	out_h = cells_h * scale;
+
+	std::vector<unsigned char> rgb((size_t)out_w * (size_t)out_h * 3, 0);
+
+	long water_count = 0;
+	long tib_count = 0;
+	long total_count = (long)cells_w * (long)cells_h;
+
+	for (int y = 0; y < cells_h; y++) {
+		for (int x = 0; x < cells_w; x++) {
+			CELL cell = XY_Cell(off_x + x, off_y + y);
+			LandType land = Map[cell].Land_Type();
+
+			unsigned char r = 40, g = 40, b = 40;
+			switch (land) {
+				case LAND_CLEAR:	r = 60;  g = 150; b = 60;  break;
+				case LAND_ROAD:		r = 150; g = 150; b = 150; break;
+				case LAND_WATER:	r = 30;  g = 90;  b = 210; break;
+				case LAND_ROCK:		r = 90;  g = 90;  b = 90;  break;
+				case LAND_WALL:		r = 190; g = 190; b = 190; break;
+				case LAND_TIBERIUM:	r = 235; g = 205; b = 40;  break;
+				case LAND_BEACH:	r = 225; g = 210; b = 150; break;
+				case LAND_ROUGH:	r = 130; g = 105; b = 70;  break;
+				case LAND_RIVER:	r = 20;  g = 60;  b = 150; break;
+				default:			r = 40;  g = 40;  b = 40;  break;
+			}
+
+			if (land == LAND_WATER || land == LAND_RIVER) water_count++;
+			if (land == LAND_TIBERIUM) tib_count++;
+
+			for (int sy = 0; sy < scale; sy++) {
+				int py = y * scale + sy;
+				for (int sx = 0; sx < scale; sx++) {
+					int px = x * scale + sx;
+					size_t idx = ((size_t)py * (size_t)out_w + (size_t)px) * 3;
+					rgb[idx] = r;
+					rgb[idx + 1] = g;
+					rgb[idx + 2] = b;
+				}
+			}
+		}
+	}
+
+	water_pct = (int)((water_count * 100) / total_count);
+	tib_pct = (int)((tib_count * 100) / total_count);
+	return LLM_Encode_Png(out_w, out_h, rgb, png);
+}
+
+// ---------------------------------------------------------------------------
+// Prompt building
+// ---------------------------------------------------------------------------
+
+static std::string LLM_Build_Navy_Prompt(int faction_is_soviet, int map_w, int map_h, int water_pct, int tib_pct, bool send_image)
+{
+	std::string p;
+	p += "You are an expert strategy analyst for Command & Conquer: Red Alert (Remastered).\n";
+	p += "Faction: ";
+	p += (faction_is_soviet ? "ussr" : "allies");
+	p += "\n";
+	if (send_image) {
+		p += "The attached image is a top-down map of the battlefield.\n";
+		p += "Legend: blue = water, green = land, yellow = ore/tiberium, gray = rock, tan = beach, dark = impassable.\n";
+	}
+	p += "Task (useNavy): analyze the prospects of naval warfare on this map for the ";
+	p += (faction_is_soviet ? "ussr" : "allies");
+	p += " faction.\n";
+	p += "Map data: ";
+	p += LLM_Num_To_String((long)map_w);
+	p += "x";
+	p += LLM_Num_To_String((long)map_h);
+	p += " cells; water ";
+	p += LLM_Num_To_String((long)water_pct);
+	p += "%; ore/tiberium ";
+	p += LLM_Num_To_String((long)tib_pct);
+	p += "%.\n";
+	p += "Consider: total and connected water area, islands, chokepoints, whether enemy bases can be reached by sea, safe shipyard/sub-pen locations, and whether ground-only play is sufficient.\n";
+	p += "Return ONLY one of these exact tokens (enum useNavy):\n";
+	p += "- use_navy: a navy is useful alongside ground forces (mixed approach)\n";
+	p += "- only_navy: naval warfare is the main or only viable way to win (islands, separated bases)\n";
+	p += "- ground_only: water is absent or irrelevant; do not build a navy\n";
+	p += "Answer with the token only, no explanation.";
+	return p;
+}
+
+static int LLM_Parse_Navy_Decision(const std::string& text)
+{
+	std::string low;
+	low.reserve(text.size());
+	for (size_t i = 0; i < text.size(); i++) {
+		char c = text[i];
+		if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+		low += c;
+	}
+
+	const char* tokens[3] = { "use_navy", "only_navy", "ground_only" };
+	const int values[3] = { LLM_NAVY_USE, LLM_NAVY_ONLY, LLM_NAVY_GROUND };
+	const char* alt[3] = { "use navy", "only navy", "ground only" };
+
+	int result = LLM_NAVY_UNKNOWN;
+	size_t best = (size_t)-1;
+	for (int i = 0; i < 3; i++) {
+		size_t pos = low.find(tokens[i]);
+		if (pos != std::string::npos && pos < best) {
+			best = pos;
+			result = values[i];
+		}
+	}
+	if (result == LLM_NAVY_UNKNOWN) {
+		for (int i = 0; i < 3; i++) {
+			size_t pos = low.find(alt[i]);
+			if (pos != std::string::npos && pos < best) {
+				best = pos;
+				result = values[i];
+			}
+		}
+	}
+	return result;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal HTTP/1.1 client over Winsock (plain HTTP, local network only)
+// ---------------------------------------------------------------------------
+
+struct LLM_Parsed_Url {
+	std::string host;
+	int port;
+	std::string path;
+};
+
+static bool LLM_Parse_Url(const std::string& url, LLM_Parsed_Url& out)
+{
+	const std::string prefix = "http://";
+	if (url.size() <= prefix.size() || url.compare(0, prefix.size(), prefix) != 0) {
+		return false;
+	}
+	size_t start = prefix.size();
+	size_t slash = url.find('/', start);
+	std::string hostport = (slash == std::string::npos) ? url.substr(start) : url.substr(start, slash - start);
+	out.path = (slash == std::string::npos) ? "/" : url.substr(slash);
+	out.port = 80;
+	size_t colon = hostport.rfind(':');
+	if (colon != std::string::npos) {
+		out.host = hostport.substr(0, colon);
+		int port = 0;
+		for (size_t i = colon + 1; i < hostport.size(); i++) {
+			char c = hostport[i];
+			if (c < '0' || c > '9') return false;
+			port = port * 10 + (c - '0');
+			if (port > 65535) return false;
+		}
+		if (port > 0) out.port = port;
+	} else {
+		out.host = hostport;
+	}
+	return !out.host.empty();
+}
+
+static bool LLM_Resolve_Host(const std::string& host, unsigned long& addr)
+{
+	unsigned long a = inet_addr(host.c_str());
+	if (a != INADDR_NONE) {
+		addr = a;
+		return true;
+	}
+	struct hostent* he = gethostbyname(host.c_str());
+	if (he == NULL || he->h_addr_list[0] == NULL) {
+		return false;
+	}
+	memcpy(&addr, he->h_addr_list[0], 4);
+	return true;
+}
+
+static std::string LLM_Decode_Chunked(const std::string& data)
+{
+	std::string out;
+	size_t pos = 0;
+	while (pos < data.size()) {
+		size_t line_end = data.find("\r\n", pos);
+		if (line_end == std::string::npos) break;
+		size_t semi = data.find(';', pos);
+		if (semi == std::string::npos || semi > line_end) semi = line_end;
+		unsigned long chunk_len = 0;
+		bool valid = true;
+		for (size_t i = pos; i < semi; i++) {
+			char c = data[i];
+			int v = -1;
+			if (c >= '0' && c <= '9') v = c - '0';
+			else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+			else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+			else if (c == ' ' || c == '\t') continue;
+			else { valid = false; break; }
+			chunk_len = chunk_len * 16 + (unsigned long)v;
+		}
+		if (!valid || chunk_len == 0) break;
+		pos = line_end + 2;
+		if (pos + chunk_len > data.size()) {
+			out.append(data, pos, data.size() - pos);
+			break;
+		}
+		out.append(data, pos, (size_t)chunk_len);
+		pos += (size_t)chunk_len;
+		if (pos + 2 <= data.size() && data[pos] == '\r' && data[pos + 1] == '\n') {
+			pos += 2;
+		}
+	}
+	return out;
+}
+
+static bool LLM_Http_Post(const std::string& endpoint, const std::string& api_key, const std::string& body, int timeout_ms, std::string& response, std::string& error)
+{
+	response.clear();
+	error.clear();
+
+	LLM_Parsed_Url url;
+	if (!LLM_Parse_Url(endpoint, url)) {
+		error = "unsupported or invalid endpoint URL (only http://host:port/path is supported)";
+		return false;
+	}
+
+	WSADATA wsa;
+	if (WSAStartup(MAKEWORD(1, 1), &wsa) != 0) {
+		error = "WSAStartup failed";
+		return false;
+	}
+
+	unsigned long ip = 0;
+	if (!LLM_Resolve_Host(url.host, ip)) {
+		error = "could not resolve host";
+		WSACleanup();
+		return false;
+	}
+
+	SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (sock == INVALID_SOCKET) {
+		error = "socket() failed";
+		WSACleanup();
+		return false;
+	}
+
+	DWORD timeout = (timeout_ms > 0) ? (DWORD)timeout_ms : 60000UL;
+	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+	setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
+
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons((u_short)url.port);
+	sa.sin_addr.s_addr = ip;
+
+	if (connect(sock, (struct sockaddr*)&sa, sizeof(sa)) == SOCKET_ERROR) {
+		error = "connect() failed (is LM Studio server running?)";
+		closesocket(sock);
+		WSACleanup();
+		return false;
+	}
+
+	std::string request;
+	request += "POST " + url.path + " HTTP/1.1\r\n";
+	request += "Host: " + url.host + ":" + LLM_Num_To_String((long)url.port) + "\r\n";
+	request += "Content-Type: application/json\r\n";
+	request += "Accept: application/json\r\n";
+	if (!api_key.empty()) {
+		request += "Authorization: Bearer " + api_key + "\r\n";
+	}
+	request += "Content-Length: " + LLM_Num_To_String((long)body.size()) + "\r\n";
+	request += "Connection: close\r\n\r\n";
+	request += body;
+
+	size_t sent_total = 0;
+	while (sent_total < request.size()) {
+		int sent = send(sock, request.c_str() + sent_total, (int)(request.size() - sent_total), 0);
+		if (sent <= 0) {
+			error = "send() failed";
+			closesocket(sock);
+			WSACleanup();
+			return false;
+		}
+		sent_total += (size_t)sent;
+	}
+
+	std::string raw;
+	char buffer[8192];
+	bool read_error = false;
+	while (true) {
+		int received = recv(sock, buffer, (int)sizeof(buffer), 0);
+		if (received > 0) {
+			raw.append(buffer, (size_t)received);
+			if (raw.size() > 8 * 1024 * 1024) break;
+		} else if (received == 0) {
+			break;
+		} else {
+			read_error = true;
+			break;
+		}
+	}
+
+	closesocket(sock);
+	WSACleanup();
+
+	if (raw.empty()) {
+		error = read_error ? "recv() failed or timed out" : "empty HTTP response";
+		return false;
+	}
+
+	size_t header_end = raw.find("\r\n\r\n");
+	if (header_end == std::string::npos) {
+		error = "malformed HTTP response (no header terminator)";
+		return false;
+	}
+
+	std::string headers = raw.substr(0, header_end);
+	std::string body_out = raw.substr(header_end + 4);
+
+	// Check HTTP status.
+	size_t sp = headers.find(' ');
+	if (sp != std::string::npos) {
+		int status = 0;
+		for (size_t i = sp + 1; i < headers.size() && headers[i] >= '0' && headers[i] <= '9'; i++) {
+			status = status * 10 + (headers[i] - '0');
+		}
+		if (status != 200) {
+			error = "HTTP status ";
+			error += LLM_Num_To_String((long)status);
+		}
+	}
+
+	// Lowercase headers for simple checks.
+	std::string low_headers;
+	low_headers.reserve(headers.size());
+	for (size_t i = 0; i < headers.size(); i++) {
+		char c = headers[i];
+		if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+		low_headers += c;
+	}
+
+	if (low_headers.find("transfer-encoding: chunked") != std::string::npos) {
+		body_out = LLM_Decode_Chunked(body_out);
+	} else {
+		size_t cl_pos = low_headers.find("content-length:");
+		if (cl_pos != std::string::npos) {
+			size_t p = cl_pos + 15;
+			size_t content_len = 0;
+			while (p < low_headers.size() && low_headers[p] >= '0' && low_headers[p] <= '9') {
+				content_len = content_len * 10 + (size_t)(low_headers[p] - '0');
+				p++;
+			}
+			if (content_len > 0 && body_out.size() > content_len) {
+				body_out.resize(content_len);
+			}
+		}
+	}
+
+	response = body_out;
+	return error.empty();
+}
+
+// ---------------------------------------------------------------------------
+// Parse assistant content out of the chat completion JSON
+// ---------------------------------------------------------------------------
+
+static bool LLM_Extract_Assistant_Content(const std::string& body, std::string& content)
+{
+	const std::string key = "\"content\"";
+	size_t pos = 0;
+	while (true) {
+		pos = body.find(key, pos);
+		if (pos == std::string::npos) return false;
+
+		size_t p = pos + key.size();
+		while (p < body.size() && (body[p] == ' ' || body[p] == '\t' || body[p] == '\r' || body[p] == '\n' || body[p] == ':')) {
+			p++;
+		}
+		if (p >= body.size()) return false;
+		if (body[p] == '"') {
+			p++;
+			std::string s;
+			while (p < body.size()) {
+				char c = body[p++];
+				if (c == '\\') {
+					if (p >= body.size()) break;
+					char e = body[p++];
+					if (e == 'n') s += '\n';
+					else if (e == 'r') s += '\r';
+					else if (e == 't') s += '\t';
+					else if (e == 'u') {
+						if (p + 4 <= body.size()) {
+							unsigned int cp = 0;
+							for (int k = 0; k < 4; k++) {
+								char h = body[p + k];
+								int v = 0;
+								if (h >= '0' && h <= '9') v = h - '0';
+								else if (h >= 'a' && h <= 'f') v = h - 'a' + 10;
+								else if (h >= 'A' && h <= 'F') v = h - 'A' + 10;
+								cp = cp * 16 + (unsigned int)v;
+							}
+							p += 4;
+							if (cp < 128) s += (char)cp;
+							else s += '?';
+						}
+					} else {
+						s += e;
+					}
+				} else if (c == '"') {
+					content = s;
+					return true;
+				} else {
+					s += c;
+				}
+			}
+		}
+		pos += key.size();
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Background worker
+// ---------------------------------------------------------------------------
+
+struct LLM_Navy_Request {
+	int house_id;
+	int generation;
+	std::vector<unsigned char> png;
+	std::string prompt;
+	std::string endpoint;
+	std::string model;
+	std::string api_key;
+	int timeout_ms;
+	bool debug;
+};
+
+static std::string LLM_Build_Chat_Body(const std::string& model, const std::string& prompt, const std::vector<unsigned char>& png, bool send_image)
+{
+	std::string body;
+	body.reserve(prompt.size() + png.size() * 2 + 512);
+	body += "{\"model\":\"" + LLM_Json_Escape(model) + "\",";
+	body += "\"temperature\":0.1,\"max_tokens\":64,\"stream\":false,";
+	body += "\"messages\":[";
+	body += "{\"role\":\"system\",\"content\":\"You are a concise military strategy analyst. Follow the output format strictly.\"},";
+	body += "{\"role\":\"user\",\"content\":";
+	if (send_image && !png.empty()) {
+		std::string b64 = LLM_Base64_Encode(png.empty() ? NULL : &png[0], png.size());
+		body += "[{\"type\":\"text\",\"text\":\"" + LLM_Json_Escape(prompt) + "\"},";
+		body += "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,";
+		body += b64;
+		body += "\"}}]";
+	} else {
+		body += "\"" + LLM_Json_Escape(prompt) + "\"";
+	}
+	body += "}]}";
+	return body;
+}
+
+static unsigned __stdcall LLM_Navy_Thread_Proc(void* param)
+{
+	LLM_Navy_Request* req = (LLM_Navy_Request*)param;
+	int decision = LLM_NAVY_UNKNOWN;
+	bool success = false;
+
+	std::string body = LLM_Build_Chat_Body(req->model, req->prompt, req->png, req->png.size() > 0);
+	std::string response;
+	std::string error;
+	bool http_ok = LLM_Http_Post(req->endpoint, req->api_key, body, req->timeout_ms, response, error);
+
+	std::string content;
+	if (http_ok) {
+		if (LLM_Extract_Assistant_Content(response, content)) {
+			decision = LLM_Parse_Navy_Decision(content);
+			if (decision != LLM_NAVY_UNKNOWN) success = true;
+		}
+	}
+
+	if (req->debug) {
+		std::string log = "----- useNavy request -----\n";
+		log += "house: " + LLM_Num_To_String((long)req->house_id);
+		log += " generation: " + LLM_Num_To_String((long)req->generation) + "\n";
+		log += "endpoint: " + req->endpoint + "\n";
+		log += "model: " + req->model + "\n";
+		log += "prompt:\n" + req->prompt + "\n";
+		if (!error.empty()) log += "http error: " + error + "\n";
+		if (!content.empty()) log += "assistant content: " + content + "\n";
+		if (!http_ok) log += "raw response: " + response.substr(0, 2000) + "\n";
+		log += "decision: " + LLM_Num_To_String((long)decision) + (success ? " (ok)" : " (failed)") + "\n";
+		LLM_Debug_Log(req->debug, log.c_str());
+	}
+
+	LONG current_gen = InterlockedCompareExchange(&g_generation, 0, 0);
+	if (success && req->generation == (int)current_gen) {
+		if (req->house_id >= 0 && req->house_id < HOUSE_COUNT) {
+			InterlockedExchange(&g_decisions[req->house_id], (LONG)decision);
+		}
+	} else if (!success) {
+		// Avoid hammering a missing server every AI tick.
+		InterlockedExchange(&g_cooldown_until, (LONG)(GetTickCount() + 15000UL));
+	}
+
+	delete req;
+	InterlockedExchange(&g_busy, 0);
+	return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+bool LLMStrategy_RequestNavyAnalysis(int house_id, int faction_is_soviet)
+{
+	Ensure_State_Initialized();
+
+	if (house_id < 0 || house_id >= HOUSE_COUNT) return false;
+	if (!Rule.AIUseLLM) return false;
+
+	DWORD now = GetTickCount();
+	LONG cooldown = InterlockedCompareExchange(&g_cooldown_until, 0, 0);
+	if ((LONG)now < cooldown) return false;
+
+	// Only one request in flight at a time.
+	if (InterlockedCompareExchange(&g_busy, 1, 0) != 0) {
+		return false;
+	}
+
+	std::vector<unsigned char> png;
+	int water_pct = 0;
+	int tib_pct = 0;
+	int map_w = 0;
+	int map_h = 0;
+	if (!LLM_Build_Map_Png(png, water_pct, tib_pct, map_w, map_h)) {
+		InterlockedExchange(&g_busy, 0);
+		return false;
+	}
+	InterlockedExchange(&g_last_water_pct, (LONG)water_pct);
+
+	LLM_Navy_Request* req = new LLM_Navy_Request();
+	req->house_id = house_id;
+	req->generation = (int)InterlockedCompareExchange(&g_generation, 0, 0);
+	req->png.swap(png);
+	req->prompt = LLM_Build_Navy_Prompt(faction_is_soviet, map_w, map_h, water_pct, tib_pct, Rule.AILLMSendMapImage);
+	req->endpoint = (Rule.AILLMEndpoint[0] != 0) ? std::string(Rule.AILLMEndpoint) : std::string("http://localhost:1234/v1/chat/completions");
+	req->model = (Rule.AILLMModel[0] != 0) ? std::string(Rule.AILLMModel) : std::string("local-model");
+	req->api_key = (Rule.AILLMApiKey[0] != 0) ? std::string(Rule.AILLMApiKey) : std::string("lm-studio");
+	req->timeout_ms = Rule.AILLMTimeoutMs;
+	req->debug = Rule.AILLMDebug;
+
+	if (!Rule.AILLMSendMapImage) {
+		req->png.clear();
+	}
+
+	unsigned thread_id = 0;
+	uintptr_t h = _beginthreadex(NULL, 0, LLM_Navy_Thread_Proc, req, 0, &thread_id);
+	if (h == 0) {
+		delete req;
+		InterlockedExchange(&g_busy, 0);
+		return false;
+	}
+	CloseHandle((HANDLE)h);
+
+	if (Rule.AILLMDebug) {
+		std::string msg = "useNavy request started for house " + LLM_Num_To_String((long)house_id);
+		msg += (faction_is_soviet ? " (ussr)" : " (allies)");
+		LLM_Debug_Log(true, msg.c_str());
+	}
+	return true;
+}

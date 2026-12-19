@@ -87,6 +87,17 @@ class RulesClass {
 		int AIDynamicBoostIQMin = 2;
 		//int AIBOostIQLevelMCVFallback = 2;
 		int AIStrategyMode = 0;
+		// LM Studio (LLM) strategy analysis
+		bool AIUseLLM = false;
+		bool AILLMDebug = false;
+		bool AILLMSendMapImage = true;
+		bool AILLMApplyStrategy = true;
+		int AILLMTimeoutMs = 60000;
+		int AILLMNavyAnalysisInterval = 120;
+		int AILLMOnlyNavyMinWaterPercent = 10;
+		char AILLMEndpoint[256] = {0};
+		char AILLMModel[128] = {0};
+		char AILLMApiKey[128] = {0};
 		int AIAttackInterval = 5;
 		int AIAttackFirstTime = 5;
 		int AISpeedRush = 0;
