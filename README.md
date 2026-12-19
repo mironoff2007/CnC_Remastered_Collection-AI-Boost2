@@ -1,5 +1,7 @@
-# AI-Boost 3.2b for Red Alert
+# AI-Boost LLM 3.2b for Red Alert
 Last update at: 3 nov 2022
+
+> **LLM fork:** This mod extends the original AI-Boost with LLM-based strategy analysis via LM Studio (see `REDALERT/LLMStrategy.cpp`). The "LLM" in the name marks this fork apart from the original AI-Boost.
 
 Please follow the steps below to update and reactivate the mod:
 - Disable the mod in the mods Menu
