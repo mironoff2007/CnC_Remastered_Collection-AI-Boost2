@@ -1,1 +1,12 @@
 .vs/
+
+# Build artifacts (never commit)
+*.obj
+*.tlog
+*.recipe
+*.map
+*.pdb
+__pycache__/
+
+# Tool state
+.gigacode_vsc/
