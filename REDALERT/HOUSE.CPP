@@ -133,6 +133,7 @@
 #include	"function.h"
 #include	"vortex.h"
 #include	"LLMStrategy.h"
+#include	"AIBOOST_LOG.H"
 
 //#include "WolDebug.h"
 
@@ -142,6 +143,15 @@
 ** New sidebar for GlyphX multiplayer. ST - 8/7/2019 10:10AM
 */
 #include "SidebarGlyphx.h"
+
+// ============================================================================
+// AIBoost Logger integration for HOUSE
+// ============================================================================
+
+// Global AILog instance is defined in AIBOOST_LOG.CPP
+
+// Log AI tick for houses
+static int g_house_ai_log_counter = 0;
 
 TFixedIHeapClass<HouseClass::BuildChoiceClass> HouseClass::BuildChoice;
 
@@ -943,6 +953,15 @@ extern void Recalculate_Placement_Distances();
 void HouseClass::AI(void)
 {
 	assert(Houses.ID(this) == ID);
+	
+	// Log house AI tick every 30 frames
+	g_house_ai_log_counter++;
+	if (g_house_ai_log_counter >= 30 && AILog.IsEnabled()) {
+		g_house_ai_log_counter = 0;
+		AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+			"House AI: name=%s IsHuman=%d IsBaseBuilding=%d IQ=%d Credits=%ld",
+			Name(), IsHuman, IsBaseBuilding, IQ, Credits);
+	}
 
 	// Set PlayerPtr to be this house. ST - 8/7/2019 10:12AM
 	Logic_Switch_Player_Context(this);
@@ -956,9 +975,17 @@ void HouseClass::AI(void)
 		IsBaseBuilding = true;
 		IsStarted = true;
 		IsAlerted = true;
+		
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+				"House %s: base building ENABLED (IQ=%d >= Rule.IQProduction=%d)",
+				Name(), IQ, Rule.IQProduction);
+		}
 	}
-	if (!IsHuman && IsBaseBuilding) {
-		// Start / refresh the LM Studio "useNavy" analysis as soon as the game starts.
+	if (!IsHuman && Rule.AIUseLLM) {
+		// One-time global tactic decision (play navy or not): ALWAYS request the
+		// LM Studio analysis as soon as the map starts - independent of base
+		// building state / IQ. The request itself is sent only once per house.
 		AI_UpdateLLMNavyAnalysis();
 	}
 
@@ -6639,6 +6666,13 @@ int HouseClass::AI_Building(void)
 	//Run dynamic calculations code one time at the start of the game
 	if (!firstrundone && BQuantity[STRUCT_CONST] > 0) {
 		firstrundone = true;
+		
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+				"AI_Building FIRST RUN: house=%d, buildings=%d, units=%d, credits=%ld",
+				(int)ID, CurBuildings, CurUnits, Credits);
+		}
+		
 		AI_StrategySwitcher();
 		AI_CalcDynamics();
 		DoMyDebugStuff();
@@ -6676,6 +6710,13 @@ int HouseClass::AI_Building(void)
 	//Check if the last yard is built to increase limit by x2(only one time)
 	if (!IncreaseLimitDone && BQuantity[STRUCT_CONST] == AIMaxConYardsAndMCVs) {
 		IncreaseLimitDone = true;
+		
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+				"AI_Building: Last construction yard built, limits increased x2, house=%d",
+				(int)ID);
+		}
+		
 		AI_StrategySwitcher();
 		AI_CalcDynamics();
 	}
@@ -6936,14 +6977,21 @@ int HouseClass::AI_Building(void)
 		}
 
 		//Naval stuff
+		// REMOVED (vanilla triggers): strategy modes 2/3 no longer queue docks on
+		// their own. A dock is queued only when AIDetectedNavalWar is true - which
+		// now comes from the LLM useNavy decision (or the explicit AISpeedRush=1
+		// INI mode) - or directly from the LLM demand below.
 		bool LetsDoNaval = false;
 		LetsDoNaval = (AIDetectedNavalWar && Percent_Chance(50));
-		if (!LetsDoNaval) {
-			LetsDoNaval = (AIPersonalStrategyMode == 2 && Percent_Chance(50)); // Dynamic with naval allowed
+		// LLM useNavy decision (use_navy / only_navy): a dock MUST be built - no
+		// coin flip involved, and the first shipyard/sub pen gets top priority.
+		bool LLMDemandsDock = (AILLMNavyDecision == LLM_NAVY_USE || AILLMNavyDecision == LLM_NAVY_ONLY);
+		if (!LetsDoNaval && LLMDemandsDock) {
+			LetsDoNaval = true;
 		}
-		if (!LetsDoNaval) {
-			LetsDoNaval = (AIPersonalStrategyMode == 3 && Percent_Chance(80)); // Naval rush
-		}
+		// One-time per house: shows in the log whether the naval decision actually
+		// leads to a dock (shipyard / sub pen) being queued for construction.
+		static bool navy_queued_logged[HOUSE_COUNT] = { 0 };
 		if (LetsDoNaval) {
 			prio = 2;
 			if (AIPersonalStrategyMode == 3 && BQuantity[STRUCT_REFINERY] > 1) { //Naval rush!!!
@@ -6952,23 +7000,49 @@ int HouseClass::AI_Building(void)
 			if (AIPersonalStrategyMode > 1) { //Other rush, no high prio for this type
 				prio = 1;
 			}
+			// Each faction only queues its own dock: the shipyard is Allied-only and
+			// the sub pen Soviet-only. Can_Build() skips the ownership check for
+			// computer houses, so gate it here explicitly - otherwise a Soviet house
+			// would queue an Allied shipyard it can never use (and could stall its
+			// whole construction AI on failed placement).
+			bool soviet_faction = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
 			//naval allies
-			if (BQuantity[STRUCT_SHIP_YARD] < AINavalLimit) {
+			if (!soviet_faction && BQuantity[STRUCT_SHIP_YARD] < AINavalLimit) {
 				b = &BuildingTypeClass::As_Reference(STRUCT_SHIP_YARD);
 				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 					choiceptr = BuildChoice.Alloc();
 					if (choiceptr != NULL) {
-						*choiceptr = BuildChoiceClass(BQuantity[STRUCT_SHIP_YARD] < prio ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
+						*choiceptr = BuildChoiceClass((LLMDemandsDock || BQuantity[STRUCT_SHIP_YARD] < prio) ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
+						if ((int)ID >= 0 && (int)ID < HOUSE_COUNT && !navy_queued_logged[(int)ID]) {
+							navy_queued_logged[(int)ID] = true;
+							char logbuf[256];
+							sprintf_s(logbuf, sizeof(logbuf), "house %d: naval factory QUEUED for build (shipyard) - useNavy=%d AIDetectedNavalWar=%d strategy_mode=%d AINavalLimit=%d",
+								(int)ID, AILLMNavyDecision, AIDetectedNavalWar ? 1 : 0, AIPersonalStrategyMode, AINavalLimit);
+							LLMStrategy_Log(logbuf);
+							if (AILog.IsEnabled()) {
+								AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY, "%s", logbuf);
+							}
+						}
 					}
 				}
 			}
 			//naval soviet
-			if (BQuantity[STRUCT_SUB_PEN] < AINavalLimit) {
+			if (soviet_faction && BQuantity[STRUCT_SUB_PEN] < AINavalLimit) {
 				b = &BuildingTypeClass::As_Reference(STRUCT_SUB_PEN);
 				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 					choiceptr = BuildChoice.Alloc();
 					if (choiceptr != NULL) {
-						*choiceptr = BuildChoiceClass(BQuantity[STRUCT_SUB_PEN] < prio ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
+						*choiceptr = BuildChoiceClass((LLMDemandsDock || BQuantity[STRUCT_SUB_PEN] < prio) ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
+						if ((int)ID >= 0 && (int)ID < HOUSE_COUNT && !navy_queued_logged[(int)ID]) {
+							navy_queued_logged[(int)ID] = true;
+							char logbuf[256];
+							sprintf_s(logbuf, sizeof(logbuf), "house %d: naval factory QUEUED for build (sub_pen) - useNavy=%d AIDetectedNavalWar=%d strategy_mode=%d AINavalLimit=%d",
+								(int)ID, AILLMNavyDecision, AIDetectedNavalWar ? 1 : 0, AIPersonalStrategyMode, AINavalLimit);
+							LLMStrategy_Log(logbuf);
+							if (AILog.IsEnabled()) {
+								AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY, "%s", logbuf);
+							}
+						}
 					}
 				}
 			}
@@ -7217,7 +7291,26 @@ int HouseClass::AI_Building(void)
 		}
 		if (best != URGENCY_NONE) {
 			if (best == URGENCY_HIGH) {
+				// When the LLM demands a dock (use_navy / only_navy), prefer it over
+				// other equally urgent choices: ties go to the first queued entry and
+				// the naval block is queued after power/refinery/defense, which delayed
+				// the dock by minutes in tests.
+				if (LLMDemandsDock) {
+					for (int index = 0; index < BuildChoice.Count(); index++) {
+						StructType st = BuildChoice.Ptr(index)->Structure;
+						if ((st == STRUCT_SHIP_YARD || st == STRUCT_SUB_PEN) && BuildChoice.Ptr(index)->Urgency == best) {
+							bestindex = index;
+							break;
+						}
+					}
+				}
 				BuildStructure = BuildChoice.Ptr(bestindex)->Structure;
+
+				if (AILog.IsEnabled()) {
+					AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+						"AI_Building DECISION: house=%d, building=%d, urgency=HIGH, cur_buildings=%d, max=%d",
+						(int)ID, BuildStructure, CurBuildings, AIMaxBuildings);
+				}
 			}
 			else {
 				// It's URGENCY_MEDIUM or URGENCY_LOW, we pick a random one
@@ -7259,6 +7352,13 @@ int HouseClass::AI_Unit(void)
 	if (!IsHuman && (int)CurUnits > AIMaxTanksNr) {
 		return(TICKS_PER_SECOND);
 	}
+	
+	// Log unit production decision
+	if (AILog.IsEnabled()) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+			"AI_Unit check: house=%d, cur_units=%d, max=%d, max_tanks=%d, has_warfactory=%d",
+			(int)ID, CurUnits, Control.MaxUnit, AIMaxTanksNr, BQuantity[STRUCT_WEAP]);
+	}
 
 	//Primary stuff
 	if (!UnitInProduction) {
@@ -7275,6 +7375,11 @@ int HouseClass::AI_Unit(void)
 		if (((UQuantity[UNIT_MCV] + BQuantity[STRUCT_CONST]) == AIMaxConYardsAndMCVs) && IncreaseLimitDone == false) {
 			AllowExtraBaseAtWaypoint = true; //Ok, this is the last MCV, do extra base
 			AI_Calc2ndBaseLocations();
+			
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+					"AI_Unit: MCV expanding to 2nd base, house=%d", (int)ID);
+			}
 		}
 		//Check if AI is allowed to make more bases
 		if (Rule.AIAllowMoreMCVsToExtraBase) {
@@ -7451,6 +7556,13 @@ int HouseClass::AI_Unit(void)
 			for (index = UNIT_FIRST; index < UNIT_COUNT; index++) {
 				if (choice < counter[index]) {
 					BuildUnit = index;
+					
+					if (AILog.IsEnabled()) {
+						AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+							"AI_Unit DECISION: house=%d, building unit=%d, cur_units=%d, max=%d",
+							(int)ID, BuildUnit, CurUnits, Control.MaxUnit);
+					}
+					
 					break;
 				}
 				choice -= counter[index];
@@ -7983,41 +8095,89 @@ void HouseClass::Production_Begun(TechnoClass const * product)
 	assert(Houses.ID(this) == ID);
 
 	if (product != NULL) {
-		switch (product->What_Am_I()) {
-			case RTTI_UNIT:
+		const char* type_name = "UNKNOWN";
+		RTTIType rtti = product->What_Am_I();
+		
+		switch (rtti) {
+			case RTTI_UNIT: {
+				type_name = "UNIT";
 				if (*((UnitClass*)product) == BuildUnit) {
 					BuildUnit = UNIT_NONE;
 					UnitInProduction = true;
+					
+					if (AILog.IsEnabled()) {
+						const char* uname = product->Techno_Type_Class()->Name();
+						AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+							"Production_Begun: UNIT=%s(id=%d), house=%d",
+							uname ? uname : "???", (int)*((UnitClass*)product), (int)ID);
+					}
 				}
 				break;
+			}
 
-			case RTTI_VESSEL:
+			case RTTI_VESSEL: {
+				type_name = "VESSEL";
 				if (*((VesselClass*)product) == BuildVessel) {
 					BuildVessel = VESSEL_NONE;
 					VesselInProduction = true;
+					
+					if (AILog.IsEnabled()) {
+						const char* vname = product->Techno_Type_Class()->Name();
+						AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+							"Production_Begun: VESSEL=%s(id=%d), house=%d",
+							vname ? vname : "???", (int)*((VesselClass*)product), (int)ID);
+					}
 				}
 				break;
+			}
 
-			case RTTI_INFANTRY:
+			case RTTI_INFANTRY: {
+				type_name = "INFANTRY";
 				if (*((InfantryClass*)product) == BuildInfantry) {
 					BuildInfantry = INFANTRY_NONE;
 					InfantryInProduction = true;
+					
+					if (AILog.IsEnabled()) {
+						const char* iname = product->Techno_Type_Class()->Name();
+						AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+							"Production_Begun: INFANTRY=%s(id=%d), house=%d",
+							iname ? iname : "???", (int)*((InfantryClass*)product), (int)ID);
+					}
 				}
 				break;
+			}
 
-			case RTTI_BUILDING:
+			case RTTI_BUILDING: {
+				type_name = "BUILDING";
 				if (*((BuildingClass*)product) == BuildStructure) {
 					BuildStructure = STRUCT_NONE;
 					BuildingInProduction = true;
+					
+					if (AILog.IsEnabled()) {
+						const char* bname = product->Techno_Type_Class()->Name();
+						AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+							"Production_Begun: BUILDING=%s(id=%d), house=%d",
+							bname ? bname : "???", (int)*((BuildingClass*)product), (int)ID);
+					}
 				}
 				break;
+			}
 
-			case RTTI_AIRCRAFT:
+			case RTTI_AIRCRAFT: {
+				type_name = "AIRCRAFT";
 				if (*((AircraftClass*)product) == BuildAircraft) {
 					BuildAircraft = AIRCRAFT_NONE;
 					AircraftInProduction = true;
+					
+					if (AILog.IsEnabled()) {
+						const char* aname = product->Techno_Type_Class()->Name();
+						AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+							"Production_Begun: AIRCRAFT=%s(id=%d), house=%d",
+							aname ? aname : "???", (int)*((AircraftClass*)product), (int)ID);
+					}
 				}
 				break;
+			}
 
 			default:
 				break;
@@ -8838,6 +8998,10 @@ void HouseClass::Read_INI(CCINIClass & ini)
 	HouseClass 	* p;				// Pointer to current player data.
 	char const	* hname;			//	Pointer to house name.
 
+	if (AILog.IsEnabled()) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_INI, "HouseClass::Read_INI START");
+	}
+
 	for (HousesType index = HOUSE_FIRST; index < HOUSE_COUNT; index++) {
 		hname = HouseTypeClass::As_Reference(index).IniName;
 
@@ -8866,6 +9030,16 @@ void HouseClass::Read_INI(CCINIClass & ini)
 				p->Make_Ally(h);
 			}
 		}
+		
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_INI, 
+				"House INI loaded: name=%s, credits=%ld, iq=%d, techlevel=%d",
+				hname, p->Control.InitialCredits, iq, p->Control.TechLevel);
+		}
+	}
+	
+	if (AILog.IsEnabled()) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_INI, "HouseClass::Read_INI COMPLETED");
 	}
 }
 
@@ -9707,37 +9881,92 @@ void HouseClass::AI_UpdateLLMNavyAnalysis(void)
 	assert(Houses.ID(this) == ID);
 
 	if (!Rule.AIUseLLM) {
+		// Only log once per house: this runs every AI tick.
+		static bool warned = false;
+		if (!warned) {
+			warned = true;
+			AILog.Log(AI_LOG_WARN, AI_MOD_AI_NAVY,
+				"AI_UpdateLLMNavyAnalysis: skipped for house %d - Rule.AIUseLLM is FALSE (check [AIBoost] in rules INI)",
+				(int)ID);
+		}
 		return;
 	}
 
-	// Pick up a finished analysis result (written by the worker thread).
+	// Pick up the finished analysis result (written by the worker thread).
+	// This is the single variable we asked the LLM for: useNavy.
 	int decision = LLMStrategy_GetNavyDecision((int)ID);
 	if (decision != LLM_NAVY_UNKNOWN && decision != AILLMNavyDecision) {
 		AILLMNavyDecision = decision;
+
 		const char* decision_name = "unknown";
 		if (decision == LLM_NAVY_USE) decision_name = "use_navy";
 		else if (decision == LLM_NAVY_ONLY) decision_name = "only_navy";
 		else if (decision == LLM_NAVY_GROUND) decision_name = "ground_only";
+
 		char logbuf[256];
-		sprintf_s(logbuf, sizeof(logbuf), "house %d: picked up useNavy decision = %s (%d)", (int)ID, decision_name, decision);
+		sprintf_s(logbuf, sizeof(logbuf), "house %d: useNavy=%s (%d), water_pct=%d",
+			(int)ID, decision_name, decision, LLMStrategy_GetLastWaterPercent());
 		LLMStrategy_Log(logbuf);
+
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
+				"LLM useNavy decision RECEIVED: house=%d useNavy=%s (%d) water_pct=%d - final for this game",
+				(int)ID, decision_name, decision, LLMStrategy_GetLastWaterPercent());
+		}
+
+		// use_navy / only_navy: apply the naval-war state and limits RIGHT NOW.
+		// AI_CalcDynamics normally runs only on rare occasions inside AI_Building
+		// (10% of ticks, and skipped entirely while a building is in production),
+		// so without this immediate pass the decision could stay unapplied for
+		// minutes - and no dock (shipyard / sub pen) would ever be queued.
+		if (decision == LLM_NAVY_USE || decision == LLM_NAVY_ONLY) {
+			AI_CalcDynamics();
+
+			sprintf_s(logbuf, sizeof(logbuf), "house %d: AI_CalcDynamics applied immediately - naval war ON, dock build forced", (int)ID);
+			LLMStrategy_Log(logbuf);
+		}
 	}
 
-	// Request an initial analysis, then refresh it at a configurable interval.
-	unsigned long now = (unsigned long)GetTickCount();
-	int interval_seconds = Rule.AILLMNavyAnalysisInterval;
-	if (interval_seconds <= 0) {
-		interval_seconds = 60;
+	// This tactic is a one-time global decision: no interval refresh. Once the
+	// decision has been received we never ask again during this game.
+	if (AILLMNavyDecision >= 0) {
+		return;
 	}
-	unsigned long interval = (unsigned long)interval_seconds * 1000UL;
-	if (AILLMNavyRequested && (now - AILLMNavyLastRequestTick) < interval) {
+
+	// While no decision exists yet, keep trying to get the request started: the
+	// worker slot is shared by all houses and can be busy or in cooldown after a
+	// failed attempt. Throttle retries so we do not spam every AI tick.
+	unsigned long now = (unsigned long)GetTickCount();
+	if (AILLMNavyLastRequestTick != 0 && (now - AILLMNavyLastRequestTick) < 5000UL) {
 		return;
 	}
 
 	int faction_is_soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD) ? 1 : 0;
+
+	if (AILog.IsEnabled()) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
+			"AI_UpdateLLMNavyAnalysis: requesting ONE-TIME navy analysis for house=%d faction=%s (%s attempt)",
+			(int)ID, faction_is_soviet ? "USSR" : "Allies", AILLMNavyRequested ? "retry" : "first");
+	}
+
 	if (LLMStrategy_RequestNavyAnalysis((int)ID, faction_is_soviet)) {
 		AILLMNavyRequested = true;
 		AILLMNavyLastRequestTick = now;
+
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
+				"LLM Navy analysis REQUESTED: house=%d faction=%s - waiting for useNavy decision",
+				(int)ID, faction_is_soviet ? "USSR" : "Allies");
+		}
+	} else {
+		// Could not start (worker busy / cooldown / map render failed): retry soon.
+		AILLMNavyLastRequestTick = now;
+
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_WARN, AI_MOD_AI_NAVY,
+				"LLM Navy analysis could NOT be started for house=%d - will retry in ~5s",
+				(int)ID);
+		}
 	}
 }
 
@@ -9780,6 +10009,14 @@ void HouseClass::AI_CalcDynamics(void)
 		}
 		else {
 			AverageEnemyVessels = 0;
+		}
+		
+		// Log dynamics calculation
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+				"AI_CalcDynamics: house=%d, houses_alive=%d, enemies=%d, friendlies=%d, enemy_vessels=%d, avg_enemy_vessels=%d",
+				(int)ID, CountHousesStillAlive, CountEnemiesForThisAI, CountFriendliesForThisAI,
+				EnemyVessels, AverageEnemyVessels);
 		}
 
 		//Dynamic boost calculations:
@@ -9842,10 +10079,9 @@ void HouseClass::AI_CalcDynamics(void)
 						//human house has multiple war-factories and/or multiple barracks/tents, or more as x tanks -> ground-war enabled
 						AIDetectHumanGroundWar = true;
 					}
-					if (hptr->BQuantity[STRUCT_SUB_PEN] > 0 || hptr->BQuantity[STRUCT_SHIP_YARD] > 0) { // || hptr->VScan > 0) {
-						//human house has naval factories and/or naval units, so we are allowed to upgrade our naval to extreme.
-						AIDetectedNavalWar = true;
-					}
+					// REMOVED (vanilla detection): a human house owning a sub pen /
+					// shipyard no longer enables our naval war. Docks are now built
+					// ONLY from the LLM useNavy decision (use_navy / only_navy).
 				}
 				else {
 					//if (hptr->BQuantity[STRUCT_SUB_PEN] > Rule.AINavalLimitBasic || hptr->BQuantity[STRUCT_SHIP_YARD] > Rule.AINavalLimitBasic) {
@@ -9861,15 +10097,24 @@ void HouseClass::AI_CalcDynamics(void)
 			}
 		}
 
-		// Force to naval war ? (dynamic with naval=2, naval rush= 3)
-		if (AIPersonalStrategyMode == 2 || AIPersonalStrategyMode == 3) {
-			AIDetectedNavalWar = true;
-		}
+		// REMOVED (vanilla detection): strategy modes 2/3 no longer force a naval
+		// war on their own. AIDetectedNavalWar is now set ONLY by the LLM useNavy
+		// decision below (and by the explicit AISpeedRush=1 INI mode further down).
 
 		// LM Studio (LLM) "useNavy" analysis result overrides the naval/ground war detection.
 		// 0 = use_navy (mixed war), 1 = only_navy (naval + air focus), 2 = ground_only.
 		int old_strategy_mode = AIPersonalStrategyMode;
 		if (Rule.AIUseLLM && AILLMNavyDecision >= 0) {
+			const char* decision_name = "unknown";
+			if (AILLMNavyDecision == LLM_NAVY_USE) decision_name = "use_navy";
+			else if (AILLMNavyDecision == LLM_NAVY_ONLY) decision_name = "only_navy";
+			else if (AILLMNavyDecision == LLM_NAVY_GROUND) decision_name = "ground_only";
+
+			AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
+				"AI_CalcDynamics: applying LLM useNavy=%s for house %d (AIStrategyMode=%d, ApplyStrategy=%d, water_pct=%d)",
+				decision_name, (int)ID, Rule.AIStrategyMode, Rule.AILLMApplyStrategy ? 1 : 0,
+				LLMStrategy_GetLastWaterPercent());
+
 			if (AILLMNavyDecision == LLM_NAVY_USE) {
 				AIDetectedNavalWar = true;
 				AIDetectHumanGroundWar = true;
@@ -10246,6 +10491,14 @@ void HouseClass::AI_CalcDynamics(void)
 			AIDetectedNavalWar = true;
 		}
 	}
+	
+	// Log final calculated values
+	if (AILog.IsEnabled()) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+			"AI_CalcDynamics DONE: house=%d, TotalBoost=%d, DynamicBoost=%d, strategy=%d, naval_war=%d, ground_war=%d, buildings=%d, units=%d",
+			(int)ID, TotalBoost, DynamicBoost, AIPersonalStrategyMode,
+			AIDetectedNavalWar, AIDetectHumanGroundWar, CurBuildings, CurUnits);
+	}
 
 }
 
@@ -10437,6 +10690,12 @@ void HouseClass::AI_Calc2ndBaseLocations(void)
 				}
 			}
 		}
+		
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+				"AI_Calc2ndBaseLocations: house=%d, valid_waypoints=%d, allow_extra=%d",
+				(int)ID, PersonalCounter, AllowExtraBaseAtWaypoint);
+		}
 	}
 }
 
@@ -10455,6 +10714,8 @@ void HouseClass::AI_StrategySwitcher(void)
 	6: Tank rush, warfactories only
 	7: Defender, all factories max 1, but 3x defense buildings like turrets, teslacoils, etc.
 	*/
+	int old_strategy = AIPersonalStrategyMode;
+	
 	if (Rule.AIStrategyMode > 0) { //In the .ini we have forced a value, so use this one always
 		if (AIPersonalStrategyMode != Rule.AIStrategyMode) { //Only change if not set
 			AIPersonalStrategyMode = Rule.AIStrategyMode; 
@@ -10478,6 +10739,22 @@ void HouseClass::AI_StrategySwitcher(void)
 				SetOtherStrategy = false; // We have a valid strategy
 			}
 		}
+	}
+	
+	// Log strategy selection
+	if (AILog.IsEnabled() && old_strategy != AIPersonalStrategyMode) {
+		const char* strategy_names[] = {
+			"UNKNOWN", "DEFAULT", "DEFAULT_NAVAL", "NAVAL_RUSH", 
+			"AIR_RUSH", "INFANTRY_RUSH", "TANK_RUSH", "DEFENDER"
+		};
+		const char* name = "UNKNOWN";
+		if (AIPersonalStrategyMode >= 1 && AIPersonalStrategyMode <= 7) {
+			name = strategy_names[AIPersonalStrategyMode];
+		}
+		AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
+			"AI_StrategySwitcher: house=%d, strategy changed %d -> %d (%s), naval_war=%d, ini_forced=%d",
+			(int)ID, old_strategy, AIPersonalStrategyMode, name,
+			AIDetectedNavalWar, (Rule.AIStrategyMode > 0 ? 1 : 0));
 	}
 }
 

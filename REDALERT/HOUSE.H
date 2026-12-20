@@ -492,10 +492,11 @@ class HouseClass {
 		bool IncreaseLimitDone = false;
 		int IncreaseLimit = 1;
 		int AIPersonalStrategyMode = 0;
-		// LM Studio (LLM) strategy analysis result for this house
+		// LM Studio (LLM) strategy analysis result for this house.
+		// One-time global decision per game: -1 = not received yet, otherwise LLM_NAVY_*.
 		int AILLMNavyDecision = -1;
-		bool AILLMNavyRequested = false;
-		unsigned long AILLMNavyLastRequestTick = 0;
+		bool AILLMNavyRequested = false; // true once the request thread was started for this house
+		unsigned long AILLMNavyLastRequestTick = 0; // tick of last request attempt (retry throttle)
 		void AI_UpdateLLMNavyAnalysis(void);
 		void DoMyDebugStuff(void);
 

@@ -38,8 +38,18 @@
 #include	"function.h"
 #include	"logic.h"
 #include 	"vortex.h"
+#include	"AIBOOST_LOG.H"
 
 static unsigned FramesPerSecond=0;
+
+// ============================================================================
+// AIBoost Logger integration for LOGIC
+// ============================================================================
+
+// Global AILog instance is defined in AIBOOST_LOG.CPP
+
+// Log AI tick rate (once per second)
+static int g_log_ai_tick_counter = 0;
 
 
 #ifdef CHEAT_KEYS
@@ -197,6 +207,19 @@ void LogicClass::AI(void)
 	int index;
 
 	FramesPerSecond++;
+	
+	// Log AI tick every 60 frames (approximately once per second)
+	g_log_ai_tick_counter++;
+	if (g_log_ai_tick_counter >= 60) {
+		g_log_ai_tick_counter = 0;
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_LOGIC, 
+				"AI Tick: Units=%d Infantry=%d Aircraft=%d Vessels=%d Buildings=%d Terrains=%d Bullets=%d Anims=%d Teams=%d Triggers=%d Factories=%d",
+				Units.Count(), Infantry.Count(), Aircraft.Count(), Vessels.Count(), 
+				Buildings.Count(), Terrains.Count(), Bullets.Count(), Anims.Count(),
+				Teams.Count(), Triggers.Count(), Factories.Count());
+		}
+	}
 
 	/*
 	** Fading to B&W or color due to the chronosphere is handled here.

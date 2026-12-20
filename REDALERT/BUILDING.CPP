@@ -6246,6 +6246,36 @@ void BuildingClass::Factory_AI(void)
 			**	abort the production and refund money.
 			*/
 			case 0:
+				// The product could not be placed and production is aborted here.
+				// Clear the matching "in production" flag, otherwise the house AI
+				// stalls forever (AI_Building / AI_Unit return early while the flag
+				// is set) - e.g. no dock would ever be built after a failed placement.
+				if (product != NULL) {
+					switch (product->What_Am_I()) {
+						case RTTI_VESSEL:
+							House->VesselInProduction = false;
+							break;
+
+						case RTTI_UNIT:
+							House->UnitInProduction = false;
+							break;
+
+						case RTTI_INFANTRY:
+							House->InfantryInProduction = false;
+							break;
+
+						case RTTI_BUILDING:
+							House->BuildingInProduction = false;
+							break;
+
+						case RTTI_AIRCRAFT:
+							House->AircraftInProduction = false;
+							break;
+
+						default:
+							break;
+					}
+				}
 				Factory->Abandon();
 				delete (FactoryClass *)Factory;
 				Factory = 0;

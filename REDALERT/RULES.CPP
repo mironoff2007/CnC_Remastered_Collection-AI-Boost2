@@ -51,6 +51,7 @@
 
 #include	"function.h"
 #include	"vortex.h"
+#include	"AIBOOST_LOG.H"
 
 
 /***********************************************************************************************
@@ -521,6 +522,14 @@ bool RulesClass::General(CCINIClass & ini)
 		//return(true);
 	}
 
+	// Diagnostic: tell whether the mod's [AIBoost] section was found at all. When it
+	// is missing every AIUseLLM / AILLM* value keeps its compiled default (false),
+	// which silently disables the LM Studio integration.
+	bool moreqol_present = ini.Is_Present(MOREQOL);
+	AILog.Log(moreqol_present ? AI_LOG_INFO : AI_LOG_WARN, AI_MOD_RULES,
+		"RulesClass::General: [%s] section %s in rules INI",
+		MOREQOL, moreqol_present ? "FOUND" : "MISSING (mod settings will use defaults)");
+
 	if (ini.Is_Present(MOREQOL)) {
 		AIBoostDebug = ini.Get_Bool(MOREQOL, "AIBoostDebug", false);
 		ChronoKillsCargo = ini.Get_Bool(MOREQOL, "ChronoKillsCargo", false);
@@ -558,11 +567,29 @@ bool RulesClass::General(CCINIClass & ini)
 		AILLMSendMapImage = ini.Get_Bool(MOREQOL, "AILLMSendMapImage", true);
 		AILLMApplyStrategy = ini.Get_Bool(MOREQOL, "AILLMApplyStrategy", true);
 		AILLMTimeoutMs = ini.Get_Int(MOREQOL, "AILLMTimeoutMs", 60000);
-		AILLMNavyAnalysisInterval = ini.Get_Int(MOREQOL, "AILLMNavyAnalysisInterval", 120);
 		AILLMOnlyNavyMinWaterPercent = ini.Get_Int(MOREQOL, "AILLMOnlyNavyMinWaterPercent", 10);
 		ini.Get_String(MOREQOL, "AILLMEndpoint", "http://localhost:1234/v1/chat/completions", AILLMEndpoint, sizeof(AILLMEndpoint));
 		ini.Get_String(MOREQOL, "AILLMModel", "local-model", AILLMModel, sizeof(AILLMModel));
 		ini.Get_String(MOREQOL, "AILLMApiKey", "lm-studio", AILLMApiKey, sizeof(AILLMApiKey));
+
+		// Dump the effective LM Studio configuration so the action log shows exactly
+		// what the mod will use (and whether AIUseLLM ended up enabled).
+		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+			"RulesClass::General: LLM config -> AIUseLLM=%d AILLMDebug=%d AILLMSendMapImage=%d AILLMApplyStrategy=%d",
+			AIUseLLM ? 1 : 0, AILLMDebug ? 1 : 0, AILLMSendMapImage ? 1 : 0, AILLMApplyStrategy ? 1 : 0);
+		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+			"RulesClass::General: LLM config -> endpoint='%s' model='%s' apikey_set=%d",
+			AILLMEndpoint[0] ? AILLMEndpoint : "(empty)",
+			AILLMModel[0] ? AILLMModel : "(empty)",
+			AILLMApiKey[0] ? 1 : 0);
+		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+			"RulesClass::General: LLM config -> timeout_ms=%d only_navy_min_water=%d%% AIStrategyMode=%d (navy analysis is ONE-TIME at map start)",
+			AILLMTimeoutMs, AILLMOnlyNavyMinWaterPercent, AIStrategyMode);
+
+		if (!AIUseLLM) {
+			AILog.Log(AI_LOG_WARN, AI_MOD_LLM,
+				"RulesClass::General: AIUseLLM is FALSE - LM Studio will NOT be contacted");
+		}
 		//AIBOostIQLevelMCVFallback = ini.Get_Int(MOREQOL, "AIBOostIQLevelMCVFallback", 2);
 		AIAttackInterval = ini.Get_Int(MOREQOL, "AIAttackInterval", 5);
 		AIAttackFirstTime = ini.Get_Int(MOREQOL, "AIAttackFirstTime", 5);

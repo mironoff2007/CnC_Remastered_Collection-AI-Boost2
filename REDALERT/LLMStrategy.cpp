@@ -11,11 +11,46 @@
 
 #include "function.h"
 #include "LLMStrategy.h"
+#include "AIBOOST_LOG.H"
 
 #include <winsock.h>
 #include <process.h>
 #include <string>
 #include <vector>
+#include <cerrno>
+
+// ============================================================================
+// AIBoost Logger integration for LLMStrategy
+// ============================================================================
+
+// Helper to log LLM events with AILog
+#define LLM_LOG(level, ...) AILog.Log(level, AI_MOD_LLM, __VA_ARGS__)
+#define LLM_LOG_RAW(level, msg) AILog.LogRaw(level, AI_MOD_LLM, msg)
+
+// Initialize AILog when LLM module loads
+static bool g_aiboost_log_initialized = false;
+
+static void LLM_Ensure_AILog(void) {
+    if (!g_aiboost_log_initialized) {
+        AILog.Initialize(NULL);
+        AILog.SetLogLevel(AI_LOG_DEBUG);
+        // NOTE: keep the module filter wide (AI_MOD_MAX) so the action log also
+        // contains HOUSE / RULES / DLL actions around the LLM calls.
+        g_aiboost_log_initialized = true;
+
+        char dir[600];
+        AILog.GetLogDirectory(dir, sizeof(dir));
+        AILog.Log(AI_LOG_INFO, AI_MOD_LLM, "LLM module: logger ready, log directory: %s", dir[0] ? dir : "(unknown)");
+    }
+}
+
+// Absolute path for auxiliary LLM files (log / png / raw response) so they land
+// next to aiboost-action.log instead of an arbitrary current directory.
+static void LLM_Aux_Path(const char* file_name, char* buffer, size_t capacity) {
+    if (!AILog.ResolvePath(file_name, buffer, capacity)) {
+        strncpy_s(buffer, capacity, file_name, _TRUNCATE);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Module state (shared between game thread and worker thread)
@@ -40,6 +75,9 @@ static void Ensure_State_Initialized(void)
 
 void LLMStrategy_Reset(void)
 {
+	// Ensure AILog is initialized
+	LLM_Ensure_AILog();
+	
 	Ensure_State_Initialized();
 	InterlockedIncrement(&g_generation);
 	for (int i = 0; i < HOUSE_COUNT; i++) {
@@ -47,16 +85,20 @@ void LLMStrategy_Reset(void)
 	}
 	InterlockedExchange(&g_last_water_pct, -1);
 	InterlockedExchange(&g_cooldown_until, 0);
+	
 	LLMStrategy_Log("=== LLMStrategy_Reset: new game/scenario ===");
+	LLM_LOG(AI_LOG_INFO, "Reset called - generation incremented, all decisions cleared");
 }
 
 int LLMStrategy_GetNavyDecision(int house_id)
 {
 	if (house_id < 0 || house_id >= HOUSE_COUNT) {
+		LLM_LOG(AI_LOG_WARN, "GetNavyDecision: invalid house_id=%d", house_id);
 		return LLM_NAVY_UNKNOWN;
 	}
 	Ensure_State_Initialized();
-	return (int)InterlockedCompareExchange(&g_decisions[house_id], 0, 0);
+	int decision = (int)InterlockedCompareExchange(&g_decisions[house_id], 0, 0);
+	return decision;
 }
 
 int LLMStrategy_GetLastWaterPercent(void)
@@ -76,12 +118,18 @@ static void LLM_Debug_Log(bool enabled, const char* text)
 	SYSTEMTIME st;
 	GetLocalTime(&st);
 
-	FILE* f = fopen("aiboost-llm.log", "a+");
+	char path[600];
+	LLM_Aux_Path("aiboost-llm.log", path, sizeof(path));
+
+	FILE* f = fopen(path, "a+");
 	if (f) {
 		fprintf(f, "[%04d-%02d-%02d %02d:%02d:%02d] %s\n",
 			(int)st.wYear, (int)st.wMonth, (int)st.wDay,
 			(int)st.wHour, (int)st.wMinute, (int)st.wSecond, text);
 		fclose(f);
+	} else {
+		int err = errno;
+		LLM_LOG(AI_LOG_ERROR, "LLM_Debug_Log: cannot open %s (errno=%d)", path, err);
 	}
 }
 
@@ -273,12 +321,18 @@ static bool LLM_Encode_Png(int width, int height, const std::vector<unsigned cha
 
 static bool LLM_Build_Map_Png(std::vector<unsigned char>& png, int& water_pct, int& tib_pct, int& out_w, int& out_h)
 {
+	LLM_LOG(AI_LOG_DEBUG, "Build_Map_Png: starting map rendering");
+	
 	int cells_w = Map.MapCellWidth;
 	int cells_h = Map.MapCellHeight;
 	int off_x = Map.MapCellX;
 	int off_y = Map.MapCellY;
 
+	LLM_LOG(AI_LOG_DEBUG, "Map bounds: cells_w=%d cells_h=%d off_x=%d off_y=%d", 
+		cells_w, cells_h, off_x, off_y);
+
 	if (cells_w <= 0 || cells_h <= 0) {
+		LLM_LOG(AI_LOG_WARN, "Invalid map dimensions, using defaults");
 		cells_w = MAP_CELL_W;
 		cells_h = MAP_CELL_H;
 		off_x = 0;
@@ -288,7 +342,10 @@ static bool LLM_Build_Map_Png(std::vector<unsigned char>& png, int& water_pct, i
 	if (off_y < 0) off_y = 0;
 	if (cells_w > MAP_CELL_W - off_x) cells_w = MAP_CELL_W - off_x;
 	if (cells_h > MAP_CELL_H - off_y) cells_h = MAP_CELL_H - off_y;
-	if (cells_w <= 0 || cells_h <= 0) return false;
+	if (cells_w <= 0 || cells_h <= 0) {
+		LLM_LOG(AI_LOG_ERROR, "Build_Map_Png: failed - invalid cell dimensions after clamping");
+		return false;
+	}
 
 	int max_dim = (cells_w > cells_h) ? cells_w : cells_h;
 	int scale = 256 / max_dim;
@@ -297,6 +354,16 @@ static bool LLM_Build_Map_Png(std::vector<unsigned char>& png, int& water_pct, i
 
 	out_w = cells_w * scale;
 	out_h = cells_h * scale;
+
+	LLM_LOG(AI_LOG_INFO, "Map PNG: %dx%d cells, scale=%d, output=%dx%d", 
+		cells_w, cells_h, scale, out_w, out_h);
+
+	// Check for potential overflow
+	size_t rgb_size = (size_t)out_w * (size_t)out_h * 3;
+	if (rgb_size > 100 * 1024 * 1024) {  // > 100MB
+		LLM_LOG(AI_LOG_ERROR, "Build_Map_Png: RGB buffer too large %zu bytes, aborting", rgb_size);
+		return false;
+	}
 
 	std::vector<unsigned char> rgb((size_t)out_w * (size_t)out_h * 3, 0);
 
@@ -341,7 +408,15 @@ static bool LLM_Build_Map_Png(std::vector<unsigned char>& png, int& water_pct, i
 
 	water_pct = (int)((water_count * 100) / total_count);
 	tib_pct = (int)((tib_count * 100) / total_count);
-	return LLM_Encode_Png(out_w, out_h, rgb, png);
+	
+	LLM_LOG(AI_LOG_INFO, "Map stats: water=%d%%, tiberium=%d%%, total_cells=%ld", 
+		water_pct, tib_pct, total_count);
+	
+	bool result = LLM_Encode_Png(out_w, out_h, rgb, png);
+	LLM_LOG(AI_LOG_INFO, "Build_Map_Png: PNG encoding %s, size=%zu bytes", 
+		result ? "succeeded" : "FAILED", png.size());
+	
+	return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -506,38 +581,53 @@ static std::string LLM_Decode_Chunked(const std::string& data)
 
 static bool LLM_Http_Post(const std::string& endpoint, const std::string& api_key, const std::string& body, int timeout_ms, std::string& response, std::string& error)
 {
+	LLM_LOG(AI_LOG_DEBUG, "HTTP POST to: %s (body_size=%zu, timeout=%dms)", 
+		endpoint.c_str(), body.size(), timeout_ms);
+	
 	response.clear();
 	error.clear();
 
 	LLM_Parsed_Url url;
 	if (!LLM_Parse_Url(endpoint, url)) {
+		LLM_LOG(AI_LOG_ERROR, "HTTP Parse_Url FAILED for: %s", endpoint.c_str());
 		error = "unsupported or invalid endpoint URL (only http://host:port/path is supported)";
 		return false;
 	}
+	
+	LLM_LOG(AI_LOG_DEBUG, "Parsed URL: host=%s port=%d path=%s", 
+		url.host.c_str(), url.port, url.path.c_str());
 
 	WSADATA wsa;
 	if (WSAStartup(MAKEWORD(1, 1), &wsa) != 0) {
+		int err = WSAGetLastError();
+		LLM_LOG(AI_LOG_ERROR, "WSAStartup failed, error=%d", err);
 		error = "WSAStartup failed";
 		return false;
 	}
+	LLM_LOG(AI_LOG_DEBUG, "WSAStartup OK, wsa.wVersion=%d", wsa.wVersion);
 
 	unsigned long ip = 0;
 	if (!LLM_Resolve_Host(url.host, ip)) {
-		error = "could not resolve host";
+		LLM_LOG(AI_LOG_ERROR, "Host resolution FAILED: %s", url.host.c_str());
 		WSACleanup();
 		return false;
 	}
+	LLM_LOG(AI_LOG_DEBUG, "Host resolved: %s -> %lu", url.host.c_str(), ip);
 
 	SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 	if (sock == INVALID_SOCKET) {
+		int err = WSAGetLastError();
+		LLM_LOG(AI_LOG_ERROR, "socket() failed, error=%d", err);
 		error = "socket() failed";
 		WSACleanup();
 		return false;
 	}
+	LLM_LOG(AI_LOG_DEBUG, "Socket created: %d", (int)sock);
 
 	DWORD timeout = (timeout_ms > 0) ? (DWORD)timeout_ms : 60000UL;
 	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
 	setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
+	LLM_LOG(AI_LOG_DEBUG, "Socket timeout set to %lu ms", timeout);
 
 	struct sockaddr_in sa;
 	memset(&sa, 0, sizeof(sa));
@@ -546,11 +636,14 @@ static bool LLM_Http_Post(const std::string& endpoint, const std::string& api_ke
 	sa.sin_addr.s_addr = ip;
 
 	if (connect(sock, (struct sockaddr*)&sa, sizeof(sa)) == SOCKET_ERROR) {
+		int err = WSAGetLastError();
+		LLM_LOG(AI_LOG_ERROR, "connect() FAILED, error=%d (is LM Studio server running?)", err);
 		error = "connect() failed (is LM Studio server running?)";
 		closesocket(sock);
 		WSACleanup();
 		return false;
 	}
+	LLM_LOG(AI_LOG_INFO, "Connected to server successfully");
 
 	std::string request;
 	request += "POST " + url.path + " HTTP/1.1\r\n";
@@ -565,9 +658,14 @@ static bool LLM_Http_Post(const std::string& endpoint, const std::string& api_ke
 	request += body;
 
 	size_t sent_total = 0;
+	int send_attempts = 0;
 	while (sent_total < request.size()) {
+		send_attempts++;
 		int sent = send(sock, request.c_str() + sent_total, (int)(request.size() - sent_total), 0);
 		if (sent <= 0) {
+			int err = WSAGetLastError();
+			LLM_LOG(AI_LOG_ERROR, "send() FAILED on attempt %d, sent=%d/%zu, error=%d", 
+				send_attempts, sent, sent_total, err);
 			error = "send() failed";
 			closesocket(sock);
 			WSACleanup();
@@ -575,18 +673,29 @@ static bool LLM_Http_Post(const std::string& endpoint, const std::string& api_ke
 		}
 		sent_total += (size_t)sent;
 	}
+	LLM_LOG(AI_LOG_DEBUG, "Request sent successfully: %zu bytes in %d attempts", 
+		sent_total, send_attempts);
 
 	std::string raw;
 	char buffer[8192];
 	bool read_error = false;
+	int recv_attempts = 0;
 	while (true) {
+		recv_attempts++;
 		int received = recv(sock, buffer, (int)sizeof(buffer), 0);
 		if (received > 0) {
 			raw.append(buffer, (size_t)received);
-			if (raw.size() > 8 * 1024 * 1024) break;
+			if (raw.size() > 8 * 1024 * 1024) {
+				LLM_LOG(AI_LOG_WARN, "Response exceeds 8MB limit, stopping read after %d attempts", recv_attempts);
+				break;
+			}
 		} else if (received == 0) {
+			LLM_LOG(AI_LOG_DEBUG, "Connection closed by server after %d recv attempts, received %zu bytes", 
+				recv_attempts, raw.size());
 			break;
 		} else {
+			int err = WSAGetLastError();
+			LLM_LOG(AI_LOG_ERROR, "recv() failed on attempt %d, error=%d", recv_attempts, err);
 			read_error = true;
 			break;
 		}
@@ -596,9 +705,11 @@ static bool LLM_Http_Post(const std::string& endpoint, const std::string& api_ke
 	WSACleanup();
 
 	if (raw.empty()) {
+		LLM_LOG(AI_LOG_ERROR, "Empty HTTP response received");
 		error = read_error ? "recv() failed or timed out" : "empty HTTP response";
 		return false;
 	}
+	LLM_LOG(AI_LOG_DEBUG, "Response received: %zu bytes total", raw.size());
 
 	size_t header_end = raw.find("\r\n\r\n");
 	if (header_end == std::string::npos) {
@@ -754,20 +865,38 @@ static unsigned __stdcall LLM_Navy_Thread_Proc(void* param)
 	int decision = LLM_NAVY_UNKNOWN;
 	bool success = false;
 	DWORD started = GetTickCount();
+	
+	LLM_LOG(AI_LOG_INFO, "=== LLM Navy Thread START === house_id=%d, generation=%d, png_size=%zu", 
+		req->house_id, req->generation, req->png.size());
 
 	if (req->debug && !req->png.empty()) {
-		FILE* pf = fopen("aiboost-llm-map.png", "wb");
+		char png_path[600];
+		LLM_Aux_Path("aiboost-llm-map.png", png_path, sizeof(png_path));
+		FILE* pf = fopen(png_path, "wb");
 		if (pf) {
 			fwrite(&req->png[0], 1, req->png.size(), pf);
 			fclose(pf);
+			LLM_LOG(AI_LOG_DEBUG, "Map PNG saved to %s (%zu bytes)", png_path, req->png.size());
+		} else {
+			int err = errno;
+			LLM_LOG(AI_LOG_WARN, "Failed to save map PNG to %s (errno=%d)", png_path, err);
 		}
 	}
 
 	std::string body = LLM_Build_Chat_Body(req->model, req->prompt, req->png, req->png.size() > 0);
+	LLM_LOG(AI_LOG_DEBUG, "Chat body built: %zu bytes", body.size());
+	
 	std::string response;
 	std::string error;
 	bool http_ok = LLM_Http_Post(req->endpoint, req->api_key, body, req->timeout_ms, response, error);
 	DWORD elapsed = GetTickCount() - started;
+	
+	LLM_LOG(AI_LOG_INFO, "HTTP request %s in %lu ms (body=%zu bytes, response=%zu bytes)", 
+		http_ok ? "OK" : "FAILED", elapsed, body.size(), response.size());
+	
+	if (!error.empty()) {
+		LLM_LOG(AI_LOG_ERROR, "HTTP error: %s", error.c_str());
+	}
 
 	std::string content;
 	if (http_ok) {
@@ -794,13 +923,18 @@ static unsigned __stdcall LLM_Navy_Thread_Proc(void* param)
 		log += success ? " [ok]" : " [failed]";
 		log += "\n";
 		if (!response.empty()) {
-			FILE* rf = fopen("aiboost-llm-response.json", "wb");
+			char resp_path[600];
+			LLM_Aux_Path("aiboost-llm-response.json", resp_path, sizeof(resp_path));
+			FILE* rf = fopen(resp_path, "wb");
 			if (rf) {
 				fwrite(response.data(), 1, response.size(), rf);
 				fclose(rf);
+			} else {
+				int err = errno;
+				LLM_LOG(AI_LOG_WARN, "Failed to save raw response to %s (errno=%d)", resp_path, err);
 			}
 			log += "raw_response_bytes: " + LLM_Num_To_String((long)response.size());
-			log += " (saved to aiboost-llm-response.json)\n";
+			log += " (saved to " + std::string(resp_path) + ")\n";
 			log += "raw_response:\n" + response.substr(0, 16384) + "\n";
 		}
 		LLM_Debug_Log(true, log.c_str());
@@ -810,14 +944,23 @@ static unsigned __stdcall LLM_Navy_Thread_Proc(void* param)
 	if (success && req->generation == (int)current_gen) {
 		if (req->house_id >= 0 && req->house_id < HOUSE_COUNT) {
 			InterlockedExchange(&g_decisions[req->house_id], (LONG)decision);
+			LLM_LOG(AI_LOG_INFO, "Decision stored: house_id=%d, decision=%d (%s)", 
+				req->house_id, decision, LLM_Navy_Decision_Name(decision));
 		}
 	} else if (!success) {
 		// Avoid hammering a missing server every AI tick.
 		InterlockedExchange(&g_cooldown_until, (LONG)(GetTickCount() + 15000UL));
+		LLM_LOG(AI_LOG_WARN, "Request FAILED - cooldown set to 15s. Generation mismatch: req=%d curr=%d", 
+			req->generation, (int)current_gen);
 	}
 
 	delete req;
 	InterlockedExchange(&g_busy, 0);
+	
+	DWORD total_time = GetTickCount() - started;
+	LLM_LOG(AI_LOG_INFO, "=== LLM Navy Thread END === total_time=%lu ms, success=%s", 
+		total_time, success ? "YES" : "NO");
+	
 	return 0;
 }
 
@@ -827,17 +970,34 @@ static unsigned __stdcall LLM_Navy_Thread_Proc(void* param)
 
 bool LLMStrategy_RequestNavyAnalysis(int house_id, int faction_is_soviet)
 {
+	// Ensure AILog is initialized
+	LLM_Ensure_AILog();
+	
+	LLM_LOG(AI_LOG_INFO, "=== RequestNavyAnalysis START === house_id=%d, faction=%s", 
+		house_id, faction_is_soviet ? "USSR" : "Allies");
+	
 	Ensure_State_Initialized();
 
-	if (house_id < 0 || house_id >= HOUSE_COUNT) return false;
-	if (!Rule.AIUseLLM) return false;
+	if (house_id < 0 || house_id >= HOUSE_COUNT) {
+		LLM_LOG(AI_LOG_ERROR, "RequestNavyAnalysis: INVALID house_id=%d", house_id);
+		return false;
+	}
+	if (!Rule.AIUseLLM) {
+		LLM_LOG(AI_LOG_DEBUG, "RequestNavyAnalysis: AIUseLLM is disabled");
+		return false;
+	}
 
 	DWORD now = GetTickCount();
 	LONG cooldown = InterlockedCompareExchange(&g_cooldown_until, 0, 0);
-	if ((LONG)now < cooldown) return false;
+	if ((LONG)now < cooldown) {
+		LLM_LOG(AI_LOG_DEBUG, "RequestNavyAnalysis: IN COOLDOWN, %lu ms remaining", 
+			(LONG)cooldown - now);
+		return false;
+	}
 
 	// Only one request in flight at a time.
 	if (InterlockedCompareExchange(&g_busy, 1, 0) != 0) {
+		LLM_LOG(AI_LOG_WARN, "RequestNavyAnalysis: BUSY - previous request still in flight");
 		return false;
 	}
 
@@ -846,8 +1006,10 @@ bool LLMStrategy_RequestNavyAnalysis(int house_id, int faction_is_soviet)
 	int tib_pct = 0;
 	int map_w = 0;
 	int map_h = 0;
+	
+	LLM_LOG(AI_LOG_INFO, "Building map PNG for house %d...", house_id);
 	if (!LLM_Build_Map_Png(png, water_pct, tib_pct, map_w, map_h)) {
-		LLM_Debug_Log(Rule.AILLMDebug, "useNavy request aborted: failed to render map PNG");
+		LLM_LOG(AI_LOG_ERROR, "RequestNavyAnalysis: FAILED to render map PNG");
 		InterlockedExchange(&g_busy, 0);
 		return false;
 	}
@@ -892,17 +1054,15 @@ bool LLMStrategy_RequestNavyAnalysis(int house_id, int faction_is_soviet)
 	unsigned thread_id = 0;
 	uintptr_t h = _beginthreadex(NULL, 0, LLM_Navy_Thread_Proc, req, 0, &thread_id);
 	if (h == 0) {
+		LLM_LOG(AI_LOG_ERROR, "RequestNavyAnalysis: FAILED to create worker thread");
 		delete req;
 		InterlockedExchange(&g_busy, 0);
-		LLM_Debug_Log(Rule.AILLMDebug, "useNavy request aborted: failed to create worker thread");
 		return false;
 	}
 	CloseHandle((HANDLE)h);
-
-	if (Rule.AILLMDebug) {
-		std::string msg = "useNavy request started for house " + LLM_Num_To_String((long)house_id);
-		msg += (faction_is_soviet ? " (ussr)" : " (allies)");
-		LLM_Debug_Log(true, msg.c_str());
-	}
+	
+	LLM_LOG(AI_LOG_INFO, "=== RequestNavyAnalysis END === thread_id=%u, thread_handle=%p", 
+		thread_id, (void*)h);
+	
 	return true;
 }

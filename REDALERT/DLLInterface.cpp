@@ -38,8 +38,40 @@
 #include "Gadget.h"
 #include "defines.h" // VOC_COUNT, VOX_COUNT
 #include "SidebarGlyphx.h"
+#include "AIBOOST_LOG.H"
 
 #include <chrono>
+
+// ============================================================================
+// AIBoost Logger integration for DLLInterface
+// ============================================================================
+
+// Global AILog instance is defined in AIBOOST_LOG.CPP
+
+// Initialize AILog at DLL load
+static bool g_dll_aiboost_log_initialized = false;
+
+static void DLL_Ensure_AILog(void) {
+    if (!g_dll_aiboost_log_initialized) {
+        AILog.Initialize(NULL);
+        AILog.SetLogLevel(AI_LOG_DEBUG);
+        // NOTE: do not narrow the module filter here - the action log must record
+        // every module (HOUSE, LLM, RULES, ...), otherwise most actions are lost.
+        g_dll_aiboost_log_initialized = true;
+
+        char dir[600];
+        AILog.GetLogDirectory(dir, sizeof(dir));
+        AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "AIBoost logger ready, log directory: %s", dir[0] ? dir : "(unknown)");
+    }
+}
+
+// Crash dump helper - writes minidump on fatal error
+static void DLL_Write_Crash_Dump(const char* error_msg) {
+    if (AILog.IsEnabled()) {
+        AILog.LogRaw(AI_LOG_FATAL, AI_MOD_DLL, error_msg);
+        AILog.Flush();
+    }
+}
 
 
 
@@ -627,6 +659,11 @@ extern "C" __declspec(dllexport) unsigned int __cdecl CNC_Version(unsigned int v
 **************************************************************************************************/
 extern "C" __declspec(dllexport) void __cdecl CNC_Init(const char *command_line, CNC_Event_Callback_Type event_callback)
 {
+	DLL_Ensure_AILog();
+	
+	AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "CNC_Init START - command_line='%s'", 
+		command_line ? command_line : "(null)");
+	
 	DLLExportClass::Set_Content_Directory(NULL);
 		  
 	DLL_Startup(command_line);
@@ -634,6 +671,8 @@ extern "C" __declspec(dllexport) void __cdecl CNC_Init(const char *command_line,
 	DLLExportClass::Set_Event_Callback( event_callback );
 
 	DLLExportClass::Init();
+	
+	AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "CNC_Init COMPLETED successfully");
 }
 
 
@@ -790,6 +829,13 @@ extern "C" __declspec(dllexport) bool __cdecl CNC_Set_Multiplayer_Data(int scena
 	Session.Options.Ghosts		= game_options.MPlayerGhosts;			// 1 = houses with no players will still play
 	//MPlayerSolo			= game_options.MPlayerSolo;			// 1 = allows a single-player net game
 	Session.Options.UnitCount	= game_options.MPlayerUnitCount + Rule.AIMoreStartingUnits;		// # units for non-base multiplayer scenarios - Mini Franki
+
+	// Log AI-Boost modifications
+	if (AILog.IsEnabled()) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_RULES, "Multiplayer setup: starting cash=%d (+%d AIBoost), units=%d (+%d AIBoost)", 
+			game_options.MPlayerCredits, Rule.AIMoreStartingCash,
+			game_options.MPlayerUnitCount, Rule.AIMoreStartingUnits);
+	}
 
 	Special.IsShadowGrow = game_options.MPlayerShadowRegrow;
 	Special.IsCaptureTheFlag = game_options.CaptureTheFlag;
@@ -1241,15 +1287,28 @@ extern "C" __declspec(dllexport) bool __cdecl CNC_Start_Instance(int scenario_in
 **************************************************************************************************/
 extern "C" __declspec(dllexport) bool __cdecl CNC_Start_Instance_Variation(int scenario_index, int scenario_variation, int scenario_direction,	int build_level, const char *faction, const char *game_type, const char *content_directory, int sabotaged_structure, const char *override_map_name)
 {
+	DLL_Ensure_AILog();
+	
+	AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "=== CNC_Start_Instance_Variation START ===");
+	AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "  scenario_index=%d, variation=%d, direction=%d, build_level=%d", 
+		scenario_index, scenario_variation, scenario_direction, build_level);
+	AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "  faction='%s', game_type='%s'", 
+		faction ? faction : "(null)", game_type ? game_type : "(null)");
+	AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "  content_directory='%s'", 
+		content_directory ? content_directory : "(null)");
+	
 	if (game_type == NULL) {
+		AILog.Log(AI_LOG_ERROR, AI_MOD_DLL, "CNC_Start_Instance: game_type is NULL");
 		return false;
 	}
 
 	if (faction == NULL) {
+		AILog.Log(AI_LOG_ERROR, AI_MOD_DLL, "CNC_Start_Instance: faction is NULL");
 		return false;
 	}
 
 	if (content_directory == NULL) {
+		AILog.Log(AI_LOG_ERROR, AI_MOD_DLL, "CNC_Start_Instance: content_directory is NULL");
 		return false;
 	}
 
@@ -1258,19 +1317,20 @@ extern "C" __declspec(dllexport) bool __cdecl CNC_Start_Instance_Variation(int s
 	if (stricmp(faction, "SPAIN") == 0) {
 		scen_player = SCEN_PLAYER_SPAIN;
 		Whom = HOUSE_GOOD;
+		AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "Faction: SPAIN (HOUSE_GOOD)");
 	}
 	
 	if (stricmp(faction, "GREECE") == 0 || stricmp(faction, "ALLY") == 0) {
 		scen_player = SCEN_PLAYER_GREECE;
 		Whom = HOUSE_GOOD;
+		AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "Faction: GREECE/ALLY (HOUSE_GOOD)");
 	}
 
 	if (stricmp(faction, "USSR") == 0) {
 		scen_player = SCEN_PLAYER_USSR;
 		Whom = HOUSE_BAD;
+		AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "Faction: USSR (HOUSE_BAD)");
 	}
-
-
 
 	DLLExportClass::Set_Content_Directory(content_directory);
 
@@ -1279,14 +1339,18 @@ extern "C" __declspec(dllexport) bool __cdecl CNC_Start_Instance_Variation(int s
 	ScenarioDirType scen_dir = (ScenarioDirType)scenario_direction;
 	if (stricmp(game_type, "GAME_NORMAL") == 0) {
 		GAME_TO_PLAY = GAME_NORMAL;
+		AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "Game type: GAME_NORMAL");
 		if (scen_player == SCEN_PLAYER_NONE) {
+			AILog.Log(AI_LOG_ERROR, AI_MOD_DLL, "CNC_Start_Instance: scen_player is NONE for GAME_NORMAL");
 			return false;
 		}
 	} else {
 		if (stricmp(game_type, "GAME_GLYPHX_MULTIPLAYER") == 0) {
 			GAME_TO_PLAY = GAME_GLYPHX_MULTIPLAYER;
 			scen_player = SCEN_PLAYER_MPLAYER;
+			AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "Game type: GAME_GLYPHX_MULTIPLAYER");
 		} else {
+			AILog.Log(AI_LOG_ERROR, AI_MOD_DLL, "CNC_Start_Instance: unknown game_type '%s'", game_type);
 			return false;
 		}
 	}
@@ -1300,8 +1364,10 @@ extern "C" __declspec(dllexport) bool __cdecl CNC_Start_Instance_Variation(int s
 
 	if (override_map_name && strlen(override_map_name)) {
 		strcpy(Scen.ScenarioName, override_map_name);
+		AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "Override map: %s", override_map_name);
 	} else {
 		Scen.Set_Scenario_Name(Scen.Scenario, scen_player, scen_dir, (ScenarioVarType)scenario_variation);
+		AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "Scenario name set: %s", Scen.ScenarioName);
 	}
 
 	HiddenPage.Clear();
@@ -1319,10 +1385,15 @@ extern "C" __declspec(dllexport) bool __cdecl CNC_Start_Instance_Variation(int s
 
 	Seed = GetRandSeed();
 	Scen.RandomNumber = Seed;
+	
+	AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "Random seed: %d", Seed);
 
 	if (!Start_Scenario(Scen.ScenarioName)) {
+		AILog.Log(AI_LOG_ERROR, AI_MOD_DLL, "Start_Scenario FAILED for: %s", Scen.ScenarioName);
 		return(false);
 	}
+	
+	AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "Start_Scenario SUCCESS");
 
 	DLLExportClass::Reset_Sidebars();
 	DLLExportClass::Reset_Player_Context();
@@ -1378,6 +1449,8 @@ extern "C" __declspec(dllexport) bool __cdecl CNC_Start_Instance_Variation(int s
 	Map.Render();
 
 	Set_Palette(GamePalette.Get_Data());
+	
+	AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "=== CNC_Start_Instance_Variation COMPLETED successfully ===");
 	
 	return true;
 }
