@@ -10,3 +10,4 @@ __pycache__/
 
 # Tool state
 .gigacode_vsc/
+*.tlog/
