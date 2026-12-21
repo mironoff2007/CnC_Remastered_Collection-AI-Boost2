@@ -1,0 +1,2031 @@
+//
+// Copyright 2026 AIBoost Project
+//
+// LLMStrategist.cpp -- Asynchronous LLM macro-strategist layer on top of AI Boost 3.2.
+//
+// The game thread never blocks on the network. Every ~200 game ticks it builds a
+// composite snapshot (512x256 RGB image + JSON state) and hands it to a
+// long-lived background worker thread through a mutex-protected mailbox.
+// The worker compresses the RGB buffer to PNG in memory with stb_image_write,
+// queries LM Studio (OpenAI compatible /v1/chat/completions), parses the JSON
+// directive and publishes it back to the game loop. Directives are tagged with
+// the match id and discarded when the scenario changes.
+//
+
+#include <string>
+#include <vector>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <process.h>
+#include <mutex>
+#include <condition_variable>
+
+#include "function.h"
+#include "externs.h"
+#include "LLMStrategy.h"
+#include "LLMStrategist.h"
+#include "AIBOOST_LOG.H"
+
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
+
+#pragma warning(push, 0)
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+#pragma warning(pop)
+
+//============================================================================
+// Shared mailbox state
+//============================================================================
+
+static std::mutex					g_MailboxMutex;
+static std::condition_variable		g_MailboxCv;
+
+static bool							g_WorkerStop = false;
+static bool							g_HasPendingSnapshot = false;
+static GameSnapshot					g_PendingSnapshot;
+static StrategicDirective			g_ActiveDirective;
+static HANDLE						g_WorkerThread = NULL;
+static bool							g_WorkerShutdown = false;
+
+// Lock-free values read on the game hot path.
+static volatile LONG	g_CurrentMatchId = 0;
+static volatile LONG	g_DirectiveMatchId = 0;
+static volatile LONG	g_DirectiveValid = 0;
+static volatile LONG	g_DirectiveStrategy = LLM_STRAT_NONE;
+static volatile LONG	g_DirectiveFlags = 0;
+static volatile LONG	g_DogsNearBase = 0;
+static volatile LONG	g_WorkerBusy = 0;
+static volatile LONG	g_SnapshotCounter = 0;
+static volatile LONG	g_RetryNotBeforeTick = 0;
+static volatile LONG	g_LastSnapshotFrame = -1000000;
+static volatile LONG	g_LastOrderFrame[HOUSE_COUNT];
+static volatile LONG	g_ActiveHouseId = -1;
+
+// Directive flag bits (computed once by the worker when publishing).
+#define STRAT_FLAG_AIR_COMBAT		(1L << 0)
+#define STRAT_FLAG_CHINOOK_TANYA	(1L << 1)
+#define STRAT_FLAG_TANYA_DROP		(1L << 2)
+
+//============================================================================
+// Small helpers
+//============================================================================
+
+static inline int StratClampInt(int v, int lo, int hi)
+{
+	if (v < lo) return lo;
+	if (v > hi) return hi;
+	return v;
+}
+
+static inline bool StratCellInBounds(int cx, int cy)
+{
+	if (Map.MapCellWidth <= 0 || Map.MapCellHeight <= 0) return false;
+	return (cx >= Map.MapCellX && cy >= Map.MapCellY &&
+			cx < Map.MapCellX + Map.MapCellWidth &&
+			cy < Map.MapCellY + Map.MapCellHeight);
+}
+
+static inline int StratCellGridDist(int x1, int y1, int x2, int y2)
+{
+	int dx = x1 - x2; if (dx < 0) dx = -dx;
+	int dy = y1 - y2; if (dy < 0) dy = -dy;
+	return (dx > dy) ? dx : dy;
+}
+
+static inline int StratCoordGridDist(COORDINATE a, COORDINATE b)
+{
+	CELL ca = Coord_Cell(a);
+	CELL cb = Coord_Cell(b);
+	return StratCellGridDist(Cell_X(ca), Cell_Y(ca), Cell_X(cb), Cell_Y(cb));
+}
+
+static inline bool StratObjectAlive(ObjectClass const* obj)
+{
+	return (obj != NULL && obj->IsActive && !obj->IsInLimbo && obj->Strength > 0);
+}
+
+// CCPtr<HouseClass> compared against a raw HouseClass* or NULL is ambiguous for
+// MSVC: CCPTR.H only provides free operator== templates (which cannot deduce T
+// from an int/NULL argument) and no free operator!= at all, leaving the member
+// overload and the built-in pointer comparison equally good. Always compare
+// house ownership through this explicit-cast helper instead.
+static inline HouseClass* StratHouseOf(TechnoClass const* obj)
+{
+	return (HouseClass*)obj->House;
+}
+
+static void StratLogInfo(const char* fmt, ...)
+{
+	if (!AILog.IsEnabled()) return;
+	char buf[512];
+	va_list args;
+	va_start(args, fmt);
+	_vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, args);
+	va_end(args);
+	AILog.Log(AI_LOG_INFO, AI_MOD_LLM, "%s", buf);
+}
+
+static void StratLogWarn(const char* fmt, ...)
+{
+	if (!AILog.IsEnabled()) return;
+	char buf[512];
+	va_list args;
+	va_start(args, fmt);
+	_vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, args);
+	va_end(args);
+	AILog.Log(AI_LOG_WARN, AI_MOD_LLM, "%s", buf);
+}
+
+//============================================================================
+// Pixel helpers (512x256 RGB composited image)
+//============================================================================
+
+static inline void StratPixel(uint8_t* buf, int w, int h, int x, int y, int r, int g, int b)
+{
+	if (x < 0 || y < 0 || x >= w || y >= h) return;
+	size_t idx = ((size_t)y * (size_t)w + (size_t)x) * 3;
+	buf[idx] = (uint8_t)r;
+	buf[idx + 1] = (uint8_t)g;
+	buf[idx + 2] = (uint8_t)b;
+}
+
+static void StratFillRect(uint8_t* buf, int w, int h, int x, int y, int rw, int rh, int r, int g, int b)
+{
+	for (int iy = 0; iy < rh; iy++) {
+		for (int ix = 0; ix < rw; ix++) {
+			StratPixel(buf, w, h, x + ix, y + iy, r, g, b);
+		}
+	}
+}
+
+static void StratDrawCircle(uint8_t* buf, int w, int h, int cx, int cy, int radius, int r, int g, int b)
+{
+	if (radius <= 0) return;
+	if (radius > 400) radius = 400;
+	int x = radius;
+	int y = 0;
+	int err = 1 - radius;
+	while (x >= y) {
+		StratPixel(buf, w, h, cx + x, cy + y, r, g, b);
+		StratPixel(buf, w, h, cx + y, cy + x, r, g, b);
+		StratPixel(buf, w, h, cx - y, cy + x, r, g, b);
+		StratPixel(buf, w, h, cx - x, cy + y, r, g, b);
+		StratPixel(buf, w, h, cx - x, cy - y, r, g, b);
+		StratPixel(buf, w, h, cx - y, cy - x, r, g, b);
+		StratPixel(buf, w, h, cx + y, cy - x, r, g, b);
+		StratPixel(buf, w, h, cx + x, cy - y, r, g, b);
+		y++;
+		if (err < 0) {
+			err += 2 * y + 1;
+		} else {
+			x--;
+			err += 2 * (y - x) + 1;
+		}
+	}
+}
+
+//============================================================================
+// Snapshot rendering
+//============================================================================
+
+static void StratLandColor(LandType land, int& r, int& g, int& b)
+{
+	// Dark palette keeps unit/building markers readable on the minimap.
+	switch (land) {
+		case LAND_WATER:
+		case LAND_RIVER:
+			r = 20; g = 60; b = 140; break;
+		case LAND_ROCK:
+		case LAND_WALL:
+			r = 90; g = 90; b = 90; break;
+		case LAND_TIBERIUM:
+			r = 140; g = 120; b = 20; break;
+		default:
+			r = 30; g = 30; b = 30; break;
+	}
+}
+
+static void StratRenderLeftMap(uint8_t* rgb, HouseClass* me, HouseClass* enemy)
+{
+	const int W = 512;
+	const int H = 256;
+
+	// 1. Terrain: 128x128 cells, each cell 2x2 pixels.
+	for (int cy = 0; cy < 128; cy++) {
+		for (int cx = 0; cx < 128; cx++) {
+			int wx = Map.MapCellX + cx;
+			int wy = Map.MapCellY + cy;
+			int r = 20, g = 20, b = 20;
+			if (StratCellInBounds(wx, wy)) {
+				LandType land = Map[XY_Cell(wx, wy)].Land_Type();
+				StratLandColor(land, r, g, b);
+			}
+			int px = cx * 2;
+			int py = cy * 2;
+			StratFillRect(rgb, W, H, px, py, 2, 2, r, g, b);
+		}
+	}
+
+	// 2. 8x8 sector grid every 32 pixels (one sector = 16 cells).
+	for (int gx = 0; gx < 256; gx += 32) {
+		for (int y = 0; y < 256; y++) {
+			StratPixel(rgb, W, H, gx, y, 60, 60, 60);
+		}
+	}
+	for (int gy = 0; gy < 256; gy += 32) {
+		for (int x = 0; x < 256; x++) {
+			StratPixel(rgb, W, H, x, gy, 60, 60, 60);
+		}
+	}
+
+	// 3. Buildings: footprints in cells, scaled 2 px per cell.
+	for (int i = 0; i < Buildings.Count(); i++) {
+		BuildingClass* b = Buildings.Ptr(i);
+		if (!StratObjectAlive(b) || StratHouseOf(b) == NULL) continue;
+		bool ours = (StratHouseOf(b) == me);
+		if (!ours && StratHouseOf(b) != enemy) continue;
+
+		int r, g, bcol;
+		if (ours) {
+			r = 0; g = 255; bcol = 255; // cyan = ours
+		} else if (b->Class->Type == STRUCT_CONST) {
+			r = 255; g = 255; bcol = 255; // white = enemy construction yard
+		} else {
+			r = 190; g = 190; bcol = 190; // light gray = other enemy structures
+		}
+
+		CELL c = Coord_Cell(b->Coord);
+		int wx = Cell_X(c);
+		int wy = Cell_Y(c);
+		int px = (wx - Map.MapCellX) * 2;
+		int py = (wy - Map.MapCellY) * 2;
+		int pw = b->Class->Width() * 2;
+		int ph = b->Class->Height() * 2;
+		StratFillRect(rgb, W, H, px, py, pw, ph, r, g, bcol);
+	}
+
+	// 4. Units (ground vehicles).
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) == NULL) continue;
+		bool ours = (StratHouseOf(u) == me);
+		if (!ours && StratHouseOf(u) != enemy) continue;
+
+		CELL c = Coord_Cell(u->Center_Coord());
+		int wx = Cell_X(c);
+		int wy = Cell_Y(c);
+		int px = (wx - Map.MapCellX) * 2;
+		int py = (wy - Map.MapCellY) * 2;
+
+		if (!ours && u->Class->Type == UNIT_HARVESTER) {
+			StratFillRect(rgb, W, H, px - 1, py - 1, 4, 4, 255, 255, 0); // yellow 4x4
+		} else if (ours) {
+			StratFillRect(rgb, W, H, px, py, 2, 2, 0, 255, 0);
+		} else {
+			StratFillRect(rgb, W, H, px, py, 2, 2, 255, 0, 0);
+		}
+	}
+
+	// 5. Infantry.
+	for (int i = 0; i < Infantry.Count(); i++) {
+		InfantryClass* inf = Infantry.Ptr(i);
+		if (!StratObjectAlive(inf) || StratHouseOf(inf) == NULL) continue;
+		bool ours = (StratHouseOf(inf) == me);
+		if (!ours && StratHouseOf(inf) != enemy) continue;
+
+		CELL c = Coord_Cell(inf->Center_Coord());
+		int px = (Cell_X(c) - Map.MapCellX) * 2;
+		int py = (Cell_Y(c) - Map.MapCellY) * 2;
+		if (ours) {
+			StratFillRect(rgb, W, H, px, py, 2, 2, 0, 255, 0);
+		} else {
+			StratFillRect(rgb, W, H, px, py, 2, 2, 255, 0, 0);
+		}
+	}
+
+	// 6. Aircraft.
+	for (int i = 0; i < Aircraft.Count(); i++) {
+		AircraftClass* a = Aircraft.Ptr(i);
+		if (!StratObjectAlive(a) || StratHouseOf(a) == NULL) continue;
+		bool ours = (StratHouseOf(a) == me);
+		if (!ours && StratHouseOf(a) != enemy) continue;
+
+		CELL c = Coord_Cell(a->Center_Coord());
+		int px = (Cell_X(c) - Map.MapCellX) * 2;
+		int py = (Cell_Y(c) - Map.MapCellY) * 2;
+		if (ours) {
+			StratFillRect(rgb, W, H, px, py, 2, 2, 0, 255, 0);
+		} else {
+			StratFillRect(rgb, W, H, px, py, 2, 2, 255, 0, 0);
+		}
+	}
+
+	// 7. Vessels.
+	for (int i = 0; i < Vessels.Count(); i++) {
+		VesselClass* v = Vessels.Ptr(i);
+		if (!StratObjectAlive(v) || StratHouseOf(v) == NULL) continue;
+		bool ours = (StratHouseOf(v) == me);
+		if (!ours && StratHouseOf(v) != enemy) continue;
+
+		CELL c = Coord_Cell(v->Center_Coord());
+		int px = (Cell_X(c) - Map.MapCellX) * 2;
+		int py = (Cell_Y(c) - Map.MapCellY) * 2;
+		if (ours) {
+			StratFillRect(rgb, W, H, px, py, 2, 2, 0, 255, 0);
+		} else {
+			StratFillRect(rgb, W, H, px, py, 2, 2, 255, 0, 0);
+		}
+	}
+}
+
+static double StratWeaponRangeCells(TechnoTypeClass const* tt)
+{
+	if (tt == NULL) return 0.0;
+	int best = 0;
+	if (tt->PrimaryWeapon != NULL) {
+		int r = (int)tt->PrimaryWeapon->Range;
+		if (r > best) best = r;
+	}
+	if (tt->SecondaryWeapon != NULL) {
+		int r = (int)tt->SecondaryWeapon->Range;
+		if (r > best) best = r;
+	}
+	if (best <= 0) return 0.0;
+	return (double)best / 256.0;
+}
+
+static void StratZoomCoordToPixel(COORDINATE coord, int originX, int originY, int& px, int& py)
+{
+	double worldX = (double)Coord_X(coord) / 256.0;
+	double worldY = (double)Coord_Y(coord) / 256.0;
+	px = 256 + (int)((worldX - (double)originX) * 8.0 + 0.5);
+	py = (int)((worldY - (double)originY) * 8.0 + 0.5);
+}
+
+static bool StratIsPinkDefense(StructType st)
+{
+	return (st == STRUCT_TESLA || st == STRUCT_TURRET || st == STRUCT_FLAME_TURRET ||
+			st == STRUCT_PILLBOX || st == STRUCT_CAMOPILLBOX);
+}
+
+static bool StratIsPurpleDefense(StructType st)
+{
+	return (st == STRUCT_SAM || st == STRUCT_AAGUN);
+}
+
+static void StratRenderRightZoom(uint8_t* rgb, HouseClass* me, HouseClass* enemy,
+	int centerX, int centerY)
+{
+	const int W = 512;
+	const int H = 256;
+
+	int originX = centerX - 16;
+	int originY = centerY - 16;
+
+	int mapX0 = Map.MapCellX;
+	int mapY0 = Map.MapCellY;
+	int maxOriginX = mapX0 + Map.MapCellWidth - 32;
+	int maxOriginY = mapY0 + Map.MapCellHeight - 32;
+	if (maxOriginX < mapX0) maxOriginX = mapX0;
+	if (maxOriginY < mapY0) maxOriginY = mapY0;
+
+	originX = StratClampInt(originX, mapX0, maxOriginX);
+	originY = StratClampInt(originY, mapY0, maxOriginY);
+	originX = StratClampInt(originX, 0, MAP_CELL_W - 32);
+	originY = StratClampInt(originY, 0, MAP_CELL_H - 32);
+
+	// 1. Terrain at 8x8 px per cell.
+	for (int zy = 0; zy < 32; zy++) {
+		for (int zx = 0; zx < 32; zx++) {
+			int wx = originX + zx;
+			int wy = originY + zy;
+			int r = 15, g = 15, b = 15;
+			if (StratCellInBounds(wx, wy)) {
+				LandType land = Map[XY_Cell(wx, wy)].Land_Type();
+				StratLandColor(land, r, g, b);
+				// Slightly darken the zoom terrain so overlays stand out.
+				r = r / 2 + 8; g = g / 2 + 8; b = b / 2 + 8;
+			}
+			StratFillRect(rgb, W, H, 256 + zx * 8, zy * 8, 8, 8, r, g, b);
+		}
+	}
+	// Cell grid lines.
+	for (int zx = 0; zx <= 32; zx++) {
+		for (int y = 0; y < 256; y++) {
+			StratPixel(rgb, W, H, 256 + zx * 8, y, 35, 35, 35);
+		}
+	}
+	for (int zy = 0; zy <= 32; zy++) {
+		for (int x = 0; x < 256; x++) {
+			StratPixel(rgb, W, H, 256 + x, zy * 8, 35, 35, 35);
+		}
+	}
+
+	if (enemy == NULL && me == NULL) return;
+
+	// 2. Defense range circles (drawn before buildings/units).
+	for (int i = 0; i < Buildings.Count(); i++) {
+		BuildingClass* b = Buildings.Ptr(i);
+		if (!StratObjectAlive(b) || StratHouseOf(b) != enemy) continue;
+		StructType st = b->Class->Type;
+		int r = 0, g = 0, bl = 0;
+		if (StratIsPinkDefense(st)) {
+			r = 255; g = 50; bl = 150;
+		} else if (StratIsPurpleDefense(st)) {
+			r = 160; g = 32; bl = 240;
+		} else {
+			continue;
+		}
+		double rangeCells = StratWeaponRangeCells(b->Class);
+		if (rangeCells <= 0.0) rangeCells = 4.0;
+		int cxp = 0, cyp = 0;
+		StratZoomCoordToPixel(b->Center_Coord(), originX, originY, cxp, cyp);
+		StratDrawCircle(rgb, W, H, cxp, cyp, (int)(rangeCells * 8.0 + 0.5), r, g, bl);
+	}
+	// Enemy rocket infantry AA range circle.
+	if (enemy != NULL) {
+		double e3Range = StratWeaponRangeCells(&InfantryTypeClass::As_Reference(INFANTRY_E3));
+		if (e3Range <= 0.0) e3Range = 4.0;
+		for (int i = 0; i < Infantry.Count(); i++) {
+			InfantryClass* inf = Infantry.Ptr(i);
+			if (!StratObjectAlive(inf) || StratHouseOf(inf) != enemy) continue;
+			if (inf->Class->Type != INFANTRY_E3) continue;
+			int cxp = 0, cyp = 0;
+			StratZoomCoordToPixel(inf->Center_Coord(), originX, originY, cxp, cyp);
+			StratDrawCircle(rgb, W, H, cxp, cyp, (int)(e3Range * 8.0 + 0.5), 160, 32, 240);
+		}
+	}
+
+	// 3. Buildings in the zoom window.
+	for (int i = 0; i < Buildings.Count(); i++) {
+		BuildingClass* b = Buildings.Ptr(i);
+		if (!StratObjectAlive(b) || StratHouseOf(b) == NULL) continue;
+		bool ours = (StratHouseOf(b) == me);
+		if (!ours && StratHouseOf(b) != enemy) continue;
+
+		int r, g, bl;
+		if (ours) {
+			r = 0; g = 255; bl = 255;
+		} else {
+			switch (b->Class->Type) {
+				case STRUCT_CONST:
+					r = 255; g = 0; bl = 0; break;
+				case STRUCT_REFINERY:
+				case STRUCT_STORAGE:
+					r = 255; g = 165; bl = 0; break;
+				case STRUCT_POWER:
+				case STRUCT_ADVANCED_POWER:
+					r = 0; g = 200; bl = 255; break;
+				case STRUCT_WEAP:
+				case STRUCT_BARRACKS:
+				case STRUCT_TENT:
+				case STRUCT_AIRSTRIP:
+				case STRUCT_HELIPAD:
+					r = 200; g = 0; bl = 200; break;
+				default:
+					r = 150; g = 150; bl = 150; break;
+			}
+		}
+
+		CELL c = Coord_Cell(b->Coord);
+		int wx = Cell_X(c);
+		int wy = Cell_Y(c);
+		int px = 256 + (wx - originX) * 8;
+		int py = (wy - originY) * 8;
+		int pw = b->Class->Width() * 8;
+		int ph = b->Class->Height() * 8;
+		StratFillRect(rgb, W, H, px, py, pw, ph, r, g, bl);
+	}
+
+	// 4. Units in the zoom window.
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) == NULL) continue;
+		bool ours = (StratHouseOf(u) == me);
+		if (!ours && StratHouseOf(u) != enemy) continue;
+		int cxp = 0, cyp = 0;
+		StratZoomCoordToPixel(u->Center_Coord(), originX, originY, cxp, cyp);
+		int r, g, bl;
+		if (ours) {
+			r = 0; g = 255; bl = 0;
+		} else if (u->Class->Type == UNIT_HARVESTER) {
+			r = 255; g = 255; bl = 0;
+		} else {
+			r = 255; g = 0; bl = 0;
+		}
+		StratFillRect(rgb, W, H, cxp - 2, cyp - 2, 4, 4, r, g, bl);
+	}
+
+	// 5. Infantry in the zoom window.
+	for (int i = 0; i < Infantry.Count(); i++) {
+		InfantryClass* inf = Infantry.Ptr(i);
+		if (!StratObjectAlive(inf) || StratHouseOf(inf) == NULL) continue;
+		bool ours = (StratHouseOf(inf) == me);
+		if (!ours && StratHouseOf(inf) != enemy) continue;
+		int cxp = 0, cyp = 0;
+		StratZoomCoordToPixel(inf->Center_Coord(), originX, originY, cxp, cyp);
+		int r, g, bl;
+		if (ours) {
+			r = 0; g = 255; bl = 0;
+		} else if (inf->Class->Type == INFANTRY_DOG) {
+			r = 255; g = 100; bl = 0;
+		} else {
+			r = 255; g = 0; bl = 0;
+		}
+		StratFillRect(rgb, W, H, cxp - 2, cyp - 2, 4, 4, r, g, bl);
+	}
+
+	// 6. Aircraft in the zoom window.
+	for (int i = 0; i < Aircraft.Count(); i++) {
+		AircraftClass* a = Aircraft.Ptr(i);
+		if (!StratObjectAlive(a) || StratHouseOf(a) == NULL) continue;
+		bool ours = (StratHouseOf(a) == me);
+		if (!ours && StratHouseOf(a) != enemy) continue;
+		int cxp = 0, cyp = 0;
+		StratZoomCoordToPixel(a->Center_Coord(), originX, originY, cxp, cyp);
+		if (ours) {
+			StratFillRect(rgb, W, H, cxp - 2, cyp - 2, 4, 4, 0, 255, 0);
+		} else {
+			StratFillRect(rgb, W, H, cxp - 2, cyp - 2, 4, 4, 255, 0, 0);
+		}
+	}
+}
+
+//============================================================================
+// Enemy / base queries
+//============================================================================
+
+static HouseClass* StratFindEnemyHouse(HouseClass* house)
+{
+	if (house == NULL) return NULL;
+	if (house->Enemy != HOUSE_NONE) {
+		HouseClass* e = HouseClass::As_Pointer(house->Enemy);
+		if (e != NULL && e != house) return e;
+	}
+	for (int i = 0; i < (int)HOUSE_COUNT; i++) {
+		HouseClass* h = HouseClass::As_Pointer((HousesType)i);
+		if (h != NULL && h != house && !house->Is_Ally(h)) return h;
+	}
+	return NULL;
+}
+
+static BuildingClass* StratFindBuildingOfType(HouseClass* owner, StructType type)
+{
+	if (owner == NULL) return NULL;
+	for (int i = 0; i < Buildings.Count(); i++) {
+		BuildingClass* b = Buildings.Ptr(i);
+		if (!StratObjectAlive(b) || StratHouseOf(b) != owner) continue;
+		if (b->Class->Type == type) return b;
+	}
+	return NULL;
+}
+
+static BuildingClass* StratFindAnyBuilding(HouseClass* owner)
+{
+	if (owner == NULL) return NULL;
+	for (int i = 0; i < Buildings.Count(); i++) {
+		BuildingClass* b = Buildings.Ptr(i);
+		if (!StratObjectAlive(b) || StratHouseOf(b) != owner) continue;
+		return b;
+	}
+	return NULL;
+}
+
+static BuildingClass* StratFindTargetBuilding(HouseClass* owner, const std::string& airTargetType)
+{
+	if (airTargetType == "SILOS_REF") {
+		BuildingClass* b = StratFindBuildingOfType(owner, STRUCT_REFINERY);
+		if (b == NULL) b = StratFindBuildingOfType(owner, STRUCT_STORAGE);
+		if (b == NULL) b = StratFindBuildingOfType(owner, STRUCT_MSLO);
+		if (b != NULL) return b;
+	} else if (airTargetType == "POWER") {
+		BuildingClass* b = StratFindBuildingOfType(owner, STRUCT_POWER);
+		if (b == NULL) b = StratFindBuildingOfType(owner, STRUCT_ADVANCED_POWER);
+		if (b != NULL) return b;
+	} else if (airTargetType == "CONYARD") {
+		BuildingClass* b = StratFindBuildingOfType(owner, STRUCT_CONST);
+		if (b != NULL) return b;
+	} else {
+		// "HARVESTERS": caller handles unit target, fall back to useful
+		// base structures when no exposed harvester exists.
+	}
+	BuildingClass* b = StratFindBuildingOfType(owner, STRUCT_CONST);
+	if (b == NULL) b = StratFindBuildingOfType(owner, STRUCT_WEAP);
+	if (b == NULL) b = StratFindAnyBuilding(owner);
+	return b;
+}
+
+static UnitClass* StratFindAnyHarvester(HouseClass* owner, bool* exposedOnly = NULL,
+	int* outTotal = NULL, int* outExposed = NULL)
+{
+	UnitClass* farthest = NULL;
+	int farthestScore = -1;
+	int total = 0;
+	int exposed = 0;
+
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != owner) continue;
+		if (u->Class->Type != UNIT_HARVESTER) continue;
+		total++;
+
+		// Minimum distance in cells from this harvester to any friendly building.
+		int minDist = 9999;
+		for (int bi = 0; bi < Buildings.Count(); bi++) {
+			BuildingClass* b = Buildings.Ptr(bi);
+			if (!StratObjectAlive(b) || StratHouseOf(b) != owner) continue;
+			int d = StratCoordGridDist(u->Center_Coord(), b->Center_Coord());
+			if (d < minDist) minDist = d;
+		}
+		bool isExposed = (minDist > 12);
+		if (isExposed) exposed++;
+		if (exposedOnly != NULL && *exposedOnly && !isExposed) continue;
+		int score = minDist;
+		if (score > farthestScore) {
+			farthestScore = score;
+			farthest = u;
+		}
+	}
+	if (outTotal != NULL) *outTotal = total;
+	if (outExposed != NULL) *outExposed = exposed;
+	return farthest;
+}
+
+// Picks the enemy harvester farthest away from enemy defensive structures
+// (Tesla coils, gun turrets, pillboxes, flame turrets).
+static UnitClass* StratFindHarvesterFarthestFromTurrets(HouseClass* owner)
+{
+	UnitClass* best = NULL;
+	int bestScore = -1;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != owner) continue;
+		if (u->Class->Type != UNIT_HARVESTER) continue;
+
+		int minDist = 9999;
+		for (int bi = 0; bi < Buildings.Count(); bi++) {
+			BuildingClass* b = Buildings.Ptr(bi);
+			if (!StratObjectAlive(b) || StratHouseOf(b) != owner) continue;
+			StructType st = b->Class->Type;
+			bool isDef = (st == STRUCT_TESLA || st == STRUCT_TURRET || st == STRUCT_PILLBOX ||
+				st == STRUCT_CAMOPILLBOX || st == STRUCT_FLAME_TURRET);
+			if (!isDef) continue;
+			int d = StratCoordGridDist(u->Center_Coord(), b->Center_Coord());
+			if (d < minDist) minDist = d;
+		}
+		if (minDist > bestScore) {
+			bestScore = minDist;
+			best = u;
+		}
+	}
+	return best;
+}
+
+// Returns base center in world cell coordinates.
+static bool StratGetHouseBaseCell(HouseClass* h, int& wx, int& wy)
+{
+	if (h == NULL) return false;
+	BuildingClass* conyard = StratFindBuildingOfType(h, STRUCT_CONST);
+	if (conyard != NULL) {
+		CELL c = Coord_Cell(conyard->Center_Coord());
+		wx = Cell_X(c);
+		wy = Cell_Y(c);
+		return true;
+	}
+	int sx = 0, sy = 0, count = 0;
+	for (int i = 0; i < Buildings.Count(); i++) {
+		BuildingClass* b = Buildings.Ptr(i);
+		if (!StratObjectAlive(b) || StratHouseOf(b) != h) continue;
+		CELL c = Coord_Cell(b->Center_Coord());
+		sx += Cell_X(c);
+		sy += Cell_Y(c);
+		count++;
+	}
+	if (count > 0) {
+		wx = sx / count;
+		wy = sy / count;
+		return true;
+	}
+	return false;
+}
+
+// Zoom center prefers enemy conyard, then mass center of enemy buildings,
+// then any enemy object, then map center.
+static bool StratGetEnemyZoomCenter(HouseClass* enemy, int& wx, int& wy)
+{
+	if (enemy != NULL) {
+		BuildingClass* conyard = StratFindBuildingOfType(enemy, STRUCT_CONST);
+		if (conyard != NULL) {
+			CELL c = Coord_Cell(conyard->Center_Coord());
+			wx = Cell_X(c);
+			wy = Cell_Y(c);
+			return true;
+		}
+		int sx = 0, sy = 0, count = 0;
+		for (int i = 0; i < Buildings.Count(); i++) {
+			BuildingClass* b = Buildings.Ptr(i);
+			if (!StratObjectAlive(b) || StratHouseOf(b) != enemy) continue;
+			CELL c = Coord_Cell(b->Center_Coord());
+			sx += Cell_X(c);
+			sy += Cell_Y(c);
+			count++;
+		}
+		if (count > 0) {
+			wx = sx / count;
+			wy = sy / count;
+			return true;
+		}
+		for (int i = 0; i < Units.Count(); i++) {
+			UnitClass* u = Units.Ptr(i);
+			if (!StratObjectAlive(u) || StratHouseOf(u) != enemy) continue;
+			CELL c = Coord_Cell(u->Center_Coord());
+			wx = Cell_X(c); wy = Cell_Y(c);
+			return true;
+		}
+	}
+	wx = Map.MapCellX + Map.MapCellWidth / 2;
+	wy = Map.MapCellY + Map.MapCellHeight / 2;
+	return (Map.MapCellWidth > 0 && Map.MapCellHeight > 0);
+}
+
+//============================================================================
+// Stats / JSON state
+//============================================================================
+
+struct StratEnemyStats {
+	int tanks;
+	int aa;
+	int ground_turrets;
+	int dogs_near_base;
+	int harvesters_total;
+	int harvesters_exposed;
+	bool conyard_alive;
+	int conyard_hp_pct;
+};
+
+static bool StratIsCombatVehicle(UnitType type)
+{
+	switch (type) {
+		case UNIT_HTANK:
+		case UNIT_MTANK:
+		case UNIT_MTANK2:
+		case UNIT_LTANK:
+		case UNIT_APC:
+		case UNIT_ARTY:
+		case UNIT_V2_LAUNCHER:
+		case UNIT_CHRONOTANK:
+		case UNIT_TESLATANK:
+		case UNIT_MAD:
+		case UNIT_DEMOTRUCK:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static int StratCountHouseCombatVehicles(HouseClass* h)
+{
+	if (h == NULL) return 0;
+	int count = 0;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != h) continue;
+		if (StratIsCombatVehicle(u->Class->Type)) count++;
+	}
+	return count;
+}
+
+static int StratCountHouseInfantry(HouseClass* h)
+{
+	if (h == NULL) return 0;
+	int count = 0;
+	for (int i = 0; i < Infantry.Count(); i++) {
+		InfantryClass* inf = Infantry.Ptr(i);
+		if (StratObjectAlive(inf) && StratHouseOf(inf) == h) count++;
+	}
+	return count;
+}
+
+static int StratCountHouseAircraft(HouseClass* h)
+{
+	if (h == NULL) return 0;
+	int count = 0;
+	for (int i = 0; i < Aircraft.Count(); i++) {
+		AircraftClass* a = Aircraft.Ptr(i);
+		if (StratObjectAlive(a) && StratHouseOf(a) == h) count++;
+	}
+	return count;
+}
+
+static int StratCountHouseVessels(HouseClass* h)
+{
+	if (h == NULL) return 0;
+	int count = 0;
+	for (int i = 0; i < Vessels.Count(); i++) {
+		VesselClass* v = Vessels.Ptr(i);
+		if (StratObjectAlive(v) && StratHouseOf(v) == h) count++;
+	}
+	return count;
+}
+
+static bool StratHouseHasBuilding(HouseClass* h, StructType type)
+{
+	return (StratFindBuildingOfType(h, type) != NULL);
+}
+
+static void StratComputeEnemyStats(HouseClass* me, HouseClass* enemy, StratEnemyStats& st)
+{
+	st.tanks = 0;
+	st.aa = 0;
+	st.ground_turrets = 0;
+	st.dogs_near_base = 0;
+	st.harvesters_total = 0;
+	st.harvesters_exposed = 0;
+	st.conyard_alive = false;
+	st.conyard_hp_pct = 0;
+
+	if (enemy == NULL) return;
+
+	// Buildings.
+	for (int i = 0; i < Buildings.Count(); i++) {
+		BuildingClass* b = Buildings.Ptr(i);
+		if (!StratObjectAlive(b) || StratHouseOf(b) != enemy) continue;
+		StructType type = b->Class->Type;
+		if (type == STRUCT_CONST) {
+			if (!st.conyard_alive) {
+				st.conyard_alive = true;
+				int pct = (int)(b->Health_Ratio() * 100);
+				st.conyard_hp_pct = StratClampInt(pct, 0, 100);
+			}
+		} else if (type == STRUCT_SAM || type == STRUCT_AAGUN) {
+			st.aa++;
+		}
+		if (type == STRUCT_TESLA || type == STRUCT_TURRET || type == STRUCT_FLAME_TURRET ||
+			type == STRUCT_PILLBOX || type == STRUCT_CAMOPILLBOX) {
+			st.ground_turrets++;
+		}
+	}
+
+	// Ground vehicles.
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != enemy) continue;
+		if (u->Class->Type == UNIT_HARVESTER) {
+			st.harvesters_total++;
+			int minDist = 9999;
+			for (int bi = 0; bi < Buildings.Count(); bi++) {
+				BuildingClass* b = Buildings.Ptr(bi);
+				if (!StratObjectAlive(b) || StratHouseOf(b) != enemy) continue;
+				int d = StratCoordGridDist(u->Center_Coord(), b->Center_Coord());
+				if (d < minDist) minDist = d;
+			}
+			if (minDist > 12) st.harvesters_exposed++;
+		} else if (StratIsCombatVehicle(u->Class->Type)) {
+			st.tanks++;
+		}
+	}
+
+	// Enemy rocket infantry counts as mobile AA.
+	for (int i = 0; i < Infantry.Count(); i++) {
+		InfantryClass* inf = Infantry.Ptr(i);
+		if (!StratObjectAlive(inf) || StratHouseOf(inf) != enemy) continue;
+		if (inf->Class->Type == INFANTRY_E3) st.aa++;
+	}
+
+	// Dogs near our base.
+	int myBaseX = 0, myBaseY = 0;
+	if (StratGetHouseBaseCell(me, myBaseX, myBaseY)) {
+		for (int i = 0; i < Infantry.Count(); i++) {
+			InfantryClass* inf = Infantry.Ptr(i);
+			if (!StratObjectAlive(inf) || StratHouseOf(inf) != enemy) continue;
+			if (inf->Class->Type != INFANTRY_DOG) continue;
+			CELL c = Coord_Cell(inf->Center_Coord());
+			int d = StratCellGridDist(Cell_X(c), Cell_Y(c), myBaseX, myBaseY);
+			if (d <= 14) st.dogs_near_base++;
+		}
+	}
+}
+
+static void StratJsonBool(std::string& s, const char* key, bool value, bool comma)
+{
+	s += "\"";
+	s += key;
+	s += "\":";
+	s += (value ? "true" : "false");
+	if (comma) s += ",";
+}
+
+static void StratJsonInt(std::string& s, const char* key, long value, bool comma)
+{
+	char buf[48];
+	sprintf_s(buf, sizeof(buf), "%ld", value);
+	s += "\"";
+	s += key;
+	s += "\":";
+	s += buf;
+	if (comma) s += ",";
+}
+
+static std::string StratBuildStateJson(HouseClass* my, HouseClass* enemy, const StratEnemyStats& st)
+{
+	bool soviet = (my->ActLike == HOUSE_USSR || my->ActLike == HOUSE_UKRAINE || my->ActLike == HOUSE_BAD);
+
+	bool hasHelipadOrAirstrip = StratHouseHasBuilding(my, STRUCT_HELIPAD) || StratHouseHasBuilding(my, STRUCT_AIRSTRIP);
+	bool hasNavalYard = StratHouseHasBuilding(my, STRUCT_SHIP_YARD) || StratHouseHasBuilding(my, STRUCT_SUB_PEN);
+	bool hasTechCenter = StratHouseHasBuilding(my, STRUCT_ADVANCED_TECH) || StratHouseHasBuilding(my, STRUCT_SOVIET_TECH);
+	bool hasChrono = StratHouseHasBuilding(my, STRUCT_CHRONOSPHERE);
+	bool chronoReady = false;
+	if (hasChrono && SPC_CHRONOSPHERE >= 0 && SPC_CHRONOSPHERE < SPC_COUNT) {
+		chronoReady = (my->SuperWeapon[SPC_CHRONOSPHERE].Is_Present() && my->SuperWeapon[SPC_CHRONOSPHERE].Is_Ready());
+	}
+	bool tanyaOrEngReady = false;
+	{
+		int tanyaCount = 0, engCount = 0;
+		for (int i = 0; i < Infantry.Count(); i++) {
+			InfantryClass* inf = Infantry.Ptr(i);
+			if (!StratObjectAlive(inf) || StratHouseOf(inf) != my) continue;
+			if (inf->Class->Type == INFANTRY_TANYA) tanyaCount++;
+			else if (inf->Class->Type == INFANTRY_RENOVATOR) engCount++;
+		}
+		tanyaOrEngReady = (tanyaCount > 0 || engCount > 0);
+		if (!tanyaOrEngReady) {
+			if (my->Can_Build(&InfantryTypeClass::As_Reference(INFANTRY_TANYA), my->ActLike)) tanyaOrEngReady = true;
+			if (my->Can_Build(&InfantryTypeClass::As_Reference(INFANTRY_RENOVATOR), my->ActLike)) tanyaOrEngReady = true;
+		}
+	}
+
+	std::string s;
+	s.reserve(1024);
+	s += "{";
+	s += "\"faction\":";
+	s += (soviet ? "\"soviet\"" : "\"allies\"");
+	s += ",";
+	s += "\"my_state\":{";
+	StratJsonInt(s, "credits", (long)my->Credits, true);
+	StratJsonInt(s, "tanks", (long)StratCountHouseCombatVehicles(my), true);
+	StratJsonInt(s, "infantry", (long)StratCountHouseInfantry(my), true);
+	StratJsonInt(s, "air", (long)StratCountHouseAircraft(my), true);
+	StratJsonInt(s, "navy", (long)StratCountHouseVessels(my), true);
+	StratJsonBool(s, "has_helipad_or_airfield", hasHelipadOrAirstrip, true);
+	StratJsonBool(s, "has_naval_yard", hasNavalYard, true);
+	StratJsonBool(s, "has_tech_center", hasTechCenter, true);
+	StratJsonBool(s, "has_chronosphere", hasChrono, true);
+	StratJsonBool(s, "chronosphere_ready", chronoReady, true);
+	StratJsonBool(s, "tanya_or_eng_ready", tanyaOrEngReady, false);
+	s += "},";
+	s += "\"enemy_state\":{";
+	StratJsonInt(s, "credits_cash", (enemy != NULL) ? (long)enemy->Credits : 0L, true);
+	StratJsonInt(s, "silos_ore_stored", (enemy != NULL) ? (long)enemy->Tiberium : 0L, true);
+	StratJsonInt(s, "power_generated", (enemy != NULL) ? (long)enemy->Power : 0L, true);
+	StratJsonInt(s, "power_consumed", (enemy != NULL) ? (long)enemy->Drain : 0L, true);
+	StratJsonBool(s, "conyard_alive", st.conyard_alive, true);
+	StratJsonInt(s, "conyard_hp_pct", (long)st.conyard_hp_pct, true);
+	StratJsonInt(s, "tanks", (long)st.tanks, true);
+	StratJsonInt(s, "aa_units_and_turrets", (long)st.aa, true);
+	StratJsonInt(s, "ground_turrets", (long)st.ground_turrets, true);
+	StratJsonInt(s, "dogs_near_base", (long)st.dogs_near_base, true);
+	StratJsonInt(s, "harvesters_total", (long)st.harvesters_total, true);
+	StratJsonInt(s, "harvesters_exposed_outside_base", (long)st.harvesters_exposed, false);
+	s += "}";
+	s += "}";
+	return s;
+}
+
+//============================================================================
+// Snapshot builder (game thread, must be fast)
+//============================================================================
+
+static bool StratBuildSnapshot(HouseClass* house, GameSnapshot& snap)
+{
+	if (house == NULL) return false;
+	if (Map.MapCellWidth <= 0 || Map.MapCellHeight <= 0) return false;
+
+	HouseClass* enemy = StratFindEnemyHouse(house);
+
+	int matchId = (int)InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	int snapId = (int)InterlockedIncrement(&g_SnapshotCounter);
+
+	std::vector<uint8_t> rgb((size_t)512 * 256 * 3, 0);
+
+	StratRenderLeftMap(&rgb[0], house, enemy);
+
+	int zoomX = 0, zoomY = 0;
+	if (!StratGetEnemyZoomCenter(enemy, zoomX, zoomY)) {
+		zoomX = Map.MapCellX + Map.MapCellWidth / 2;
+		zoomY = Map.MapCellY + Map.MapCellHeight / 2;
+	}
+	StratRenderRightZoom(&rgb[0], house, enemy, zoomX, zoomY);
+
+	StratEnemyStats stats;
+	StratComputeEnemyStats(house, enemy, stats);
+	InterlockedExchange(&g_DogsNearBase, (LONG)stats.dogs_near_base);
+
+	snap.match_id = (uint64_t)(uint32_t)matchId;
+	snap.snapshot_id = (uint64_t)(uint32_t)snapId;
+	snap.house_id = house->ID;
+	snap.rgb_512x256.swap(rgb);
+	snap.state_json = StratBuildStateJson(house, enemy, stats);
+	return true;
+}
+
+//============================================================================
+// PNG encoding (worker thread) using stb_image_write
+//============================================================================
+
+static void StratStbiWriteCallback(void* context, void* data, int size)
+{
+	std::vector<unsigned char>* out = (std::vector<unsigned char>*)context;
+	if (out == NULL || data == NULL || size <= 0) return;
+	const unsigned char* p = (const unsigned char*)data;
+	out->insert(out->end(), p, p + size);
+}
+
+static bool StratEncodePng(const std::vector<uint8_t>& rgb, int w, int h, std::vector<unsigned char>& png)
+{
+	png.clear();
+	if (w <= 0 || h <= 0) return false;
+	if (rgb.size() < (size_t)w * (size_t)h * 3) return false;
+	int ok = stbi_write_png_to_func(StratStbiWriteCallback, &png, w, h, 3, &rgb[0], w * 3);
+	return (ok != 0 && !png.empty());
+}
+
+//============================================================================
+// System prompt / JSON reply parser
+//============================================================================
+
+static const char* StratSystemPrompt(void)
+{
+	return
+		"You are the supreme macro-strategist AI for Command & Conquer: Red Alert (Remastered).\n"
+		"You command a computer-controlled faction while a tactical layer (AI Boost 3.2) handles micro, pathfinding, base economy and unit production.\n"
+		"Each turn you receive a JSON state of both sides plus a 512x256 composite image:\n"
+		"- LEFT 256x256: full map, 1 cell = 2x2 pixels, dark sector grid every 8x8 sectors (32 px).\n"
+		"  Colors: dark gray = land, blue = water, gray = rock, yellow-brown = ore/gems, green = our units, red = enemy combat units, bright yellow 4x4 = enemy harvesters, cyan = our buildings, white = enemy construction yard, light gray = other enemy buildings.\n"
+		"- RIGHT 256x256: 32x32 cell zoom of the enemy base at 8x8 pixels per cell (centered on the enemy construction yard).\n"
+		"  Enemy buildings: red = construction yard, orange = refinery/storage, light blue = power plants, magenta = war factory/barracks/airfield/helipad, gray = other.\n"
+		"  Enemy dogs = orange 4x4, enemy rocket infantry = red, enemy vehicles = red, enemy harvesters = yellow, our units = green.\n"
+		"  Range circles: pink = enemy ground defenses (Tesla/turret/pillbox/flame turret), purple = enemy anti-air (SAM/AA gun/rocket infantry).\n"
+		"You must adapt your macro strategy to this specific game state and map.\n"
+		"STRATEGY OPTIONS:\n"
+		"- TANK_RUSH: mass tanks and assault the enemy construction yard/war factory.\n"
+		"- HUNT_HARVESTERS: send mobile ground forces to destroy enemy harvesters, prioritizing harvesters farthest from enemy turrets.\n"
+		"- AIR_STRIKE: build helipad/airfield and combat aircraft, then strike the chosen air_target_type.\n"
+		"- TANYA_DROP: build a Chinook transport and Tanya/engineers, drop them behind enemy lines.\n"
+		"- DEFEND: turtle with defenses and keep mobile forces near our base.\n"
+		"- PHASE_INFILTRATION: use phase transport/APC to infiltrate Tanya, spies or engineers into the enemy base.\n"
+		"- CRUISER_SIEGE: build naval shipyard and siege ships to bombard the enemy base.\n"
+		"- SPY_SABOTAGE: infiltrate spies into key enemy buildings (only when enemy dogs are not guarding the base).\n"
+		"- CHRONO_FLANK: build Chrono Tanks and Chronosphere to teleport a strike force into the enemy base from a flank.\n"
+		"You MUST reply with ONE valid JSON object and NOTHING ELSE (no markdown, no explanations, no code fences).\n"
+		"Exact schema:\n"
+		"{\"strategy\":\"TANK_RUSH\",\"air_target_type\":\"CONYARD\",\"attack_side\":\"SOUTH\",\"build_chinook_tanya\":false,\"build_air_combat\":false}\n"
+		"Allowed strategy values: TANK_RUSH, HUNT_HARVESTERS, AIR_STRIKE, TANYA_DROP, DEFEND, PHASE_INFILTRATION, CRUISER_SIEGE, SPY_SABOTAGE, CHRONO_FLANK.\n"
+		"Allowed air_target_type values: CONYARD, SILOS_REF, POWER, HARVESTERS.\n"
+		"Allowed attack_side values: NORTH, SOUTH, EAST, WEST, NE, NW, SE, SW.\n"
+		"build_chinook_tanya: true when Chinook + Tanya/engineer production should be prioritized.\n"
+		"build_air_combat: true when combat aircraft (Longbow/Hind/MiG/Yak) should be prioritized.\n"
+		"Always answer with the JSON object only.";
+}
+
+static std::string StratUpper(const std::string& s)
+{
+	std::string out;
+	out.reserve(s.size());
+	for (size_t i = 0; i < s.size(); i++) {
+		char c = s[i];
+		if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+		out += c;
+	}
+	return out;
+}
+
+static std::string StratTrim(const std::string& s)
+{
+	size_t a = 0;
+	size_t b = s.size();
+	while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
+	while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
+	return s.substr(a, b - a);
+}
+
+static int StratCodeFromName(const std::string& raw)
+{
+	std::string name = StratUpper(StratTrim(raw));
+	if (name == "TANK_RUSH") return LLM_STRAT_TANK_RUSH;
+	if (name == "HUNT_HARVESTERS") return LLM_STRAT_HUNT_HARVESTERS;
+	if (name == "AIR_STRIKE") return LLM_STRAT_AIR_STRIKE;
+	if (name == "TANYA_DROP") return LLM_STRAT_TANYA_DROP;
+	if (name == "DEFEND") return LLM_STRAT_DEFEND;
+	if (name == "PHASE_INFILTRATION") return LLM_STRAT_PHASE_INFILTRATION;
+	if (name == "CRUISER_SIEGE") return LLM_STRAT_CRUISER_SIEGE;
+	if (name == "SPY_SABOTAGE") return LLM_STRAT_SPY_SABOTAGE;
+	if (name == "CHRONO_FLANK") return LLM_STRAT_CHRONO_FLANK;
+	return LLM_STRAT_NONE;
+}
+
+static bool StratJsonExtractString(const std::string& json, const char* key, std::string& out)
+{
+	std::string pat = "\"";
+	pat += key;
+	pat += "\"";
+	size_t pos = json.find(pat);
+	if (pos == std::string::npos) return false;
+	pos = json.find(':', pos + pat.size());
+	if (pos == std::string::npos) return false;
+	pos++;
+	while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) pos++;
+	if (pos >= json.size()) return false;
+	if (json[pos] == '"') {
+		pos++;
+		std::string val;
+		while (pos < json.size() && json[pos] != '"') {
+			if (json[pos] == '\\' && pos + 1 < json.size()) {
+				pos++;
+				val += json[pos];
+			} else {
+				val += json[pos];
+			}
+			pos++;
+		}
+		if (pos >= json.size()) return false;
+		out = val;
+		return true;
+	}
+	size_t start = pos;
+	while (pos < json.size() && json[pos] != ',' && json[pos] != '}' &&
+		json[pos] != ' ' && json[pos] != '\t' && json[pos] != '\r' && json[pos] != '\n') {
+		pos++;
+	}
+	if (pos > start) {
+		out = json.substr(start, pos - start);
+		return true;
+	}
+	return false;
+}
+
+static bool StratJsonExtractBool(const std::string& json, const char* key, bool& out)
+{
+	std::string pat = "\"";
+	pat += key;
+	pat += "\"";
+	size_t pos = json.find(pat);
+	if (pos == std::string::npos) return false;
+	pos = json.find(':', pos + pat.size());
+	if (pos == std::string::npos) return false;
+	pos++;
+	while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) pos++;
+	if (pos >= json.size()) return false;
+	if (json.compare(pos, 4, "true") == 0) { out = true; return true; }
+	if (json.compare(pos, 5, "false") == 0) { out = false; return true; }
+	if (json[pos] == '1') { out = true; return true; }
+	if (json[pos] == '0') { out = false; return true; }
+	return false;
+}
+
+static bool StratParseDirective(const std::string& content, StrategicDirective& d)
+{
+	size_t l = content.find('{');
+	size_t r = content.rfind('}');
+	if (l == std::string::npos || r == std::string::npos || r <= l) return false;
+	std::string json = content.substr(l, r - l + 1);
+
+	std::string stratName;
+	if (!StratJsonExtractString(json, "strategy", stratName)) return false;
+	int code = StratCodeFromName(stratName);
+	if (code == LLM_STRAT_NONE) {
+		StratLogWarn("ParseDirective: unknown strategy '%s', defaulting to TANK_RUSH", stratName.c_str());
+		stratName = "TANK_RUSH";
+		code = LLM_STRAT_TANK_RUSH;
+	}
+	(void)code;
+
+	std::string targetType = "CONYARD";
+	std::string rawTarget;
+	if (StratJsonExtractString(json, "air_target_type", rawTarget)) {
+		std::string up = StratUpper(StratTrim(rawTarget));
+		if (up == "CONYARD" || up == "SILOS_REF" || up == "POWER" || up == "HARVESTERS") {
+			targetType = up;
+		}
+	}
+
+	std::string side = "SOUTH";
+	std::string rawSide;
+	if (StratJsonExtractString(json, "attack_side", rawSide)) {
+		std::string up = StratUpper(StratTrim(rawSide));
+		if (up == "NORTH" || up == "SOUTH" || up == "EAST" || up == "WEST" ||
+			up == "NE" || up == "NW" || up == "SE" || up == "SW") {
+			side = up;
+		}
+	}
+
+	bool chinook = false;
+	bool airCombat = false;
+	StratJsonExtractBool(json, "build_chinook_tanya", chinook);
+	StratJsonExtractBool(json, "build_air_combat", airCombat);
+
+	d.strategy = StratUpper(StratTrim(stratName));
+	d.air_target_type = targetType;
+	d.attack_side = side;
+	d.build_chinook_tanya = chinook;
+	d.build_air_combat = airCombat;
+	return true;
+}
+
+static LONG StratComputeFlags(const StrategicDirective& d, int code)
+{
+	LONG flags = 0;
+	if (d.build_air_combat || code == LLM_STRAT_AIR_STRIKE) flags |= STRAT_FLAG_AIR_COMBAT;
+	if (d.build_chinook_tanya || code == LLM_STRAT_TANYA_DROP) flags |= STRAT_FLAG_CHINOOK_TANYA;
+	if (code == LLM_STRAT_TANYA_DROP || code == LLM_STRAT_PHASE_INFILTRATION || d.build_chinook_tanya) flags |= STRAT_FLAG_TANYA_DROP;
+	return flags;
+}
+
+static void StratPublishDirective(const StrategicDirective& d)
+{
+	LONG curMatch = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	if ((LONG)(uint32_t)(d.match_id & 0xFFFFFFFFULL) != curMatch) {
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lock(g_MailboxMutex);
+		g_ActiveDirective = d;
+		g_ActiveDirective.valid = true;
+	}
+	int code = StratCodeFromName(d.strategy);
+	LONG flags = StratComputeFlags(d, code);
+	// Publish fields before flipping valid/match id.
+	InterlockedExchange(&g_DirectiveStrategy, (LONG)code);
+	InterlockedExchange(&g_DirectiveFlags, flags);
+	InterlockedExchange(&g_DirectiveMatchId, curMatch);
+	InterlockedExchange(&g_DirectiveValid, 1);
+}
+
+//============================================================================
+// Worker thread
+//============================================================================
+
+static void StratProcessSnapshot(GameSnapshot& snap)
+{
+	LONG curMatch = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	if ((LONG)(uint32_t)(snap.match_id & 0xFFFFFFFFULL) != curMatch) {
+		StratLogInfo("strategy worker: stale snapshot (match %u vs current %ld) dropped",
+			(unsigned)(uint32_t)snap.match_id, (long)curMatch);
+		return;
+	}
+
+	std::vector<unsigned char> png;
+	if (!StratEncodePng(snap.rgb_512x256, 512, 256, png)) {
+		StratLogWarn("strategy worker: PNG encode failed");
+		InterlockedExchange(&g_RetryNotBeforeTick, (LONG)(GetTickCount() + 500UL));
+		return;
+	}
+
+	const char* endpoint = (Rule.AILLMEndpoint[0] != 0) ? Rule.AILLMEndpoint : "http://localhost:1234/v1/chat/completions";
+	const char* model = (Rule.AILLMModel[0] != 0) ? Rule.AILLMModel : "local-model";
+	const char* apiKey = (Rule.AILLMApiKey[0] != 0) ? Rule.AILLMApiKey : "lm-studio";
+	int timeoutMs = (Rule.AILLMTimeoutMs > 0) ? Rule.AILLMTimeoutMs : 60000;
+	bool sendImage = Rule.AILLMSendMapImage;
+
+	std::string userText;
+	userText.reserve(snap.state_json.size() + 128);
+	userText += "Current game state JSON:\n";
+	userText += snap.state_json;
+	userText += "\nRespond with the directive JSON object only.";
+
+	std::string body = LLMStrategy_BuildChatBody(model, StratSystemPrompt(), userText, png, sendImage);
+	std::string response;
+	std::string error;
+	DWORD started = GetTickCount();
+	bool ok = LLMStrategy_HttpPost(endpoint, apiKey, body, timeoutMs, response, error);
+	DWORD elapsed = GetTickCount() - started;
+
+	if (!ok) {
+		StratLogWarn("strategy worker: HTTP failed after %lu ms: %s", (unsigned long)elapsed, error.c_str());
+		InterlockedExchange(&g_RetryNotBeforeTick, (LONG)(GetTickCount() + 5000UL));
+		return;
+	}
+
+	std::string content;
+	if (!LLMStrategy_ExtractAssistantContent(response, content)) {
+		StratLogWarn("strategy worker: could not extract assistant content from response (%lu bytes)", (unsigned long)response.size());
+		InterlockedExchange(&g_RetryNotBeforeTick, (LONG)(GetTickCount() + 2000UL));
+		return;
+	}
+
+	StrategicDirective d;
+	if (!StratParseDirective(content, d)) {
+		// Log the raw response tail too: an empty content with finish_reason "length"
+		// means max_tokens was exhausted by reasoning_content (see RULES.H AILLMMaxTokens).
+		const char* rawTail = (response.size() > 500) ? response.c_str() + response.size() - 500 : response.c_str();
+		StratLogWarn("strategy worker: directive JSON parse failed, content: %.200s | raw tail (%lu bytes): %s",
+			content.c_str(), (unsigned long)response.size(), rawTail);
+		InterlockedExchange(&g_RetryNotBeforeTick, (LONG)(GetTickCount() + 2000UL));
+		return;
+	}
+	d.match_id = snap.match_id;
+	d.valid = true;
+
+	// Re-check match id right before publishing so a directive from an old
+	// match can never leak into a newly started scenario.
+	curMatch = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	if ((LONG)(uint32_t)(d.match_id & 0xFFFFFFFFULL) != curMatch) {
+		StratLogInfo("strategy worker: directive discarded, match changed during request");
+		return;
+	}
+	StratPublishDirective(d);
+	InterlockedExchange(&g_RetryNotBeforeTick, 0);
+
+	StratLogInfo("strategy worker: directive published match=%u strategy=%s air_target=%s side=%s chinook=%d air_combat=%d (http %lu ms, png %zu bytes)",
+		(unsigned)(uint32_t)d.match_id, d.strategy.c_str(), d.air_target_type.c_str(), d.attack_side.c_str(),
+		d.build_chinook_tanya ? 1 : 0, d.build_air_combat ? 1 : 0,
+		(unsigned long)elapsed, png.size());
+}
+
+static unsigned __stdcall StratWorkerThreadProc(void* param)
+{
+	(void)param;
+	StratLogInfo("strategy worker thread started");
+	for (;;) {
+		GameSnapshot snap;
+		{
+			std::unique_lock<std::mutex> lock(g_MailboxMutex);
+			while (!g_WorkerStop && !g_HasPendingSnapshot) {
+				g_MailboxCv.wait(lock);
+			}
+			if (g_WorkerStop) break;
+			snap = std::move(g_PendingSnapshot);
+			g_PendingSnapshot = GameSnapshot();
+			g_HasPendingSnapshot = false;
+		}
+		StratProcessSnapshot(snap);
+		InterlockedExchange(&g_WorkerBusy, 0);
+	}
+	StratLogInfo("strategy worker thread stopped");
+	return 0;
+}
+
+static void StratEnsureWorker(void)
+{
+	if (g_WorkerThread != NULL || g_WorkerShutdown) return;
+	unsigned tid = 0;
+	uintptr_t h = _beginthreadex(NULL, 0, StratWorkerThreadProc, NULL, 0, &tid);
+	if (h == 0) {
+		g_WorkerShutdown = true;
+		StratLogWarn("strategy worker thread creation FAILED");
+		return;
+	}
+	g_WorkerThread = (HANDLE)h;
+	StratLogInfo("strategy worker thread created (id=%u)", tid);
+}
+
+//============================================================================
+// Lifecycle / hot-path queries
+//============================================================================
+
+void LLMStrategist_NewMatch(void)
+{
+	InterlockedIncrement(&g_CurrentMatchId);
+	InterlockedExchange(&g_DirectiveValid, 0);
+	InterlockedExchange(&g_DirectiveMatchId, 0);
+	InterlockedExchange(&g_DirectiveStrategy, LLM_STRAT_NONE);
+	InterlockedExchange(&g_DirectiveFlags, 0);
+	InterlockedExchange(&g_DogsNearBase, 0);
+	InterlockedExchange(&g_SnapshotCounter, 0);
+	InterlockedExchange(&g_RetryNotBeforeTick, 0);
+	InterlockedExchange(&g_LastSnapshotFrame, -1000000);
+	InterlockedExchange(&g_ActiveHouseId, -1);
+	for (int i = 0; i < (int)HOUSE_COUNT; i++) {
+		InterlockedExchange(&g_LastOrderFrame[i], -1000000);
+	}
+	{
+		std::lock_guard<std::mutex> lock(g_MailboxMutex);
+		g_ActiveDirective = StrategicDirective();
+		g_PendingSnapshot = GameSnapshot();
+		g_HasPendingSnapshot = false;
+	}
+	StratLogInfo("LLMStrategist_NewMatch: match_id=%ld", (long)InterlockedCompareExchange(&g_CurrentMatchId, 0, 0));
+}
+
+void LLMStrategist_Shutdown(void)
+{
+	if (g_WorkerShutdown && g_WorkerThread == NULL) return;
+	g_WorkerShutdown = true;
+	{
+		std::lock_guard<std::mutex> lock(g_MailboxMutex);
+		g_WorkerStop = true;
+		g_HasPendingSnapshot = false;
+	}
+	g_MailboxCv.notify_all();
+	if (g_WorkerThread != NULL) {
+		WaitForSingleObject(g_WorkerThread, 5000);
+		CloseHandle(g_WorkerThread);
+		g_WorkerThread = NULL;
+	}
+	{
+		std::lock_guard<std::mutex> lock(g_MailboxMutex);
+		g_WorkerStop = false;
+	}
+	StratLogInfo("LLMStrategist_Shutdown: worker stopped");
+}
+
+bool LLMStrategist_DirectiveActive(void)
+{
+	if (InterlockedCompareExchange(&g_DirectiveValid, 0, 0) == 0) return false;
+	LONG cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	LONG dir = InterlockedCompareExchange(&g_DirectiveMatchId, 0, 0);
+	return (dir == cur);
+}
+
+int LLMStrategist_StrategyCode(void)
+{
+	if (!LLMStrategist_DirectiveActive()) return LLM_STRAT_NONE;
+	return (int)InterlockedCompareExchange(&g_DirectiveStrategy, 0, 0);
+}
+
+bool LLMStrategist_StrategyIs(int code)
+{
+	if (!LLMStrategist_DirectiveActive()) return false;
+	return ((int)InterlockedCompareExchange(&g_DirectiveStrategy, 0, 0) == code);
+}
+
+bool LLMStrategist_WantsAirCombat(void)
+{
+	if (!LLMStrategist_DirectiveActive()) return false;
+	LONG flags = InterlockedCompareExchange(&g_DirectiveFlags, 0, 0);
+	if (flags & STRAT_FLAG_AIR_COMBAT) return true;
+	return ((int)InterlockedCompareExchange(&g_DirectiveStrategy, 0, 0) == LLM_STRAT_AIR_STRIKE);
+}
+
+bool LLMStrategist_WantsChinookTanya(void)
+{
+	if (!LLMStrategist_DirectiveActive()) return false;
+	LONG flags = InterlockedCompareExchange(&g_DirectiveFlags, 0, 0);
+	if (flags & STRAT_FLAG_CHINOOK_TANYA) return true;
+	return ((int)InterlockedCompareExchange(&g_DirectiveStrategy, 0, 0) == LLM_STRAT_TANYA_DROP);
+}
+
+bool LLMStrategist_WantsTanyaDrop(void)
+{
+	if (!LLMStrategist_DirectiveActive()) return false;
+	LONG flags = InterlockedCompareExchange(&g_DirectiveFlags, 0, 0);
+	if (flags & STRAT_FLAG_TANYA_DROP) return true;
+	int code = (int)InterlockedCompareExchange(&g_DirectiveStrategy, 0, 0);
+	return (code == LLM_STRAT_TANYA_DROP || code == LLM_STRAT_PHASE_INFILTRATION);
+}
+
+bool LLMStrategist_WantsSpySabotage(void)
+{
+	if (!LLMStrategist_DirectiveActive()) return false;
+	int code = (int)InterlockedCompareExchange(&g_DirectiveStrategy, 0, 0);
+	if (code != LLM_STRAT_SPY_SABOTAGE) return false;
+	return (InterlockedCompareExchange(&g_DogsNearBase, 0, 0) == 0);
+}
+
+bool LLMStrategist_TryGetDirective(StrategicDirective& out)
+{
+	LONG cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	std::lock_guard<std::mutex> lock(g_MailboxMutex);
+	if (!g_ActiveDirective.valid) return false;
+	if ((LONG)(uint32_t)(g_ActiveDirective.match_id & 0xFFFFFFFFULL) != cur) return false;
+	out = g_ActiveDirective;
+	return true;
+}
+
+bool LLMStrategist_PrefersStructure(int struct_type)
+{
+	if (!LLMStrategist_DirectiveActive()) return false;
+	int code = (int)InterlockedCompareExchange(&g_DirectiveStrategy, 0, 0);
+	LONG flags = InterlockedCompareExchange(&g_DirectiveFlags, 0, 0);
+	bool air = (flags & STRAT_FLAG_AIR_COMBAT) != 0;
+	bool chinook = (flags & STRAT_FLAG_CHINOOK_TANYA) != 0;
+	bool tanyaDrop = (flags & STRAT_FLAG_TANYA_DROP) != 0;
+
+	switch ((StructType)struct_type) {
+		case STRUCT_HELIPAD:
+		case STRUCT_AIRSTRIP:
+			return (air || chinook || tanyaDrop ||
+				code == LLM_STRAT_AIR_STRIKE || code == LLM_STRAT_TANYA_DROP ||
+				code == LLM_STRAT_PHASE_INFILTRATION);
+		case STRUCT_CHRONOSPHERE:
+			return (code == LLM_STRAT_CHRONO_FLANK);
+		case STRUCT_SHIP_YARD:
+		case STRUCT_SUB_PEN:
+			return (code == LLM_STRAT_CRUISER_SIEGE);
+		case STRUCT_TESLA:
+		case STRUCT_TURRET:
+		case STRUCT_FLAME_TURRET:
+		case STRUCT_PILLBOX:
+		case STRUCT_CAMOPILLBOX:
+		case STRUCT_SAM:
+		case STRUCT_AAGUN:
+			return (code == LLM_STRAT_DEFEND);
+		case STRUCT_WEAP:
+			return (code == LLM_STRAT_TANK_RUSH || code == LLM_STRAT_HUNT_HARVESTERS ||
+				code == LLM_STRAT_CHRONO_FLANK || code == LLM_STRAT_CRUISER_SIEGE ||
+				code == LLM_STRAT_PHASE_INFILTRATION);
+		case STRUCT_BARRACKS:
+		case STRUCT_TENT:
+			return (code == LLM_STRAT_TANYA_DROP || code == LLM_STRAT_SPY_SABOTAGE ||
+				code == LLM_STRAT_PHASE_INFILTRATION || code == LLM_STRAT_HUNT_HARVESTERS);
+		case STRUCT_ADVANCED_TECH:
+		case STRUCT_SOVIET_TECH:
+			return (code == LLM_STRAT_CHRONO_FLANK || code == LLM_STRAT_CRUISER_SIEGE ||
+				code == LLM_STRAT_PHASE_INFILTRATION);
+		default:
+			return false;
+	}
+}
+
+//============================================================================
+// Directive execution (army / special orders)
+//============================================================================
+
+static void StratComputeFlankWaypoint(const std::string& side, int targetX, int targetY, int& wx, int& wy)
+{
+	int dx = 0, dy = 0;
+	if (side == "NORTH") { dx = 0; dy = -12; }
+	else if (side == "SOUTH") { dx = 0; dy = 12; }
+	else if (side == "EAST") { dx = 12; dy = 0; }
+	else if (side == "WEST") { dx = -12; dy = 0; }
+	else if (side == "NE") { dx = 9; dy = -9; }
+	else if (side == "NW") { dx = -9; dy = -9; }
+	else if (side == "SE") { dx = 9; dy = 9; }
+	else if (side == "SW") { dx = -9; dy = 9; }
+	else { dx = 0; dy = 12; } // SOUTH default
+
+	wx = targetX + dx;
+	wy = targetY + dy;
+	int minX = Map.MapCellX;
+	int maxX = Map.MapCellX + Map.MapCellWidth - 1;
+	int minY = Map.MapCellY;
+	int maxY = Map.MapCellY + Map.MapCellHeight - 1;
+	wx = StratClampInt(wx, minX, maxX);
+	wy = StratClampInt(wy, minY, maxY);
+}
+
+static void StratComputeEdgeWaypoint(const std::string& side, int targetX, int targetY, int& wx, int& wy)
+{
+	int minX = Map.MapCellX;
+	int maxX = Map.MapCellX + Map.MapCellWidth - 1;
+	int minY = Map.MapCellY;
+	int maxY = Map.MapCellY + Map.MapCellHeight - 1;
+	wx = targetX;
+	wy = targetY;
+	if (side == "NORTH") { wy = minY; }
+	else if (side == "SOUTH") { wy = maxY; }
+	else if (side == "EAST") { wx = maxX; }
+	else if (side == "WEST") { wx = minX; }
+	else if (side == "NE") { wx = maxX; wy = minY; }
+	else if (side == "NW") { wx = minX; wy = minY; }
+	else if (side == "SE") { wx = maxX; wy = maxY; }
+	else if (side == "SW") { wx = minX; wy = maxY; }
+	else { wy = maxY; }
+	wx = StratClampInt(wx, minX, maxX);
+	wy = StratClampInt(wy, minY, maxY);
+}
+
+static void StratOrderUnitAttackTarget(UnitClass* u, TARGET target, bool allowTakeFromTeam)
+{
+	if (u == NULL || target == TARGET_NONE) return;
+	if (allowTakeFromTeam && u->Team) {
+		u->Team->Remove(u);
+	}
+	if (u->Mission == MISSION_ATTACK && u->TarCom == target) return;
+	u->Assign_Target(target);
+	u->Assign_Mission(MISSION_ATTACK);
+}
+
+static void StratOrderInfantryAttackTarget(InfantryClass* inf, TARGET target, bool allowTakeFromTeam)
+{
+	if (inf == NULL || target == TARGET_NONE) return;
+	if (inf->Class->IsDog || inf->Class->Type == INFANTRY_MEDIC || inf->Class->Type == INFANTRY_MECHANIC) return;
+	if (allowTakeFromTeam && inf->Team) {
+		inf->Team->Remove(inf);
+	}
+	if (inf->Mission == MISSION_ATTACK && inf->TarCom == target) return;
+	inf->Assign_Target(target);
+	inf->Assign_Mission(MISSION_ATTACK);
+}
+
+static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
+{
+	int ex = 0, ey = 0;
+	if (!StratGetHouseBaseCell(enemy, ex, ey)) return;
+
+	BuildingClass* target = StratFindTargetBuilding(enemy, d.air_target_type);
+	TARGET tgt = (target != NULL) ? target->As_Target() : TARGET_NONE;
+
+	int wx = 0, wy = 0;
+	StratComputeFlankWaypoint(d.attack_side, ex, ey, wx, wy);
+	CELL waypointCell = XY_Cell(wx, wy);
+	TARGET waypointTgt = ::As_Target(waypointCell);
+
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (u->Team) continue; // only free tanks, keep AI Boost teams intact
+		UnitType type = u->Class->Type;
+		if (type == UNIT_HARVESTER || type == UNIT_MCV || type == UNIT_MINELAYER ||
+			type == UNIT_MRJ || type == UNIT_MGG || type == UNIT_TRUCK) continue;
+		if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
+
+		CELL uc = Coord_Cell(u->Center_Coord());
+		int distToWaypoint = StratCellGridDist(Cell_X(uc), Cell_Y(uc), wx, wy);
+		if (distToWaypoint > 10) {
+			if (u->Mission != MISSION_MOVE || u->NavCom != waypointTgt) {
+				u->Assign_Destination(waypointTgt);
+				u->Assign_Mission(MISSION_MOVE);
+			}
+		} else if (tgt != TARGET_NONE) {
+			if (u->Mission != MISSION_ATTACK || u->TarCom != tgt) {
+				u->Assign_Target(tgt);
+				u->Assign_Mission(MISSION_ATTACK);
+			}
+		}
+	}
+}
+
+static void StratOrderHuntHarvesters(HouseClass* house, HouseClass* enemy)
+{
+	UnitClass* harvester = StratFindHarvesterFarthestFromTurrets(enemy);
+	if (harvester == NULL) return;
+	TARGET ht = harvester->As_Target();
+
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		UnitType type = u->Class->Type;
+		if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
+		StratOrderUnitAttackTarget(u, ht, true);
+	}
+	for (int i = 0; i < Infantry.Count(); i++) {
+		InfantryClass* inf = Infantry.Ptr(i);
+		if (!StratObjectAlive(inf) || StratHouseOf(inf) != house) continue;
+		if (!inf->Is_Weapon_Equipped()) continue;
+		StratOrderInfantryAttackTarget(inf, ht, true);
+	}
+}
+
+static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
+{
+	int ex = 0, ey = 0;
+	if (!StratGetHouseBaseCell(enemy, ex, ey)) return;
+
+	BuildingClass* tb = NULL;
+	UnitClass* tu = NULL;
+	if (d.air_target_type == "HARVESTERS") {
+		tu = StratFindAnyHarvester(enemy, NULL, NULL, NULL);
+		if (tu == NULL) tb = StratFindTargetBuilding(enemy, "CONYARD");
+	} else {
+		tb = StratFindTargetBuilding(enemy, d.air_target_type);
+	}
+	TARGET tgt = (tb != NULL) ? tb->As_Target() : ((tu != NULL) ? tu->As_Target() : TARGET_NONE);
+
+	int ew = 0, ew2 = 0;
+	StratComputeEdgeWaypoint(d.attack_side, ex, ey, ew, ew2);
+	CELL edgeCell = XY_Cell(ew, ew2);
+	TARGET edgeTgt = ::As_Target(edgeCell);
+
+	for (int i = 0; i < Aircraft.Count(); i++) {
+		AircraftClass* a = Aircraft.Ptr(i);
+		if (!StratObjectAlive(a) || StratHouseOf(a) != house) continue;
+		if (a->Class->Type == AIRCRAFT_TRANSPORT) continue;
+		if (a->Ammo <= 0) continue;
+		if (a->Team) a->Team->Remove(a);
+
+		bool nearTarget = (tgt != TARGET_NONE && StratCoordGridDist(a->Center_Coord(), ::As_Coord(tgt)) <= 22);
+		if (nearTarget) {
+			if (a->Mission == MISSION_ATTACK && a->TarCom == tgt) continue;
+			a->Assign_Target(tgt);
+			a->Assign_Mission(MISSION_ATTACK);
+		} else {
+			if (a->Mission == MISSION_MOVE && a->NavCom == edgeTgt) continue;
+			a->Assign_Destination(edgeTgt);
+			a->Assign_Mission(MISSION_MOVE);
+		}
+	}
+}
+
+static bool StratIsPassengerInfantry(InfantryClass* inf)
+{
+	if (inf == NULL) return false;
+	InfantryType t = inf->Class->Type;
+	return (t == INFANTRY_TANYA || t == INFANTRY_RENOVATOR || t == INFANTRY_SPY || t == INFANTRY_THIEF);
+}
+
+static void StratOrderLoadPassenger(InfantryClass* inf, TechnoClass* transport)
+{
+	if (inf == NULL || transport == NULL) return;
+	if (inf->Team) inf->Team->Remove(inf);
+	TARGET tt = transport->As_Target();
+	if (inf->Mission == MISSION_ENTER && inf->NavCom == tt) return;
+	inf->Assign_Destination(tt);
+	inf->Assign_Mission(MISSION_ENTER);
+}
+
+static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
+{
+	if (!StratHouseHasBuilding(house, STRUCT_HELIPAD)) return;
+
+	BuildingClass* tb = StratFindTargetBuilding(enemy, d.air_target_type);
+	CELL destCell = 0;
+	bool haveDest = false;
+	if (tb != NULL) {
+		destCell = Coord_Cell(tb->Center_Coord());
+		haveDest = true;
+	} else {
+		int ex = 0, ey = 0;
+		if (StratGetHouseBaseCell(enemy, ex, ey)) {
+			destCell = XY_Cell(ex, ey);
+			haveDest = true;
+		}
+	}
+
+	for (int i = 0; i < Aircraft.Count(); i++) {
+		AircraftClass* a = Aircraft.Ptr(i);
+		if (!StratObjectAlive(a) || StratHouseOf(a) != house) continue;
+		if (a->Class->Type != AIRCRAFT_TRANSPORT) continue;
+		if (a->Team) a->Team->Remove(a);
+
+		if (a->Is_Something_Attached() || a->How_Many() > 0) {
+			if (!haveDest) continue;
+			TARGET dt = ::As_Target(destCell);
+			if (a->Mission != MISSION_UNLOAD) {
+				a->Assign_Destination(dt);
+				a->Assign_Mission(MISSION_UNLOAD);
+			}
+		} else {
+			for (int ii = 0; ii < Infantry.Count(); ii++) {
+				InfantryClass* inf = Infantry.Ptr(ii);
+				if (!StratObjectAlive(inf) || StratHouseOf(inf) != house) continue;
+				if (!StratIsPassengerInfantry(inf)) continue;
+				StratOrderLoadPassenger(inf, a);
+			}
+		}
+	}
+}
+
+static void StratOrderDefend(HouseClass* house, HouseClass* enemy)
+{
+	int bx = 0, by = 0;
+	if (!StratGetHouseBaseCell(house, bx, by)) return;
+	COORDINATE baseCoord = Cell_Coord(XY_Cell(bx, by));
+
+	// Find any enemy unit within 20 cells of our base.
+	UnitClass* threatUnit = NULL;
+	int bestDist = 21;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != enemy) continue;
+		int d = StratCoordGridDist(u->Center_Coord(), baseCoord);
+		if (d < bestDist) {
+			bestDist = d;
+			threatUnit = u;
+		}
+	}
+	TARGET threatTarget = (threatUnit != NULL) ? threatUnit->As_Target() : TARGET_NONE;
+	TARGET baseTarget = ::As_Target(XY_Cell(bx, by));
+
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (u->Team) continue;
+		if (!StratIsCombatVehicle(u->Class->Type)) continue;
+		if (threatTarget != TARGET_NONE) {
+			if (u->Mission == MISSION_ATTACK && u->TarCom == threatTarget) continue;
+			u->Assign_Target(threatTarget);
+			u->Assign_Mission(MISSION_ATTACK);
+		} else {
+			if (u->Mission == MISSION_GUARD_AREA && u->NavCom == baseTarget) continue;
+			u->Assign_Destination(baseTarget);
+			u->Assign_Mission(MISSION_GUARD_AREA);
+		}
+	}
+}
+
+static void StratOrderPhaseInfiltration(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
+{
+	BuildingClass* tb = StratFindTargetBuilding(enemy, d.air_target_type);
+	CELL destCell = 0;
+	bool haveDest = false;
+	if (tb != NULL) {
+		destCell = Coord_Cell(tb->Center_Coord());
+		haveDest = true;
+	} else {
+		int ex = 0, ey = 0;
+		if (StratGetHouseBaseCell(enemy, ex, ey)) {
+			destCell = XY_Cell(ex, ey);
+			haveDest = true;
+		}
+	}
+
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		UnitType type = u->Class->Type;
+		bool transport = false;
+#ifdef FIXIT_PHASETRANSPORT
+		if (type == UNIT_PHASE) transport = true;
+#endif
+		if (type == UNIT_APC) transport = true;
+		if (!transport) continue;
+		if (u->Team) u->Team->Remove(u);
+
+		if (u->Is_Something_Attached() || u->How_Many() > 0) {
+			if (!haveDest) continue;
+			TARGET dt = ::As_Target(destCell);
+			if (u->Mission != MISSION_UNLOAD) {
+				u->Assign_Destination(dt);
+				u->Assign_Mission(MISSION_UNLOAD);
+			}
+		} else {
+			for (int ii = 0; ii < Infantry.Count(); ii++) {
+				InfantryClass* inf = Infantry.Ptr(ii);
+				if (!StratObjectAlive(inf) || StratHouseOf(inf) != house) continue;
+				if (!StratIsPassengerInfantry(inf)) continue;
+				StratOrderLoadPassenger(inf, u);
+			}
+		}
+	}
+}
+
+static void StratOrderCruiserSiege(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
+{
+	BuildingClass* tb = StratFindTargetBuilding(enemy, d.air_target_type);
+	if (tb == NULL) return;
+	TARGET tgt = tb->As_Target();
+
+	for (int i = 0; i < Vessels.Count(); i++) {
+		VesselClass* v = Vessels.Ptr(i);
+		if (!StratObjectAlive(v) || StratHouseOf(v) != house) continue;
+		if (!v->Is_Weapon_Equipped()) continue;
+		if (v->Team) v->Team->Remove(v);
+		if (v->Mission == MISSION_ATTACK && v->TarCom == tgt) continue;
+		v->Assign_Target(tgt);
+		v->Assign_Mission(MISSION_ATTACK);
+	}
+}
+
+static void StratOrderSpySabotage(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
+{
+	if (!LLMStrategist_WantsSpySabotage()) return;
+	BuildingClass* tb = StratFindTargetBuilding(enemy, d.air_target_type);
+	if (tb == NULL) return;
+	TARGET tgt = tb->As_Target();
+
+	for (int i = 0; i < Infantry.Count(); i++) {
+		InfantryClass* inf = Infantry.Ptr(i);
+		if (!StratObjectAlive(inf) || StratHouseOf(inf) != house) continue;
+		if (inf->Class->Type != INFANTRY_SPY) continue;
+		if (inf->Team) inf->Team->Remove(inf);
+		if (inf->Mission == MISSION_CAPTURE && inf->TarCom == tgt) continue;
+		inf->Assign_Target(tgt);
+		inf->Assign_Destination(tgt);
+		inf->Assign_Mission(MISSION_CAPTURE);
+	}
+}
+
+static void StratOrderChronoFlank(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
+{
+	BuildingClass* tb = StratFindTargetBuilding(enemy, d.air_target_type);
+	if (tb == NULL) return;
+	TARGET tgt = tb->As_Target();
+	COORDINATE targetCoord = tb->Center_Coord();
+
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (u->Class->Type != UNIT_CHRONOTANK) continue;
+		if (u->Team) u->Team->Remove(u);
+
+		int dist = StratCoordGridDist(u->Center_Coord(), targetCoord);
+		if (dist <= 20) {
+			if (u->Mission == MISSION_ATTACK && u->TarCom == tgt) continue;
+			u->Assign_Target(tgt);
+			u->Assign_Mission(MISSION_ATTACK);
+		} else if (!u->MoebiusCountDown) {
+			CELL targetCell = Coord_Cell(targetCoord);
+			CELL freeCell = Map.Nearby_Location(targetCell, SPEED_WHEEL, -1, MZONE_NORMAL, false);
+			if (freeCell == 0) continue;
+			u->MoebiusCell = Coord_Cell(u->Coord);
+			u->Teleport_To(freeCell);
+			u->MoebiusCountDown = ChronoTankDuration * TICKS_PER_MINUTE;
+			Scen.Do_BW_Fade();
+			Sound_Effect(VOC_CHRONOTANK1, u->Coord);
+			u->Assign_Target(tgt);
+			u->Assign_Mission(MISSION_ATTACK);
+		}
+	}
+}
+
+static void StratApplyDirective(HouseClass* house)
+{
+	if (house == NULL || house->IsHuman) return;
+	if (!LLMStrategist_DirectiveActive()) return;
+
+	int id = house->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return;
+	long frame = Frame;
+	if (frame <= 0) return;
+
+	long last = InterlockedCompareExchange(&g_LastOrderFrame[id], 0, 0);
+	if (last > 0 && (frame - last) < 90) return;
+	InterlockedExchange(&g_LastOrderFrame[id], (LONG)frame);
+
+	StrategicDirective d;
+	if (!LLMStrategist_TryGetDirective(d)) return;
+	int code = StratCodeFromName(d.strategy);
+	if (code == LLM_STRAT_NONE) return;
+
+	HouseClass* enemy = StratFindEnemyHouse(house);
+	if (enemy == NULL) return;
+
+	switch (code) {
+		case LLM_STRAT_TANK_RUSH:
+			StratOrderTankRush(house, enemy, d);
+			break;
+		case LLM_STRAT_HUNT_HARVESTERS:
+			StratOrderHuntHarvesters(house, enemy);
+			break;
+		case LLM_STRAT_AIR_STRIKE:
+			StratOrderAirStrike(house, enemy, d);
+			break;
+		case LLM_STRAT_TANYA_DROP:
+			StratOrderTanyaDrop(house, enemy, d);
+			break;
+		case LLM_STRAT_DEFEND:
+			StratOrderDefend(house, enemy);
+			break;
+		case LLM_STRAT_PHASE_INFILTRATION:
+			StratOrderPhaseInfiltration(house, enemy, d);
+			break;
+		case LLM_STRAT_CRUISER_SIEGE:
+			StratOrderCruiserSiege(house, enemy, d);
+			break;
+		case LLM_STRAT_SPY_SABOTAGE:
+			StratOrderSpySabotage(house, enemy, d);
+			break;
+		case LLM_STRAT_CHRONO_FLANK:
+			StratOrderChronoFlank(house, enemy, d);
+			break;
+		default:
+			break;
+	}
+}
+
+void LLMStrategist_HouseTick(HouseClass* house)
+{
+	if (house == NULL || house->IsHuman) return;
+	if (!Rule.AIUseLLM) return;
+
+	StratEnsureWorker();
+
+	// Pick the primary AI house whose perspective the snapshot represents.
+	LONG active = InterlockedCompareExchange(&g_ActiveHouseId, 0, 0);
+	if (active < 0) {
+		InterlockedCompareExchange(&g_ActiveHouseId, (LONG)house->ID, -1);
+	}
+
+	// Dispatch a fresh snapshot every 200 game ticks when the worker is idle.
+	long frame = Frame;
+	long lastFrame = InterlockedCompareExchange(&g_LastSnapshotFrame, 0, 0);
+	ULONG retryAt = (ULONG)InterlockedCompareExchange(&g_RetryNotBeforeTick, 0, 0);
+	ULONG now = GetTickCount();
+	bool retryPending = (retryAt != 0 && (LONG)(now - retryAt) < 0);
+	bool due = (frame >= 0 && (frame - lastFrame) >= 200);
+
+	if (due && !retryPending && (int)house->ID == (int)InterlockedCompareExchange(&g_ActiveHouseId, 0, 0)) {
+		if (InterlockedCompareExchange(&g_WorkerBusy, 1, 0) == 0) {
+			GameSnapshot snap;
+			if (StratBuildSnapshot(house, snap)) {
+				bool queued = false;
+				{
+					std::lock_guard<std::mutex> lock(g_MailboxMutex);
+					if (!g_HasPendingSnapshot && !g_WorkerStop) {
+						g_PendingSnapshot = std::move(snap);
+						g_HasPendingSnapshot = true;
+						queued = true;
+					}
+				}
+				if (queued) {
+					InterlockedExchange(&g_LastSnapshotFrame, (LONG)frame);
+					g_MailboxCv.notify_one();
+				} else {
+					InterlockedExchange(&g_WorkerBusy, 0);
+				}
+			} else {
+				InterlockedExchange(&g_WorkerBusy, 0);
+			}
+		}
+	}
+
+	// Apply the currently published directive to this house's forces.
+	StratApplyDirective(house);
+}
+

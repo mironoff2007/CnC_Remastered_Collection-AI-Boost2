@@ -226,6 +226,7 @@
     <ClCompile Include="LCWSTRAW.CPP" />
     <ClCompile Include="LCWUNCMP.CPP" />
     <ClCompile Include="LLMStrategy.cpp" />
+    <ClCompile Include="LLMStrategist.cpp" />
     <ClCompile Include="LINK.CPP" />
     <ClCompile Include="LIST.CPP" />
     <ClCompile Include="LOADDLG.CPP" />
@@ -513,6 +514,7 @@
     <ClInclude Include="AIBOOST_LOG.H" />
     <ClInclude Include="AIBOOST_CRASH.H" />
     <ClInclude Include="LLMStrategy.h" />
+    <ClInclude Include="LLMStrategist.h" />
     <ClInclude Include="LIST.H" />
     <ClInclude Include="LISTNODE.H" />
     <ClInclude Include="LOADDLG.H" />

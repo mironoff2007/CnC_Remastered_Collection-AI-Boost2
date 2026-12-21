@@ -567,6 +567,7 @@ bool RulesClass::General(CCINIClass & ini)
 		AILLMSendMapImage = ini.Get_Bool(MOREQOL, "AILLMSendMapImage", true);
 		AILLMApplyStrategy = ini.Get_Bool(MOREQOL, "AILLMApplyStrategy", true);
 		AILLMTimeoutMs = ini.Get_Int(MOREQOL, "AILLMTimeoutMs", 60000);
+		AILLMMaxTokens = ini.Get_Int(MOREQOL, "AILLMMaxTokens", 8192);
 		AILLMOnlyNavyMinWaterPercent = ini.Get_Int(MOREQOL, "AILLMOnlyNavyMinWaterPercent", 10);
 		ini.Get_String(MOREQOL, "AILLMEndpoint", "http://localhost:1234/v1/chat/completions", AILLMEndpoint, sizeof(AILLMEndpoint));
 		ini.Get_String(MOREQOL, "AILLMModel", "local-model", AILLMModel, sizeof(AILLMModel));
@@ -583,8 +584,8 @@ bool RulesClass::General(CCINIClass & ini)
 			AILLMModel[0] ? AILLMModel : "(empty)",
 			AILLMApiKey[0] ? 1 : 0);
 		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
-			"RulesClass::General: LLM config -> timeout_ms=%d only_navy_min_water=%d%% AIStrategyMode=%d (navy analysis is ONE-TIME at map start)",
-			AILLMTimeoutMs, AILLMOnlyNavyMinWaterPercent, AIStrategyMode);
+			"RulesClass::General: LLM config -> timeout_ms=%d max_tokens=%d only_navy_min_water=%d%% AIStrategyMode=%d (navy analysis is ONE-TIME at map start)",
+			AILLMTimeoutMs, AILLMMaxTokens, AILLMOnlyNavyMinWaterPercent, AIStrategyMode);
 
 		if (!AIUseLLM) {
 			AILog.Log(AI_LOG_WARN, AI_MOD_LLM,

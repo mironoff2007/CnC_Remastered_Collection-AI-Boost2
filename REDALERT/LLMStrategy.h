@@ -1,6 +1,9 @@
 #ifndef LLMSTRATEGY_H
 #define LLMSTRATEGY_H
 
+#include <string>
+#include <vector>
+
 /*
 **	LM Studio (OpenAI compatible) strategy analysis integration.
 **
@@ -40,5 +43,24 @@ int LLMStrategy_GetLastWaterPercent(void);
 
 // Appends a message to aiboost-llm.log when AILLMDebug is enabled.
 void LLMStrategy_Log(const char* text);
+
+// Low-level transport helpers shared with LLMStrategist.cpp (the async
+// macro-strategist layer). They wrap the static implementations in
+// LLMStrategy.cpp so the HTTP / Base64 / JSON parsing code is not duplicated.
+std::string LLMStrategy_BuildChatBody(const std::string& model,
+	const std::string& system_prompt,
+	const std::string& user_text,
+	const std::vector<unsigned char>& png,
+	bool send_image);
+
+bool LLMStrategy_HttpPost(const std::string& endpoint,
+	const std::string& api_key,
+	const std::string& body,
+	int timeout_ms,
+	std::string& response,
+	std::string& error);
+
+bool LLMStrategy_ExtractAssistantContent(const std::string& body,
+	std::string& content);
 
 #endif

@@ -39,6 +39,7 @@
 #include "defines.h" // VOC_COUNT, VOX_COUNT
 #include "SidebarGlyphx.h"
 #include "AIBOOST_LOG.H"
+#include "LLMStrategist.h"
 
 #include <chrono>
 
@@ -690,6 +691,7 @@ extern "C" __declspec(dllexport) void __cdecl CNC_Init(const char *command_line,
 **************************************************************************************************/
 void DLL_Shutdown(void)
 {
+	LLMStrategist_Shutdown();
 	DLLExportClass::Shutdown();
 }
 

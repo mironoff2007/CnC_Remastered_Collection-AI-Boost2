@@ -1,0 +1,110 @@
+//
+// Copyright 2026 AIBoost Project
+//
+// LLMStrategist.h -- Asynchronous LLM macro-strategist layer on top of AI Boost 3.2.
+//
+// The game thread never blocks: every ~200 ticks it hands a composite snapshot
+// (512x256 RGB + JSON state) to a background worker thread through a
+// thread-safe mailbox. The worker compresses the snapshot to PNG in memory,
+// queries LM Studio and publishes a StrategicDirective back into the mailbox.
+// The game loop reads directives only when they belong to the current match.
+//
+
+#ifndef LLMSTRATEGIST_H
+#define LLMSTRATEGIST_H
+
+#include <string>
+#include <vector>
+#include <stdint.h>
+
+class HouseClass;
+
+//----------------------------------------------------------------------------
+// Composite snapshot handed from the game thread to the worker thread.
+//----------------------------------------------------------------------------
+struct GameSnapshot {
+	uint64_t match_id = 0;
+	uint64_t snapshot_id = 0;
+	int house_id = -1;
+	std::vector<uint8_t> rgb_512x256; // Raw RGB buffer (compressed to PNG in background)
+	std::string state_json;
+};
+
+//----------------------------------------------------------------------------
+// Strategic directive published by the LLM and consumed by AI Boost 3.2.
+//----------------------------------------------------------------------------
+struct StrategicDirective {
+	uint64_t match_id = 0;
+	bool valid = false;
+	// Variants of strategy:
+	// "TANK_RUSH", "HUNT_HARVESTERS", "AIR_STRIKE", "TANYA_DROP", "DEFEND",
+	// "PHASE_INFILTRATION", "CRUISER_SIEGE", "SPY_SABOTAGE", "CHRONO_FLANK"
+	std::string strategy = "TANK_RUSH";
+	// Variants of air_target_type: "CONYARD", "SILOS_REF", "POWER", "HARVESTERS"
+	std::string air_target_type = "CONYARD";
+	// Variants of attack_side: "NORTH", "SOUTH", "EAST", "WEST", "NE", "NW", "SE", "SW"
+	std::string attack_side = "SOUTH";
+	bool build_chinook_tanya = false;
+	bool build_air_combat = false;
+};
+
+//----------------------------------------------------------------------------
+// Strategy codes used by the hot-path queries (atomics, no allocation).
+//----------------------------------------------------------------------------
+enum LLMStrategyCode {
+	LLM_STRAT_NONE = -1,
+	LLM_STRAT_TANK_RUSH = 0,
+	LLM_STRAT_HUNT_HARVESTERS = 1,
+	LLM_STRAT_AIR_STRIKE = 2,
+	LLM_STRAT_TANYA_DROP = 3,
+	LLM_STRAT_DEFEND = 4,
+	LLM_STRAT_PHASE_INFILTRATION = 5,
+	LLM_STRAT_CRUISER_SIEGE = 6,
+	LLM_STRAT_SPY_SABOTAGE = 7,
+	LLM_STRAT_CHRONO_FLANK = 8,
+};
+
+//----------------------------------------------------------------------------
+// Lifecycle / integration entry points.
+//----------------------------------------------------------------------------
+
+// Called from HouseClass::Init on every new match start: increments the match
+// id and invalidates any directive left over from the previous match.
+void LLMStrategist_NewMatch(void);
+
+// Per-tick entry point called from HouseClass::AI for AI houses. Throttled
+// internally: dispatches a snapshot when >=200 ticks elapsed and the worker
+// is idle, and applies the active directive to army orders periodically.
+void LLMStrategist_HouseTick(HouseClass* house);
+
+// DLL shutdown: stops and joins the worker thread. Safe to call repeatedly.
+void LLMStrategist_Shutdown(void);
+
+//----------------------------------------------------------------------------
+// Hot-path queries for production code (AI_Building / AI_Unit / AI_Infantry /
+// AI_Aircraft). All of them are lock-free reads of atomics and return false
+// when no directive is active or the directive belongs to an old match.
+//----------------------------------------------------------------------------
+bool LLMStrategist_DirectiveActive(void);
+
+// Returns the current strategy code (LLMStrategyCode) or LLM_STRAT_NONE.
+int LLMStrategist_StrategyCode(void);
+
+// True when the active directive is exactly the given strategy code.
+bool LLMStrategist_StrategyIs(int code);
+
+// Production-side flags requested by the LLM.
+bool LLMStrategist_WantsAirCombat(void);
+bool LLMStrategist_WantsChinookTanya(void);
+bool LLMStrategist_WantsTanyaDrop(void);   // TANYA_DROP or PHASE_INFILTRATION
+bool LLMStrategist_WantsSpySabotage(void); // SPY_SABOTAGE and no dogs near enemy base
+
+// Full directive copy (thread-safe). Returns false when none is active.
+bool LLMStrategist_TryGetDirective(StrategicDirective& out);
+
+// True when the active directive wants the given StructType built with
+// high priority (takes an int so callers do not need LLMStrategist.h to
+// include the game enum headers).
+bool LLMStrategist_PrefersStructure(int struct_type);
+
+#endif // LLMSTRATEGIST_H

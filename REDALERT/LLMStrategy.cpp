@@ -842,7 +842,9 @@ static std::string LLM_Build_Chat_Body(const std::string& model, const std::stri
 	std::string body;
 	body.reserve(prompt.size() + png.size() * 2 + 512);
 	body += "{\"model\":\"" + LLM_Json_Escape(model) + "\",";
-	body += "\"temperature\":0.1,\"max_tokens\":512,\"stream\":false,";
+	// Reasoning models burn the whole budget on reasoning_content unless max_tokens is generous.
+	long navyMaxTokens = (Rule.AILLMMaxTokens > 0) ? Rule.AILLMMaxTokens : 512;
+	body += "\"temperature\":0.1,\"max_tokens\":" + LLM_Num_To_String(navyMaxTokens) + ",\"stream\":false,";
 	body += "\"messages\":[";
 	body += "{\"role\":\"system\",\"content\":\"You are a concise military strategy analyst. Follow the output format strictly.\"},";
 	body += "{\"role\":\"user\",\"content\":";
@@ -1065,4 +1067,52 @@ bool LLMStrategy_RequestNavyAnalysis(int house_id, int faction_is_soviet)
 		thread_id, (void*)h);
 	
 	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers for LLMStrategist.cpp (async macro-strategist layer)
+// ---------------------------------------------------------------------------
+
+std::string LLMStrategy_BuildChatBody(const std::string& model,
+	const std::string& system_prompt,
+	const std::string& user_text,
+	const std::vector<unsigned char>& png,
+	bool send_image)
+{
+	std::string body;
+	body.reserve(system_prompt.size() + user_text.size() + png.size() * 2 + 512);
+	body += "{\"model\":\"" + LLM_Json_Escape(model) + "\",";
+	// Reasoning models burn the whole budget on reasoning_content unless max_tokens is generous.
+	long stratMaxTokens = (Rule.AILLMMaxTokens > 0) ? Rule.AILLMMaxTokens : 256;
+	body += "\"temperature\":0.2,\"max_tokens\":" + LLM_Num_To_String(stratMaxTokens) + ",\"stream\":false,";
+	body += "\"messages\":[";
+	body += "{\"role\":\"system\",\"content\":\"" + LLM_Json_Escape(system_prompt) + "\"},";
+	body += "{\"role\":\"user\",\"content\":";
+	if (send_image && !png.empty()) {
+		std::string b64 = LLM_Base64_Encode(&png[0], png.size());
+		body += "[{\"type\":\"text\",\"text\":\"" + LLM_Json_Escape(user_text) + "\"},";
+		body += "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,";
+		body += b64;
+		body += "\"}}]";
+	} else {
+		body += "\"" + LLM_Json_Escape(user_text) + "\"";
+	}
+	body += "}]}";
+	return body;
+}
+
+bool LLMStrategy_HttpPost(const std::string& endpoint,
+	const std::string& api_key,
+	const std::string& body,
+	int timeout_ms,
+	std::string& response,
+	std::string& error)
+{
+	return LLM_Http_Post(endpoint, api_key, body, timeout_ms, response, error);
+}
+
+bool LLMStrategy_ExtractAssistantContent(const std::string& body,
+	std::string& content)
+{
+	return LLM_Extract_Assistant_Content(body, content);
 }

@@ -133,6 +133,7 @@
 #include	"function.h"
 #include	"vortex.h"
 #include	"LLMStrategy.h"
+#include	"LLMStrategist.h"
 #include	"AIBOOST_LOG.H"
 
 //#include "WolDebug.h"
@@ -925,6 +926,7 @@ void HouseClass::Init(void)
 	}
 
 	LLMStrategy_Reset();
+	LLMStrategist_NewMatch();
 }
 
 // Object selection list is switched with player context for GlyphX. ST - 8/7/2019 10:11AM
@@ -987,6 +989,7 @@ void HouseClass::AI(void)
 		// LM Studio analysis as soon as the map starts - independent of base
 		// building state / IQ. The request itself is sent only once per house.
 		AI_UpdateLLMNavyAnalysis();
+		LLMStrategist_HouseTick(this);
 	}
 
 	/*
@@ -7276,6 +7279,39 @@ int HouseClass::AI_Building(void)
 			}
 		}
 
+		// LLM macro-strategist preferences (LLMStrategist): queue structures
+		// demanded by the active directive as urgent choices when the base AI
+		// did not already queue them.
+		if (LLMStrategist_DirectiveActive()) {
+			static const StructType LLMPreferredStructures[] = {
+				STRUCT_HELIPAD, STRUCT_AIRSTRIP, STRUCT_SHIP_YARD, STRUCT_SUB_PEN,
+				STRUCT_CHRONOSPHERE, STRUCT_ADVANCED_TECH, STRUCT_SOVIET_TECH,
+				STRUCT_WEAP, STRUCT_BARRACKS, STRUCT_TENT, STRUCT_TESLA,
+				STRUCT_TURRET, STRUCT_FLAME_TURRET, STRUCT_PILLBOX, STRUCT_SAM, STRUCT_AAGUN
+			};
+			for (int pi = 0; pi < (int)(sizeof(LLMPreferredStructures) / sizeof(LLMPreferredStructures[0])); pi++) {
+				StructType st = LLMPreferredStructures[pi];
+				if (!LLMStrategist_PrefersStructure((int)st)) continue;
+				bool already = false;
+				for (int ci = 0; ci < BuildChoice.Count(); ci++) {
+					if (BuildChoice.Ptr(ci)->Structure == st) { already = true; break; }
+				}
+				if (already) continue;
+				int limit = 1;
+				if (st == STRUCT_WEAP || st == STRUCT_BARRACKS || st == STRUCT_TENT) limit = 2;
+				else if (st == STRUCT_TESLA || st == STRUCT_TURRET || st == STRUCT_FLAME_TURRET || st == STRUCT_PILLBOX || st == STRUCT_SAM || st == STRUCT_AAGUN) limit = 4;
+				if ((int)BQuantity[st] >= limit) continue;
+				b = &BuildingTypeClass::As_Reference(st);
+				bool needsPower = (st == STRUCT_TESLA || st == STRUCT_SAM || st == STRUCT_AAGUN || st == STRUCT_CHRONOSPHERE || st == STRUCT_ADVANCED_TECH || st == STRUCT_SOVIET_TECH);
+				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome) && (!needsPower || Power_Fraction() >= 1)) {
+					choiceptr = BuildChoice.Alloc();
+					if (choiceptr != NULL) {
+						*choiceptr = BuildChoiceClass(URGENCY_HIGH, st);
+					}
+				}
+			}
+		}
+
 
 		//All done. Lets pick one to build:
 		/*
@@ -7291,11 +7327,24 @@ int HouseClass::AI_Building(void)
 		}
 		if (best != URGENCY_NONE) {
 			if (best == URGENCY_HIGH) {
+				bool llmPick = false;
+				// LLM macro-strategist preferred structure wins ties between
+				// equally urgent choices.
+				if (LLMStrategist_DirectiveActive()) {
+					for (int index = 0; index < BuildChoice.Count(); index++) {
+						if (BuildChoice.Ptr(index)->Urgency == best &&
+							LLMStrategist_PrefersStructure((int)BuildChoice.Ptr(index)->Structure)) {
+							bestindex = index;
+							llmPick = true;
+							break;
+						}
+					}
+				}
 				// When the LLM demands a dock (use_navy / only_navy), prefer it over
 				// other equally urgent choices: ties go to the first queued entry and
 				// the naval block is queued after power/refinery/defense, which delayed
 				// the dock by minutes in tests.
-				if (LLMDemandsDock) {
+				if (!llmPick && LLMDemandsDock) {
 					for (int index = 0; index < BuildChoice.Count(); index++) {
 						StructType st = BuildChoice.Ptr(index)->Structure;
 						if ((st == STRUCT_SHIP_YARD || st == STRUCT_SUB_PEN) && BuildChoice.Ptr(index)->Urgency == best) {
@@ -7544,6 +7593,26 @@ int HouseClass::AI_Unit(void)
 				if (utype->Type == UNIT_MAD) { // Give the Mad Tank a own prio level
 					counter[index] = 5;
 				}
+				// LLM macro-strategist production priorities (LLMStrategist).
+				if (LLMStrategist_DirectiveActive()) {
+					if (utype->Type == UNIT_HTANK || utype->Type == UNIT_MTANK || utype->Type == UNIT_MTANK2 || utype->Type == UNIT_LTANK) {
+						if (LLMStrategist_StrategyIs(LLM_STRAT_TANK_RUSH) || LLMStrategist_StrategyIs(LLM_STRAT_CHRONO_FLANK) || LLMStrategist_StrategyIs(LLM_STRAT_HUNT_HARVESTERS)) {
+							counter[index] += 60;
+						}
+					}
+					if (utype->Type == UNIT_CHRONOTANK) {
+						if (LLMStrategist_StrategyIs(LLM_STRAT_TANK_RUSH) || LLMStrategist_StrategyIs(LLM_STRAT_CHRONO_FLANK)) {
+							counter[index] += 25;
+						}
+					}
+					if (utype->Type == UNIT_ARTY || utype->Type == UNIT_V2_LAUNCHER) {
+						if (LLMStrategist_StrategyIs(LLM_STRAT_CRUISER_SIEGE)) counter[index] += 25;
+						else if (LLMStrategist_StrategyIs(LLM_STRAT_DEFEND)) counter[index] += 10;
+					}
+					if (utype->Type == UNIT_APC && LLMStrategist_WantsChinookTanya()) {
+						counter[index] += 20;
+					}
+				}
 			}
 			else {
 				counter[index] = 0;
@@ -7599,7 +7668,7 @@ int HouseClass::AI_Vessel(void)
 	}
 
 	//It's not an Nava war, don't build too much of it (90% change of skipping it)
-	if (!AIDetectedNavalWar && !IsHuman) {
+	if (!AIDetectedNavalWar && !LLMStrategist_StrategyIs(LLM_STRAT_CRUISER_SIEGE) && !IsHuman) {
 		if (Percent_Chance(90)) {
 			return(TICKS_PER_SECOND);
 		}
@@ -7711,6 +7780,18 @@ int HouseClass::AI_Vessel(void)
 
 	if (IsBaseBuilding) {
 		//Added by Bast75, this was empy, result no naval units in skirmish. We want them!!!
+
+		// LLM macro-strategist: CRUISER_SIEGE prioritizes the heavy siege ship.
+		if (LLMStrategist_StrategyIs(LLM_STRAT_CRUISER_SIEGE)) {
+			if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_CA), ActLike)) {
+				BuildVessel = VESSEL_CA;
+				return(TICKS_PER_SECOND);
+			}
+			if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_MISSILESUB), ActLike)) {
+				BuildVessel = VESSEL_MISSILESUB;
+				return(TICKS_PER_SECOND);
+			}
+		}
 
 		//allies, x change of first unit, otherwise x change of second unit, else make the 3rth one.
 		if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_PT), ActLike) && Percent_Chance(Rule.AIAlliesVesselPTPercentage))
@@ -7935,12 +8016,16 @@ int HouseClass::AI_Infantry(void)
 
 					case INFANTRY_RENOVATOR: //engineer
 						if ((int)IQuantity[INFANTRY_RENOVATOR] < Rule.AIMaxEngineers) {
-							typetrack[count].Value = 1;
+							typetrack[count].Value = LLMStrategist_WantsTanyaDrop() ? 8 : 1;
 						}
 						break;
 
 					case INFANTRY_TANYA:
-						if ((int)IQuantity[INFANTRY_TANYA] < 2) {
+						if (LLMStrategist_WantsTanyaDrop() || LLMStrategist_WantsChinookTanya()) {
+							if ((int)IQuantity[INFANTRY_TANYA] < 4) {
+								typetrack[count].Value = 18;
+							}
+						} else if ((int)IQuantity[INFANTRY_TANYA] < 2) {
 							typetrack[count].Value = 2;
 						}
 						break;
@@ -7970,7 +8055,11 @@ int HouseClass::AI_Infantry(void)
 						break;
 
 					case INFANTRY_SPY: // added the Spy by Bast75. Disabled again, The AI always sees everything, so no spy needed.
-						if ((int)IQuantity[INFANTRY_SPY] < 1) {
+						if (LLMStrategist_WantsSpySabotage() || LLMStrategist_StrategyIs(LLM_STRAT_PHASE_INFILTRATION)) {
+							if ((int)IQuantity[INFANTRY_SPY] < 2) {
+								typetrack[count].Value = 15;
+							}
+						} else if ((int)IQuantity[INFANTRY_SPY] < 1) {
 							typetrack[count].Value = 1;
 						}
 						break;
@@ -8027,16 +8116,44 @@ int HouseClass::AI_Aircraft(void)
 {
 	assert(Houses.ID(this) == ID);
 
-	if (!IsHuman && IQ >= Rule.IQAircraft) {
+	bool llmWantAir = LLMStrategist_WantsAirCombat();
+	bool llmWantTransport = LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop();
+
+	if (!IsHuman && (IQ >= Rule.IQAircraft || llmWantAir || llmWantTransport)) {
 		if (BuildAircraft != AIRCRAFT_NONE) return(TICKS_PER_SECOND);
 
 		//If aircraft is in production, skip - Mini Franki
 		if (AircraftInProduction) return(TICKS_PER_SECOND);
 
 		if ((int)CurAircraft >= Control.MaxAircraft) return(TICKS_PER_SECOND);
-		if ((int)CurAircraft > AIMaxAirNr) return(TICKS_PER_SECOND);
+		if ((int)CurAircraft > AIMaxAirNr && !llmWantAir && !llmWantTransport) return(TICKS_PER_SECOND);
 
-		if (Percent_Chance(70)) {
+		// LLM macro-strategist: Chinook transport for Tanya drop / phase infiltration.
+		if (llmWantTransport &&
+			BQuantity[STRUCT_HELIPAD] > 0 &&
+			(int)AQuantity[AIRCRAFT_TRANSPORT] < 1 &&
+			Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_TRANSPORT), ActLike) &&
+			AircraftTypeClass::As_Reference(AIRCRAFT_TRANSPORT).Level <= (unsigned)Control.TechLevel) {
+			BuildAircraft = AIRCRAFT_TRANSPORT;
+			return(TICKS_PER_SECOND);
+		}
+
+		// Helipad combat aircraft (Longbow / Hind).
+		if (llmWantAir) {
+			if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW), ActLike) &&
+				AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW).Level <= (unsigned)Control.TechLevel &&
+				BQuantity[STRUCT_HELIPAD] > AQuantity[AIRCRAFT_LONGBOW] + AQuantity[AIRCRAFT_HIND]) {
+				BuildAircraft = AIRCRAFT_LONGBOW;
+				return(TICKS_PER_SECOND);
+			}
+			if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_HIND), ActLike) &&
+				AircraftTypeClass::As_Reference(AIRCRAFT_HIND).Level <= (unsigned)Control.TechLevel &&
+				BQuantity[STRUCT_HELIPAD] > AQuantity[AIRCRAFT_LONGBOW] + AQuantity[AIRCRAFT_HIND]) {
+				BuildAircraft = AIRCRAFT_HIND;
+				return(TICKS_PER_SECOND);
+			}
+		}
+		else if (Percent_Chance(70)) {
 			if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW), ActLike) &&
 				AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW).Level <= (unsigned)Control.TechLevel &&
 				BQuantity[STRUCT_HELIPAD] > AQuantity[AIRCRAFT_LONGBOW] + AQuantity[AIRCRAFT_HIND]) {
@@ -8053,7 +8170,22 @@ int HouseClass::AI_Aircraft(void)
 			}
 		}
 
-		if (Percent_Chance(70)) {
+		// Airstrip combat aircraft (MiG / Yak).
+		if (llmWantAir) {
+			if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_MIG), ActLike) &&
+				AircraftTypeClass::As_Reference(AIRCRAFT_MIG).Level <= (unsigned)Control.TechLevel &&
+				BQuantity[STRUCT_AIRSTRIP] > AQuantity[AIRCRAFT_MIG] + AQuantity[AIRCRAFT_YAK]) {
+				BuildAircraft = AIRCRAFT_MIG;
+				return(TICKS_PER_SECOND);
+			}
+			if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_YAK), ActLike) &&
+				AircraftTypeClass::As_Reference(AIRCRAFT_YAK).Level <= (unsigned)Control.TechLevel &&
+				BQuantity[STRUCT_AIRSTRIP] > AQuantity[AIRCRAFT_MIG] + AQuantity[AIRCRAFT_YAK]) {
+				BuildAircraft = AIRCRAFT_YAK;
+				return(TICKS_PER_SECOND);
+			}
+		}
+		else if (Percent_Chance(70)) {
 			if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_MIG), ActLike) &&
 				AircraftTypeClass::As_Reference(AIRCRAFT_MIG).Level <= (unsigned)Control.TechLevel &&
 				BQuantity[STRUCT_AIRSTRIP] > AQuantity[AIRCRAFT_MIG] + AQuantity[AIRCRAFT_YAK]) {

@@ -93,6 +93,7 @@ class RulesClass {
 		bool AILLMSendMapImage = true;
 		bool AILLMApplyStrategy = true;
 		int AILLMTimeoutMs = 60000;
+		int AILLMMaxTokens = 8192;
 		int AILLMOnlyNavyMinWaterPercent = 10;
 		char AILLMEndpoint[256] = {0};
 		char AILLMModel[128] = {0};
