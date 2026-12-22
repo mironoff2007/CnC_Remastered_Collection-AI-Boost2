@@ -7483,6 +7483,78 @@ int HouseClass::AI_Building(void)
 		}
 
 
+		// ---------------------------------------------------------------------------
+		// Strategic tech-up (LLM directive + steady base development).
+		// The generic queue below is dominated by cheap power/defence entries, so the
+		// LLM's requested capability (air units / tech centre) never wins the "most
+		// urgent" pick and the AI stays a power-plant + turret bot. Here the next
+		// missing unlock is queued at URGENCY_CRITICAL so it is chosen regardless of
+		// the other entries. Chain: radar (dome) -> tech centre -> helipad (air).
+		// ---------------------------------------------------------------------------
+		if (!IsHuman) {
+			bool strat_soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
+			bool want_air = false;
+			bool want_tech = false;
+			if (LLMStrategist_DirectiveActive()) {
+				if (LLMStrategist_WantsAirCombat() || LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop()) {
+					want_air = true;
+				}
+				if (LLMStrategist_PrefersStructure((int)STRUCT_SOVIET_TECH) || LLMStrategist_PrefersStructure((int)STRUCT_ADVANCED_TECH)) {
+					want_tech = true;
+				}
+			}
+			// Default dynamic strategy (modes 1/2): tech up once the economy is running,
+			// otherwise the AI never builds radar/tech centre/air on its own.
+			if ((AIPersonalStrategyMode == 1 || AIPersonalStrategyMode == 2)
+				&& BQuantity[STRUCT_REFINERY] > 0 && BQuantity[STRUCT_WEAP] > 0 && CurBuildings >= 8) {
+				want_tech = true;
+				want_air = true;
+			}
+			if (want_tech || want_air) {
+				StructType tech_type = strat_soviet ? STRUCT_SOVIET_TECH : STRUCT_ADVANCED_TECH;
+				bool has_dome = (BQuantity[STRUCT_RADAR] > 0);
+				bool has_tech = (BQuantity[tech_type] > 0);
+				bool has_air_prod = (BQuantity[STRUCT_HELIPAD] > 0 || BQuantity[STRUCT_AIRSTRIP] > 0);
+				StructType strat = STRUCT_NONE;
+				if (!has_dome) {
+					strat = STRUCT_RADAR;			// prerequisite of tech centre and air
+				}
+				else if (want_tech && !has_tech) {
+					strat = tech_type;
+				}
+				else if (want_air && !has_air_prod) {
+					// Soviet: airfield (MiG/Yak). Allied: helipad (Longbow/Hind).
+					strat = strat_soviet ? STRUCT_AIRSTRIP : STRUCT_HELIPAD;
+				}
+				if (strat != STRUCT_NONE && !Is_Build_Banned(strat)) {
+					b = &BuildingTypeClass::As_Reference(strat);
+					bool can_build = Can_Build(b, ActLike);
+					bool affordable = (b->Cost_Of() < money || hasincome);
+					if (can_build && affordable) {
+						choiceptr = BuildChoice.Alloc();
+						if (choiceptr != NULL) {
+							*choiceptr = BuildChoiceClass(URGENCY_CRITICAL, strat);
+							if (AILog.IsEnabled()) {
+								AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+									"AI_Building strategic target: house=%d type=%d llm_air=%d want_tech=%d want_air=%d mode=%d power=%d drain=%d",
+									(int)ID, (int)strat, (int)LLMStrategist_WantsAirCombat(), (int)want_tech, (int)want_air,
+									AIPersonalStrategyMode, Power, Drain);
+							}
+						}
+					} else if (AILog.IsEnabled()) {
+						static unsigned long last_strat_block_log = 0;
+						unsigned long nowt = GetTickCount();
+						if ((unsigned long)(nowt - last_strat_block_log) >= 5000u) {
+							last_strat_block_log = nowt;
+							AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+								"AI_Building strategic target blocked: house=%d type=%d can_build=%d cost=%d money=%d hasincome=%d power=%d drain=%d",
+								(int)ID, (int)strat, (int)can_build, b->Cost_Of(), money, (int)hasincome, Power, Drain);
+						}
+					}
+				}
+			}
+		}
+
 		//All done. Lets pick one to build:
 		/*
 		**	Pick the choice that is the most urgent.
@@ -7498,7 +7570,22 @@ int HouseClass::AI_Building(void)
 			}
 		}
 		if (best != URGENCY_NONE) {
-			if (best == URGENCY_HIGH) {
+			if (best == URGENCY_CRITICAL) {
+				// Strategic target (LLM capability / tech-up) - always picked first.
+				for (int index = 0; index < BuildChoice.Count(); index++) {
+					if (BuildChoice.Ptr(index)->Urgency == URGENCY_CRITICAL && !Is_Build_Banned(BuildChoice.Ptr(index)->Structure)) {
+						bestindex = index;
+						break;
+					}
+				}
+				BuildStructure = BuildChoice.Ptr(bestindex)->Structure;
+				if (AILog.IsEnabled()) {
+					AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+						"AI_Building DECISION: house=%d, building=%d, urgency=CRITICAL, cur_buildings=%d, max=%d",
+						(int)ID, BuildStructure, CurBuildings, AIMaxBuildings);
+				}
+			}
+			else if (best == URGENCY_HIGH) {
 				bool llmPick = false;
 				// LLM macro-strategist preferred structure wins ties between
 				// equally urgent choices.

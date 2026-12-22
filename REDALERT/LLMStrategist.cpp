@@ -1088,6 +1088,9 @@ static const char* StratSystemPrompt(void)
 		"Allowed strategy values: TANK_RUSH, HUNT_HARVESTERS, AIR_STRIKE, TANYA_DROP, DEFEND, PHASE_INFILTRATION, CRUISER_SIEGE, SPY_SABOTAGE, CHRONO_FLANK.\n"
 		"Allowed air_target_type values: CONYARD, SILOS_REF, POWER, HARVESTERS.\n"
 		"Allowed attack_side values: NORTH, SOUTH, EAST, WEST, NE, NW, SE, SW.\n"
+		"FACTION NOTES: the soviet faction has NO siege cruiser - never choose CRUISER_SIEGE for soviet (prefer AIR_STRIKE, TANK_RUSH, PHASE_INFILTRATION or CHRONO_FLANK).\n"
+		"Both factions can build a radar, then a tech centre, a helipad (Longbow/Hind) and an airfield (MiG/Yak); AIR_STRIKE and TANYA_DROP require those.\n"
+		"Vary your strategy over time: if my_state already has many tanks/navy/air relative to the enemy, pick a different strategy that exploits the enemy's weakness shown in the state and image.\n"
 		"build_chinook_tanya: true when Chinook + Tanya/engineer production should be prioritized.\n"
 		"build_air_combat: true when combat aircraft (Longbow/Hind/MiG/Yak) should be prioritized.\n"
 		"Always answer with the JSON object only.";
