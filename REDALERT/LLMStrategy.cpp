@@ -447,6 +447,10 @@ static std::string LLM_Build_Navy_Prompt(int faction_is_soviet, int map_w, int m
 	p += LLM_Num_To_String((long)tib_pct);
 	p += "%.\n";
 	p += "Consider: total and connected water area, islands, chokepoints, whether enemy bases can be reached by sea, safe shipyard/sub-pen locations, and whether ground-only play is sufficient.\n";
+	p += "IMPORTANT: rivers, straits or any blue channel that splits the map into separate land regions are NAVIGABLE - ships travel them to cross between separated areas. A waterway dividing the map NEVER means 'no navy'.\n";
+	p += "Decision rules:\n";
+	p += "- Connected water separates bases/landmasses (river, strait, islands) -> use_navy at minimum; only_navy when ground routes are blocked or most of the map is sea/islands.\n";
+	p += "- ground_only ONLY if there is essentially no navigable water on the map, or all enemies share one continuous landmass with direct overland paths and a navy would add nothing.\n";
 	p += "Return ONLY one of these exact tokens (enum useNavy):\n";
 	p += "- use_navy: a navy is useful alongside ground forces (mixed approach)\n";
 	p += "- only_navy: naval warfare is the main or only viable way to win (islands, separated bases)\n";
