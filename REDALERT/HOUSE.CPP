@@ -690,6 +690,8 @@ HouseClass::HouseClass(HousesType house) :
 	memset(IQuantity, '\0', sizeof(IQuantity));
 	memset(AQuantity, '\0', sizeof(AQuantity));
 	memset(VQuantity, '\0', sizeof(VQuantity));
+	memset(AIBuildFailCount, '\0', sizeof(AIBuildFailCount));
+	memset(AIBuildBanUntilMs, '\0', sizeof(AIBuildBanUntilMs));
 	strcpy(IniName, Text_String(TXT_COMPUTER));	// Default computer name.
 	HouseTriggers[house].Clear();
 	memset((void *)&Regions[0], 0x00, sizeof(Regions));
@@ -2790,7 +2792,99 @@ ProdFailType HouseClass::Abandon_Production(RTTIType type)
 	Set_Factory(type, NULL);
 	delete fptr;
 
+	/*
+	**	Defensive: clear the house's "in production" flag for this type so a stale
+	**	flag can never stall the AI (flags are normally cleared by Production_Begun /
+	**	Factory_AI completion / BuildingClass::Detach_All, but belt-and-suspenders).
+	*/
+	switch (type) {
+		case RTTI_VESSEL:
+			VesselInProduction = false;
+			break;
+
+		case RTTI_UNIT:
+			UnitInProduction = false;
+			break;
+
+		case RTTI_INFANTRY:
+			InfantryInProduction = false;
+			break;
+
+		case RTTI_BUILDING:
+			BuildingInProduction = false;
+			break;
+
+		case RTTI_AIRCRAFT:
+			AircraftInProduction = false;
+			break;
+
+		default:
+			break;
+	}
+
 	return(PROD_OK);
+}
+
+
+/*
+**	Placement-failure ban for building types (SCMK4EA sub-pen infinite loop fix).
+**	After AIBuildFailBanThreshold consecutive Exit_Object placement aborts of the same
+**	building type, that type is banned from being queued/built for AIBuildBanMs ms.
+*/
+#define	AIBuildFailBanThreshold 3			// consecutive placement failures before banning a type
+#define	AIBuildBanMs (90u * 1000u)			// ban duration in real-time milliseconds
+
+bool HouseClass::Is_Build_Banned(StructType type) const
+{
+	if ((unsigned)type >= STRUCT_COUNT) {
+		return(false);
+	}
+	// Signed difference so the comparison survives GetTickCount() wrap-around.
+	return((long)(GetTickCount() - AIBuildBanUntilMs[type]) < 0);
+}
+
+void HouseClass::Note_Building_Placement_Failed(StructType type)
+{
+	if ((unsigned)type >= STRUCT_COUNT) {
+		return;
+	}
+	AIBuildFailCount[type]++;
+	if (AIBuildFailCount[type] >= AIBuildFailBanThreshold) {
+		AIBuildFailCount[type] = 0;
+		AIBuildBanUntilMs[type] = GetTickCount() + AIBuildBanMs;
+		char logbuf[256];
+		sprintf_s(logbuf, sizeof(logbuf), "house %d: building type %d failed placement %d times in a row - banned for %u ms (unplaceable location?)",
+			(int)ID, (int)type, AIBuildFailBanThreshold, (unsigned)AIBuildBanMs);
+		LLMStrategy_Log(logbuf);
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "%s", logbuf);
+		}
+	}
+}
+
+bool HouseClass::Has_Live_Producer(RTTIType rtti)
+{
+	for (int index = 0; index < Buildings.Count(); index++) {
+		BuildingClass * b = Buildings.Ptr(index);
+		if (b != NULL && !b->IsInLimbo && b->Strength > 0 && b->House == this && b->Class->ToBuild == rtti) {
+			return(true);
+		}
+	}
+	return(false);
+}
+
+bool HouseClass::Has_Active_Factory_Product(RTTIType rtti)
+{
+	for (int index = 0; index < Buildings.Count(); index++) {
+		BuildingClass * b = Buildings.Ptr(index);
+		if (b != NULL && !b->IsInLimbo && b->Strength > 0 && b->House == this && b->Factory.Is_Valid()) {
+			TechnoClass * product = b->Factory->Get_Object();
+			if (product != NULL && product->What_Am_I() == rtti) {
+				return(true);
+			}
+		}
+	}
+	return(false);
 }
 
 
@@ -6681,6 +6775,29 @@ int HouseClass::AI_Building(void)
 		DoMyDebugStuff();
 	}
 
+	// --- Production stall watchdog + no-producer guard (computer houses only) -------
+	// BuildStructure / BuildingInProduction can only progress while a living producer
+	// building exists. If the last one died (destroyed/captured/sold), clear the stale
+	// state so the AI doesn't wait forever, and stop queueing new decisions until a
+	// producer exists again - otherwise decision -> set -> watchdog-clear would loop
+	// every tick. Mirrors the BQuantity[STRUCT_WEAP] guard in AI_Unit.
+	if (!IsHuman) {
+		bool hasproducer = Has_Live_Producer(RTTI_BUILDING);
+		if (BuildStructure != STRUCT_NONE && !hasproducer) {
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Building watchdog: cleared stale BuildStructure=%d (no live producer building)", (int)BuildStructure);
+			}
+			BuildStructure = STRUCT_NONE;
+		}
+		if (BuildingInProduction && !Has_Active_Factory_Product(RTTI_BUILDING)) {
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Building watchdog: cleared stale BuildingInProduction (producing factory gone)");
+			}
+			BuildingInProduction = false;
+		}
+		if (!hasproducer) return(TICKS_PER_SECOND);
+	}
+
 	if (BuildStructure != STRUCT_NONE) return(TICKS_PER_SECOND);
 
 	//If building is in production, skip - Mini Franki
@@ -7009,8 +7126,8 @@ int HouseClass::AI_Building(void)
 			// would queue an Allied shipyard it can never use (and could stall its
 			// whole construction AI on failed placement).
 			bool soviet_faction = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
-			//naval allies
-			if (!soviet_faction && BQuantity[STRUCT_SHIP_YARD] < AINavalLimit) {
+			//naval allies (skip while the type is banned after repeated placement failures)
+			if (!soviet_faction && BQuantity[STRUCT_SHIP_YARD] < AINavalLimit && !Is_Build_Banned(STRUCT_SHIP_YARD)) {
 				b = &BuildingTypeClass::As_Reference(STRUCT_SHIP_YARD);
 				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 					choiceptr = BuildChoice.Alloc();
@@ -7029,8 +7146,8 @@ int HouseClass::AI_Building(void)
 					}
 				}
 			}
-			//naval soviet
-			if (soviet_faction && BQuantity[STRUCT_SUB_PEN] < AINavalLimit) {
+			//naval soviet (skip while the type is banned after repeated placement failures)
+			if (soviet_faction && BQuantity[STRUCT_SUB_PEN] < AINavalLimit && !Is_Build_Banned(STRUCT_SUB_PEN)) {
 				b = &BuildingTypeClass::As_Reference(STRUCT_SUB_PEN);
 				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 					choiceptr = BuildChoice.Alloc();
@@ -7320,6 +7437,8 @@ int HouseClass::AI_Building(void)
 		UrgencyType best = URGENCY_NONE;
 		int bestindex;
 		for (int index = 0; index < BuildChoice.Count(); index++) {
+			// Skip types banned after repeated placement failures (unplaceable dock etc.)
+			if (Is_Build_Banned(BuildChoice.Ptr(index)->Structure)) continue;
 			if (BuildChoice.Ptr(index)->Urgency > best) {
 				bestindex = index;
 				best = BuildChoice.Ptr(index)->Urgency;
@@ -7332,7 +7451,7 @@ int HouseClass::AI_Building(void)
 				// equally urgent choices.
 				if (LLMStrategist_DirectiveActive()) {
 					for (int index = 0; index < BuildChoice.Count(); index++) {
-						if (BuildChoice.Ptr(index)->Urgency == best &&
+						if (BuildChoice.Ptr(index)->Urgency == best && !Is_Build_Banned(BuildChoice.Ptr(index)->Structure) &&
 							LLMStrategist_PrefersStructure((int)BuildChoice.Ptr(index)->Structure)) {
 							bestindex = index;
 							llmPick = true;
@@ -7347,7 +7466,7 @@ int HouseClass::AI_Building(void)
 				if (!llmPick && LLMDemandsDock) {
 					for (int index = 0; index < BuildChoice.Count(); index++) {
 						StructType st = BuildChoice.Ptr(index)->Structure;
-						if ((st == STRUCT_SHIP_YARD || st == STRUCT_SUB_PEN) && BuildChoice.Ptr(index)->Urgency == best) {
+						if ((st == STRUCT_SHIP_YARD || st == STRUCT_SUB_PEN) && !Is_Build_Banned(st) && BuildChoice.Ptr(index)->Urgency == best) {
 							bestindex = index;
 							break;
 						}
@@ -7363,7 +7482,19 @@ int HouseClass::AI_Building(void)
 			}
 			else {
 				// It's URGENCY_MEDIUM or URGENCY_LOW, we pick a random one
-				BuildStructure = BuildChoice.Ptr(Random_Pick(0, BuildChoice.Count() - 1))->Structure;
+				// (reservoir sampling over non-banned entries; if all are banned, skip).
+				int count = 0;
+				int picked = -1;
+				for (int index = 0; index < BuildChoice.Count(); index++) {
+					if (Is_Build_Banned(BuildChoice.Ptr(index)->Structure)) continue;
+					count++;
+					if (Random_Pick(0, count - 1) == 0) {
+						picked = index;
+					}
+				}
+				if (picked >= 0) {
+					BuildStructure = BuildChoice.Ptr(picked)->Structure;
+				}
 			}
 		}
 	}
@@ -7388,6 +7519,24 @@ int HouseClass::AI_Building(void)
 int HouseClass::AI_Unit(void)
 {
 	assert(Houses.ID(this) == ID);
+
+	// --- Production stall watchdog (computer houses only) ---------------------------
+	// BuildUnit / UnitInProduction can only progress while a living producer building
+	// exists; if the last war factory died, clear the stale state so the AI doesn't wait forever.
+	if (!IsHuman) {
+		if (BuildUnit != UNIT_NONE && !Has_Live_Producer(RTTI_UNIT)) {
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Unit watchdog: cleared stale BuildUnit=%d (no live producer building)", (int)BuildUnit);
+			}
+			BuildUnit = UNIT_NONE;
+		}
+		if (UnitInProduction && !Has_Active_Factory_Product(RTTI_UNIT)) {
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Unit watchdog: cleared stale UnitInProduction (producing factory gone)");
+			}
+			UnitInProduction = false;
+		}
+	}
 
 	if (BuildUnit != UNIT_NONE) return(TICKS_PER_SECOND);
 
@@ -7646,6 +7795,24 @@ int HouseClass::AI_Vessel(void)
 {
 	assert(Houses.ID(this) == ID);
 	
+	// --- Production stall watchdog (computer houses only) ---------------------------
+	// BuildVessel / VesselInProduction can only progress while a living dock exists;
+	// if the last shipyard/sub pen died, clear the stale state so the AI doesn't wait forever.
+	if (!IsHuman) {
+		if (BuildVessel != VESSEL_NONE && !Has_Live_Producer(RTTI_VESSEL)) {
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Vessel watchdog: cleared stale BuildVessel=%d (no live producer building)", (int)BuildVessel);
+			}
+			BuildVessel = VESSEL_NONE;
+		}
+		if (VesselInProduction && !Has_Active_Factory_Product(RTTI_VESSEL)) {
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Vessel watchdog: cleared stale VesselInProduction (producing factory gone)");
+			}
+			VesselInProduction = false;
+		}
+	}
+
 	if (BuildVessel != VESSEL_NONE) return(TICKS_PER_SECOND);
 
 	//If vessel is in production, skip - Mini Franki
@@ -7846,6 +8013,24 @@ int HouseClass::AI_Vessel(void)
 int HouseClass::AI_Infantry(void)
 {
 	assert(Houses.ID(this) == ID);
+
+	// --- Production stall watchdog (computer houses only) ---------------------------
+	// BuildInfantry / InfantryInProduction can only progress while a living barracks/tent exists;
+	// if the last one died, clear the stale state so the AI doesn't wait forever.
+	if (!IsHuman) {
+		if (BuildInfantry != INFANTRY_NONE && !Has_Live_Producer(RTTI_INFANTRY)) {
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Infantry watchdog: cleared stale BuildInfantry=%d (no live producer building)", (int)BuildInfantry);
+			}
+			BuildInfantry = INFANTRY_NONE;
+		}
+		if (InfantryInProduction && !Has_Active_Factory_Product(RTTI_INFANTRY)) {
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Infantry watchdog: cleared stale InfantryInProduction (producing factory gone)");
+			}
+			InfantryInProduction = false;
+		}
+	}
 
 	if (BuildInfantry != INFANTRY_NONE) return(TICKS_PER_SECOND);
 
@@ -8120,6 +8305,24 @@ int HouseClass::AI_Aircraft(void)
 	bool llmWantTransport = LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop();
 
 	if (!IsHuman && (IQ >= Rule.IQAircraft || llmWantAir || llmWantTransport)) {
+		// --- Production stall watchdog + no-producer guard --------------------------
+		// BuildAircraft / AircraftInProduction can only progress while a living producer
+		// building (airstrip/helipad) exists; if the last one died, clear the stale state
+		// and stop queueing until a producer exists again.
+		if (BuildAircraft != AIRCRAFT_NONE && !Has_Live_Producer(RTTI_AIRCRAFT)) {
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Aircraft watchdog: cleared stale BuildAircraft=%d (no live producer building)", (int)BuildAircraft);
+			}
+			BuildAircraft = AIRCRAFT_NONE;
+		}
+		if (AircraftInProduction && !Has_Active_Factory_Product(RTTI_AIRCRAFT)) {
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Aircraft watchdog: cleared stale AircraftInProduction (producing factory gone)");
+			}
+			AircraftInProduction = false;
+		}
+		if (!Has_Live_Producer(RTTI_AIRCRAFT)) return(TICKS_PER_SECOND);
+
 		if (BuildAircraft != AIRCRAFT_NONE) return(TICKS_PER_SECOND);
 
 		//If aircraft is in production, skip - Mini Franki

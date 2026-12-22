@@ -105,6 +105,7 @@
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #include	"function.h"
+#include	"AIBOOST_LOG.H"
 
 /*
 ** New sidebar for GlyphX multiplayer. ST - 8/2/2019 2:35PM
@@ -5753,9 +5754,43 @@ void BuildingClass::Detach_All(bool all)
 	**	If it is producing something, then it must be abandoned.
 	*/
 	if (Factory) {
+		// Capture the product before Abandon() deletes it: when this factory dies mid-production,
+		// clear the house's "in production" flag so the AI doesn't stall forever waiting for
+		// production that will never complete (the flag is only cleared on completion/abort).
+		TechnoClass * prod = Factory->Get_Object();
+		RTTIType prod_rtti = (prod != NULL) ? prod->What_Am_I() : RTTI_NONE;
 		Factory->Abandon();
 		delete (FactoryClass *)Factory;
 		Factory = 0;
+		if (House && prod_rtti != RTTI_NONE) {
+			switch (prod_rtti) {
+				case RTTI_VESSEL:
+					House->VesselInProduction = false;
+					break;
+
+				case RTTI_UNIT:
+					House->UnitInProduction = false;
+					break;
+
+				case RTTI_INFANTRY:
+					House->InfantryInProduction = false;
+					break;
+
+				case RTTI_BUILDING:
+					House->BuildingInProduction = false;
+					break;
+
+				case RTTI_AIRCRAFT:
+					House->AircraftInProduction = false;
+					break;
+
+				default:
+					break;
+			}
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "Detach_All: house %d lost factory mid-production (rtti=%d) - cleared production flag", (int)House->ID, (int)prod_rtti);
+			}
+		}
 	}
 
 	/*
@@ -6275,6 +6310,12 @@ void BuildingClass::Factory_AI(void)
 						default:
 							break;
 					}
+				}
+				// Track consecutive placement failures per building type: after N aborts in a row,
+				// AI_Building bans that type for a while so an unplaceable dock/building can't loop
+				// queue -> build -> abort forever (e.g. sub pen with no water-adjacent cell).
+				if (product != NULL && product->What_Am_I() == RTTI_BUILDING) {
+					House->Note_Building_Placement_Failed(((BuildingClass *)product)->Class->Type);
 				}
 				Factory->Abandon();
 				delete (FactoryClass *)Factory;

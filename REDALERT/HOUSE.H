@@ -526,6 +526,21 @@ class HouseClass {
 		int AICurrentNrOfConstYards = 0;
 		int AICurrentSelectedConstYard = 0;
 
+		// --- Production stall watchdog & placement-failure ban -----------------------
+		// Consecutive Exit_Object placement failures per building type. After
+		// AIBuildFailBanThreshold aborts in a row the type is banned for AIBuildBanMs
+		// milliseconds, so an unplaceable dock/building can't loop queue -> build ->
+		// abort forever (SCMK4EA sub-pen infinite loop fix).
+		int AIBuildFailCount[STRUCT_COUNT];
+		unsigned long AIBuildBanUntilMs[STRUCT_COUNT];
+		bool Is_Build_Banned(StructType type) const;
+		void Note_Building_Placement_Failed(StructType type);
+		// Watchdog helpers: true if any live building of this house can produce the
+		// given RTTI, respectively is currently producing an object of that RTTI.
+		// Used to detect stale Build*/InProduction state after a producer dies.
+		bool Has_Live_Producer(RTTIType rtti);
+		bool Has_Active_Factory_Product(RTTIType rtti);
+
 		/*
 		** Stuff to keep track of the total number of units built by this house.
 		*/
