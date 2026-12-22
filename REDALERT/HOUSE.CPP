@@ -1387,6 +1387,9 @@ void HouseClass::AI(void)
 	AICurrentNrOfTents = (int)BQuantity[STRUCT_TENT];
 	AICurrentNrOfSubPens = (int)BQuantity[STRUCT_SUB_PEN];
 	AICurrentNrOfShipYards = (int)BQuantity[STRUCT_SHIP_YARD];
+	// Was never refreshed: AICurrentSelectedConstYard could never cycle past 1
+	// even with several construction yards (AI_Building primary-yard rotation).
+	AICurrentNrOfConstYards = (int)BQuantity[STRUCT_CONST];
 
 
 	AI_Building();
@@ -2862,24 +2865,61 @@ void HouseClass::Note_Building_Placement_Failed(StructType type)
 	}
 }
 
-bool HouseClass::Has_Live_Producer(RTTIType rtti)
+/*
+**	NOTE: BuildingTypeClass::ToBuild uses the *type* RTTI values (RTTI_BUILDINGTYPE,
+**	RTTI_UNITTYPE, RTTI_VESSELTYPE, RTTI_INFANTRYTYPE, RTTI_AIRCRAFTTYPE), while
+**	TechnoClass::What_Am_I() returns the *instance* values (RTTI_BUILDING, RTTI_UNIT, ...).
+**	The helpers below take the type RTTI (what a building produces) and translate where needed.
+*/
+static RTTIType Instance_RTTI_Of_Type(RTTIType type_rtti)
 {
+	switch (type_rtti) {
+		case RTTI_BUILDINGTYPE:
+			return(RTTI_BUILDING);
+
+		case RTTI_UNITTYPE:
+			return(RTTI_UNIT);
+
+		case RTTI_VESSELTYPE:
+			return(RTTI_VESSEL);
+
+		case RTTI_INFANTRYTYPE:
+			return(RTTI_INFANTRY);
+
+		case RTTI_AIRCRAFTTYPE:
+			return(RTTI_AIRCRAFT);
+
+		default:
+			break;
+	}
+	return(RTTI_NONE);
+}
+
+bool HouseClass::Has_Live_Producer(RTTIType type_rtti)
+{
+	if (type_rtti == RTTI_NONE) {
+		return(false);
+	}
 	for (int index = 0; index < Buildings.Count(); index++) {
 		BuildingClass * b = Buildings.Ptr(index);
-		if (b != NULL && !b->IsInLimbo && b->Strength > 0 && b->House == this && b->Class->ToBuild == rtti) {
+		if (b != NULL && !b->IsInLimbo && b->Strength > 0 && b->House == this && b->Class->ToBuild == type_rtti) {
 			return(true);
 		}
 	}
 	return(false);
 }
 
-bool HouseClass::Has_Active_Factory_Product(RTTIType rtti)
+bool HouseClass::Has_Active_Factory_Product(RTTIType type_rtti)
 {
+	RTTIType instance = Instance_RTTI_Of_Type(type_rtti);
+	if (instance == RTTI_NONE) {
+		return(false);
+	}
 	for (int index = 0; index < Buildings.Count(); index++) {
 		BuildingClass * b = Buildings.Ptr(index);
 		if (b != NULL && !b->IsInLimbo && b->Strength > 0 && b->House == this && b->Factory.Is_Valid()) {
 			TechnoClass * product = b->Factory->Get_Object();
-			if (product != NULL && product->What_Am_I() == rtti) {
+			if (product != NULL && product->What_Am_I() == instance) {
 				return(true);
 			}
 		}
@@ -6782,20 +6822,33 @@ int HouseClass::AI_Building(void)
 	// producer exists again - otherwise decision -> set -> watchdog-clear would loop
 	// every tick. Mirrors the BQuantity[STRUCT_WEAP] guard in AI_Unit.
 	if (!IsHuman) {
-		bool hasproducer = Has_Live_Producer(RTTI_BUILDING);
+		bool hasproducer = Has_Live_Producer(RTTI_BUILDINGTYPE);
 		if (BuildStructure != STRUCT_NONE && !hasproducer) {
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Building watchdog: cleared stale BuildStructure=%d (no live producer building)", (int)BuildStructure);
 			}
 			BuildStructure = STRUCT_NONE;
 		}
-		if (BuildingInProduction && !Has_Active_Factory_Product(RTTI_BUILDING)) {
+		if (BuildingInProduction && !Has_Active_Factory_Product(RTTI_BUILDINGTYPE)) {
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Building watchdog: cleared stale BuildingInProduction (producing factory gone)");
 			}
 			BuildingInProduction = false;
 		}
 		if (!hasproducer) return(TICKS_PER_SECOND);
+
+		// Throttled trace (every 5 s) so a stalled building AI can be diagnosed from
+		// the action log instead of guessing which early return fired.
+		static unsigned long last_build_trace = 0;
+		unsigned long now_tick = GetTickCount();
+		if ((unsigned long)(now_tick - last_build_trace) >= 5000u) {
+			last_build_trace = now_tick;
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+					"AI_Building trace: house=%d cur_buildings=%d credits=%ld producer=%d build_structure=%d building_in_prod=%d unit_in_prod=%d base_building=%d",
+					(int)ID, CurBuildings, Credits, (int)hasproducer, (int)BuildStructure, (int)BuildingInProduction, (int)UnitInProduction, (int)IsBaseBuilding);
+			}
+		}
 	}
 
 	if (BuildStructure != STRUCT_NONE) return(TICKS_PER_SECOND);
@@ -7524,13 +7577,13 @@ int HouseClass::AI_Unit(void)
 	// BuildUnit / UnitInProduction can only progress while a living producer building
 	// exists; if the last war factory died, clear the stale state so the AI doesn't wait forever.
 	if (!IsHuman) {
-		if (BuildUnit != UNIT_NONE && !Has_Live_Producer(RTTI_UNIT)) {
+		if (BuildUnit != UNIT_NONE && !Has_Live_Producer(RTTI_UNITTYPE)) {
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Unit watchdog: cleared stale BuildUnit=%d (no live producer building)", (int)BuildUnit);
 			}
 			BuildUnit = UNIT_NONE;
 		}
-		if (UnitInProduction && !Has_Active_Factory_Product(RTTI_UNIT)) {
+		if (UnitInProduction && !Has_Active_Factory_Product(RTTI_UNITTYPE)) {
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Unit watchdog: cleared stale UnitInProduction (producing factory gone)");
 			}
@@ -7799,13 +7852,13 @@ int HouseClass::AI_Vessel(void)
 	// BuildVessel / VesselInProduction can only progress while a living dock exists;
 	// if the last shipyard/sub pen died, clear the stale state so the AI doesn't wait forever.
 	if (!IsHuman) {
-		if (BuildVessel != VESSEL_NONE && !Has_Live_Producer(RTTI_VESSEL)) {
+		if (BuildVessel != VESSEL_NONE && !Has_Live_Producer(RTTI_VESSELTYPE)) {
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Vessel watchdog: cleared stale BuildVessel=%d (no live producer building)", (int)BuildVessel);
 			}
 			BuildVessel = VESSEL_NONE;
 		}
-		if (VesselInProduction && !Has_Active_Factory_Product(RTTI_VESSEL)) {
+		if (VesselInProduction && !Has_Active_Factory_Product(RTTI_VESSELTYPE)) {
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Vessel watchdog: cleared stale VesselInProduction (producing factory gone)");
 			}
@@ -8018,13 +8071,13 @@ int HouseClass::AI_Infantry(void)
 	// BuildInfantry / InfantryInProduction can only progress while a living barracks/tent exists;
 	// if the last one died, clear the stale state so the AI doesn't wait forever.
 	if (!IsHuman) {
-		if (BuildInfantry != INFANTRY_NONE && !Has_Live_Producer(RTTI_INFANTRY)) {
+		if (BuildInfantry != INFANTRY_NONE && !Has_Live_Producer(RTTI_INFANTRYTYPE)) {
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Infantry watchdog: cleared stale BuildInfantry=%d (no live producer building)", (int)BuildInfantry);
 			}
 			BuildInfantry = INFANTRY_NONE;
 		}
-		if (InfantryInProduction && !Has_Active_Factory_Product(RTTI_INFANTRY)) {
+		if (InfantryInProduction && !Has_Active_Factory_Product(RTTI_INFANTRYTYPE)) {
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Infantry watchdog: cleared stale InfantryInProduction (producing factory gone)");
 			}
@@ -8309,19 +8362,19 @@ int HouseClass::AI_Aircraft(void)
 		// BuildAircraft / AircraftInProduction can only progress while a living producer
 		// building (airstrip/helipad) exists; if the last one died, clear the stale state
 		// and stop queueing until a producer exists again.
-		if (BuildAircraft != AIRCRAFT_NONE && !Has_Live_Producer(RTTI_AIRCRAFT)) {
+		if (BuildAircraft != AIRCRAFT_NONE && !Has_Live_Producer(RTTI_AIRCRAFTTYPE)) {
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Aircraft watchdog: cleared stale BuildAircraft=%d (no live producer building)", (int)BuildAircraft);
 			}
 			BuildAircraft = AIRCRAFT_NONE;
 		}
-		if (AircraftInProduction && !Has_Active_Factory_Product(RTTI_AIRCRAFT)) {
+		if (AircraftInProduction && !Has_Active_Factory_Product(RTTI_AIRCRAFTTYPE)) {
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Aircraft watchdog: cleared stale AircraftInProduction (producing factory gone)");
 			}
 			AircraftInProduction = false;
 		}
-		if (!Has_Live_Producer(RTTI_AIRCRAFT)) return(TICKS_PER_SECOND);
+		if (!Has_Live_Producer(RTTI_AIRCRAFTTYPE)) return(TICKS_PER_SECOND);
 
 		if (BuildAircraft != AIRCRAFT_NONE) return(TICKS_PER_SECOND);
 
