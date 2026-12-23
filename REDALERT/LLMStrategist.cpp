@@ -70,6 +70,18 @@ static volatile LONG	g_DirectivePublishedMs = 0;
 // Per-house time (ms) before the next Tanya drop may begin loading again.
 static DWORD			g_TanyaDropReadyMs[HOUSE_COUNT] = {0};
 
+// Persistent per-house strike wave: once launched, every armed plane of the
+// chosen type is re-tasked onto the SAME target every AI order tick until the
+// target dies or the pack is out of ammo. Keeping this state avoids the old
+// "ready count dropped after the first plane fired -> abandon the rest" bug.
+struct StratAirWaveState {
+	AircraftType type;
+	TARGET target;
+	bool active;
+	StratAirWaveState() : type(AIRCRAFT_NONE), target(TARGET_NONE), active(false) {}
+};
+static StratAirWaveState g_AirWave[HOUSE_COUNT];
+
 // Directive flag bits (computed once by the worker when publishing).
 #define STRAT_FLAG_AIR_COMBAT		(1L << 0)
 #define STRAT_FLAG_CHINOOK_TANYA	(1L << 1)
@@ -1515,6 +1527,9 @@ void LLMStrategist_NewMatch(void)
 	for (int i = 0; i < (int)HOUSE_COUNT; i++) {
 		InterlockedExchange(&g_LastOrderFrame[i], -1000000);
 		g_TanyaDropReadyMs[i] = 0;
+		g_AirWave[i].active = false;
+		g_AirWave[i].type = AIRCRAFT_NONE;
+		g_AirWave[i].target = TARGET_NONE;
 	}
 	{
 		std::lock_guard<std::mutex> lock(g_MailboxMutex);
@@ -1854,37 +1869,49 @@ static void StratOrderHuntHarvesters(HouseClass* house, HouseClass* enemy)
 	}
 }
 
-// Counts the enemy's SAM sites and AA guns. Every one of them adds to the
-// strike-wave size needed to get through ("more with a margin if there is AA").
-static int StratCountEnemySamSites(HouseClass* enemy)
-{
-	if (enemy == NULL) return 0;
-	int count = 0;
-	for (int i = 0; i < Buildings.Count(); i++) {
-		BuildingClass* b = Buildings.Ptr(i);
-		if (!StratObjectAlive(b) || StratHouseOf(b) != enemy) continue;
-		StructType t = b->Class->Type;
-		if (t == STRUCT_SAM || t == STRUCT_AAGUN) count++;
-	}
-	return count;
-}
-
 int LLMStrategist_StrikeWaveSize(HouseClass* house)
 {
+	(void)house;
 	int base = Rule.AIStrikeWaveMin > 0 ? Rule.AIStrikeWaveMin : 6;
-	int margin = Rule.AIStrikeSamMarginPerSite > 0 ? Rule.AIStrikeSamMarginPerSite : 0;
-	HouseClass* enemy = StratFindEnemyHouse(house);
-	int req = base + margin * StratCountEnemySamSites(enemy);
-	// Cap the requirement so a wave stays achievable against heavy AA.
-	if (req > 18) req = 18;
-	return req;
+	// The old SAM/AA margin (+2 planes per enemy SAM site) pushed the required
+	// wave to 10-12 planes. That stalled MiG production and airstrip expansion
+	// for minutes and the AI never got a strike off. The wing is a fixed pack
+	// (default 6) and pads are built to match that exact number.
+	if (base > 18) base = 18;
+	return base;
+}
+
+static inline bool StratPlaneCanJoinWave(AircraftClass* a)
+{
+	if (a == NULL || a->Ammo <= 0) return false;
+	// Never interrupt landing/rearming: MISSION_ENTER is descent to a strip/pad
+	// and MISSION_SLEEP is parked. Grounded planes with no ammo fail the Ammo check.
+	if (a->Mission == MISSION_ENTER || a->Mission == MISSION_SLEEP) return false;
+	return true;
+}
+
+static void StratOrderWavePlanes(HouseClass* house, AircraftType waveType, TARGET tgt)
+{
+	for (int i = 0; i < Aircraft.Count(); i++) {
+		AircraftClass* a = Aircraft.Ptr(i);
+		if (!StratObjectAlive(a) || StratHouseOf(a) != house) continue;
+		if (a->Class->Type != waveType) continue; // only the chosen type flies the sortie
+		if (!StratPlaneCanJoinWave(a)) continue;
+		if (a->Team) a->Team->Remove(a);
+		if (a->Mission == MISSION_ATTACK && a->TarCom == tgt) continue;
+		a->Assign_Target(tgt);
+		a->Assign_Mission(MISSION_ATTACK);
+	}
 }
 
 static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
 {
-	int ex = 0, ey = 0;
-	if (!StratGetHouseBaseCell(enemy, ex, ey)) return;
+	if (house == NULL || enemy == NULL) return;
+	int hid = house->ID;
+	if (hid < 0 || hid >= (int)HOUSE_COUNT) return;
 
+	// Resolve ONE live target for the whole sortie. Without a live target no
+	// orders are issued (never send planes at TARGET_NONE).
 	BuildingClass* tb = NULL;
 	UnitClass* tu = NULL;
 	if (d.air_target_type == "HARVESTERS") {
@@ -1894,36 +1921,58 @@ static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const Stra
 		tb = StratFindTargetBuilding(enemy, d.air_target_type);
 	}
 	TARGET tgt = (tb != NULL) ? tb->As_Target() : ((tu != NULL) ? tu->As_Target() : TARGET_NONE);
-
-	// Staging point 12 cells from the selected target on the requested side.
-	// (The old code sent aircraft to the far map edge, so they never got within
-	// attack range of the target and just orbited there while AI_Attack sent
-	// them at the closest object instead.)
-	int tx = ex, ty = ey;
-	if (tb != NULL) {
-		CELL tc = Coord_Cell(tb->Center_Coord());
-		tx = Cell_X(tc);
-		ty = Cell_Y(tc);
-	} else if (tu != NULL) {
-		CELL tc = Coord_Cell(tu->Center_Coord());
-		tx = Cell_X(tc);
-		ty = Cell_Y(tc);
+	if (tgt == TARGET_NONE || !Target_Legal(tgt)) {
+		g_AirWave[hid].active = false;
+		g_AirWave[hid].type = AIRCRAFT_NONE;
+		g_AirWave[hid].target = TARGET_NONE;
+		return;
 	}
-	int wx = tx, wy = ty;
-	StratComputeFlankWaypoint(d.attack_side, tx, ty, wx, wy);
-	CELL approachCell = XY_Cell(wx, wy);
-	TARGET approachTgt = ::As_Target(approachCell);
+
+	static DWORD last_wave_log = 0;
+	DWORD nowMs = GetTickCount();
+	bool logWave = ((DWORD)(nowMs - last_wave_log) >= 15000u);
+	StratAirWaveState& wave = g_AirWave[hid];
+
+	// Active wave on this same target: keep ordering ALL armed planes of the wave
+	// type onto it together. Do NOT re-gate on a ready count - a plane that just
+	// fired (Ammo 0) must not cause the rest of the pack to be abandoned.
+	if (wave.active && wave.type != AIRCRAFT_NONE && wave.target == tgt) {
+		int aliveCount = 0;
+		int readyCount = 0;
+		for (int i = 0; i < Aircraft.Count(); i++) {
+			AircraftClass* a = Aircraft.Ptr(i);
+			if (!StratObjectAlive(a) || StratHouseOf(a) != house) continue;
+			if (a->Class->Type != wave.type) continue;
+			aliveCount++;
+			if (StratPlaneCanJoinWave(a)) readyCount++;
+		}
+		if (aliveCount == 0 || readyCount == 0) {
+			// Target still alive but the pack is dead or completely out of ammo.
+			wave.active = false;
+			wave.type = AIRCRAFT_NONE;
+			wave.target = TARGET_NONE;
+		} else {
+			StratOrderWavePlanes(house, wave.type, tgt);
+			if (logWave) {
+				last_wave_log = nowMs;
+				StratLogInfo("AirStrike wave house=%d: %s %d/%d armed -> target=%d",
+					(int)house->ID,
+					wave.type == AIRCRAFT_MIG ? "MIG" : (wave.type == AIRCRAFT_LONGBOW ? "LONGBOW" : "HIND"),
+					readyCount, aliveCount, (int)tgt);
+			}
+			return;
+		}
+	}
 
 	// Homogeneous-wave doctrine: human players don't send mixed air wings
-	// (3 MiG + 3 Longbow), so neither does this AI. A strike only launches when
-	// ONE combat type has at least StrikeWaveSize() ready planes - more against
-	// AA sites. Otherwise the wing keeps building and existing aircraft hold.
+	// (3 MiG + 3 Longbow), so neither does this AI. A fresh strike launches when
+	// ONE combat type has at least StrikeWaveSize() armed planes (default 6).
 	int required = LLMStrategist_StrikeWaveSize(house);
 	int migReady = 0, lbReady = 0, hindReady = 0;
 	for (int i = 0; i < Aircraft.Count(); i++) {
 		AircraftClass* a = Aircraft.Ptr(i);
 		if (!StratObjectAlive(a) || StratHouseOf(a) != house) continue;
-		if (a->Ammo <= 0) continue;
+		if (!StratPlaneCanJoinWave(a)) continue;
 		switch (a->Class->Type) {
 			case AIRCRAFT_MIG: migReady++; break;
 			case AIRCRAFT_LONGBOW: lbReady++; break;
@@ -1937,45 +1986,27 @@ static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const Stra
 	if (lbReady > bestCount && lbReady >= required) { waveType = AIRCRAFT_LONGBOW; bestCount = lbReady; }
 	if (hindReady > bestCount && hindReady >= required) { waveType = AIRCRAFT_HIND; bestCount = hindReady; }
 
-	static DWORD last_wave_log = 0;
-	DWORD nowMs = GetTickCount();
-	bool logWave = ((DWORD)(nowMs - last_wave_log) >= 15000u);
-
 	if (waveType == AIRCRAFT_NONE) {
 		if (logWave) {
 			last_wave_log = nowMs;
-			StratLogInfo("AirStrike hold house=%d: no homogeneous wave ready (mig=%d longbow=%d hind=%d, need %d incl. AA margin)",
+			StratLogInfo("AirStrike hold house=%d: no homogeneous wave ready (mig=%d longbow=%d hind=%d, need %d)",
 				(int)house->ID, migReady, lbReady, hindReady, required);
 		}
 		return;
 	}
 
+	wave.active = true;
+	wave.type = waveType;
+	wave.target = tgt;
 	if (logWave) {
 		last_wave_log = nowMs;
-		StratLogInfo("AirStrike launch house=%d: %s wave of %d (need %d incl. AA margin)",
+		StratLogInfo("AirStrike launch house=%d: %s wave of %d -> target=%d",
 			(int)house->ID,
 			waveType == AIRCRAFT_MIG ? "MIG" : (waveType == AIRCRAFT_LONGBOW ? "LONGBOW" : "HIND"),
-			bestCount, required);
+			bestCount, (int)tgt);
 	}
 
-	for (int i = 0; i < Aircraft.Count(); i++) {
-		AircraftClass* a = Aircraft.Ptr(i);
-		if (!StratObjectAlive(a) || StratHouseOf(a) != house) continue;
-		if (a->Class->Type != waveType) continue; // only the chosen type flies the sortie
-		if (a->Ammo <= 0) continue;
-		if (a->Team) a->Team->Remove(a);
-
-		bool nearTarget = (tgt != TARGET_NONE && StratCoordGridDist(a->Center_Coord(), ::As_Coord(tgt)) <= 22);
-		if (nearTarget) {
-			if (a->Mission == MISSION_ATTACK && a->TarCom == tgt) continue;
-			a->Assign_Target(tgt);
-			a->Assign_Mission(MISSION_ATTACK);
-		} else {
-			if (a->Mission == MISSION_MOVE && a->NavCom == approachTgt) continue;
-			a->Assign_Destination(approachTgt);
-			a->Assign_Mission(MISSION_MOVE);
-		}
-	}
+	StratOrderWavePlanes(house, waveType, tgt);
 }
 
 static bool StratIsPassengerInfantry(InfantryClass* inf)
