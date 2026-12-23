@@ -6970,6 +6970,11 @@ int HouseClass::AI_Building(void)
 		int money = Available_Money();
 		int level = Control.TechLevel;
 		bool hasincome = (BQuantity[STRUCT_REFINERY] > 0 && !IsTiberiumShort && UQuantity[UNIT_HARVESTER] > 0);
+		// Air-wing expansion (airstrips / combat wing pads) is gated: strong
+		// economy, several war factories, many tanks, and no likely enemy tank
+		// rush (base not attacked, tank/vehicle parity). Parity repair for
+		// already-built planes is still allowed below so planes never crash.
+		bool airWingExpand = LLMStrategist_AirWingExpansionAllowed(this);
 		BuildingTypeClass const * b = NULL;
 		if (Enemy != HOUSE_NONE) {
 			enemy = HouseClass::As_Pointer(Enemy);
@@ -7362,16 +7367,20 @@ int HouseClass::AI_Building(void)
 		}
 
 		//airstrip
-		if (BQuantity[STRUCT_AIRSTRIP] < AIAirstripLimit) {
+		// Only expand airstrips when the air-wing gate is open. If MiGs already
+		// exist without a strip (e.g. one was destroyed), parity still builds one.
+		bool stripParityShort = ((int)AQuantity[AIRCRAFT_MIG] > (int)BQuantity[STRUCT_AIRSTRIP]);
+		if (BQuantity[STRUCT_AIRSTRIP] < AIAirstripLimit && (airWingExpand || stripParityShort)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_AIRSTRIP);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
-				prio = 1;
-				if (BQuantity[STRUCT_STORAGE] > 0 || BQuantity[STRUCT_MSLO] > 0 || (AIPersonalStrategyMode == 4 && BQuantity[STRUCT_REFINERY] > 1)
-					|| LLMStrategist_WantsAirCombat() || LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop()) { // 4 = air rush
-					prio = AIAirstripLimit; // we have all type of buldings and/or a lot of cash, so lets build the rest as soon as possible
-				}
+					prio = 1;
+					if (airWingExpand && (BQuantity[STRUCT_STORAGE] > 0 || BQuantity[STRUCT_MSLO] > 0 || AIPersonalStrategyMode == 4 || stripParityShort)) {
+						prio = AIAirstripLimit; // economy/army gate open: build the wing infrastructure promptly
+					} else if (stripParityShort) {
+						prio = (int)AQuantity[AIRCRAFT_MIG];
+					}
 					*choiceptr = BuildChoiceClass(BQuantity[STRUCT_AIRSTRIP] < prio ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
 				}
 			}
@@ -7579,7 +7588,9 @@ int HouseClass::AI_Building(void)
 			}
 			// Standing capability for every computer house (not only while an LLM
 			// directive asks): the Chinook+Tanya drop and a strike-ready air wing are
-			// always wanted, so radar -> helipad -> airstrip completes on its own.
+			// wanted, so radar -> helipad -> airstrip completes on its own.
+			// The airstrip itself is gated below on airWingExpand (strong economy,
+			// several war factories, many tanks, no likely enemy tank rush).
 			// Skipped for the naval/infantry/tank rush doctrines (modes 3/5/6) which
 			// deliberately build no air infrastructure.
 			if (AIPersonalStrategyMode != 3 && AIPersonalStrategyMode != 5 && AIPersonalStrategyMode != 6) {
@@ -7612,9 +7623,12 @@ int HouseClass::AI_Building(void)
 					// turret, so the Soviet AI never built one and never got a Chinook.
 					strat = STRUCT_HELIPAD;
 				}
-				else if (want_air_combat && strat_soviet && BQuantity[STRUCT_AIRSTRIP] == 0) {
-					// Airstrip for the Soviet MiG strike wing. Allied houses fly Longbows
-					// from helipads instead, so they never build airstrips (Yak is not used).
+				else if (want_air_combat && strat_soviet && BQuantity[STRUCT_AIRSTRIP] == 0 &&
+					(airWingExpand || (int)AQuantity[AIRCRAFT_MIG] > (int)BQuantity[STRUCT_AIRSTRIP])) {
+					// Airstrip for the Soviet MiG strike wing, but only after the air-wing
+					// gate opens (strong economy, several war factories, many tanks, low
+					// tank-rush risk). Allied houses fly Longbows from helipads instead,
+					// so they never build airstrips (Yak is not used).
 					strat = STRUCT_AIRSTRIP;
 				}
 				else if (want_air_combat && BQuantity[STRUCT_HELIPAD] == 0) {
@@ -7654,11 +7668,12 @@ int HouseClass::AI_Building(void)
 		// Air wing pad doctrine. Aircraft lose their landing spot when planes outnumber
 		// pads and fixed-wing planes crash when no strip is free, so:
 		//   * Parity (always): never fewer pads than the planes that need them.
-		//   * Wing size (always, no LLM/economy gating): the faction wing's landing
+		//   * Wing size (gated by airWingExpand: strong economy, several war factories,
+		//     many tanks, low enemy tank-rush risk): the faction wing's landing
 		//     infrastructure expands to StrikeWaveSize() (default 6):
 		//       Soviet  -> airstrips for the MiG wing (6+)
 		//       Allied  -> helipads for the Longbow wing ("allies get 6 Longbows")
-		//     Queued at URGENCY_CRITICAL so the wing infrastructure goes up quickly.
+		//     Queued at URGENCY_CRITICAL once the gate opens.
 		//   * Soviet helipad is capped at 1 (Chinook/Hind support only, never waveSize).
 		// Hind is not counted: single-pad support element under TANYA_DROP only.
 		// ---------------------------------------------------------------------------
@@ -7671,10 +7686,10 @@ int HouseClass::AI_Building(void)
 			int stripDemand = (int)AQuantity[AIRCRAFT_MIG];
 			int padDemand = (int)AQuantity[AIRCRAFT_LONGBOW] + (int)AQuantity[AIRCRAFT_TRANSPORT];
 
-			// Unconditional wing expansion target: pads = StrikeWaveSize() for the
-			// faction's combat wing (Soviet airstrips, Allied helipads).
-			int wingStripTarget = wing_soviet ? waveSize : 0;
-			int wingPadTarget = wing_soviet ? 0 : waveSize;
+			// Wing expansion target: pads = StrikeWaveSize() for the faction's combat
+			// wing (Soviet airstrips, Allied helipads), only while the air-wing gate is open.
+			int wingStripTarget = (airWingExpand && wing_soviet) ? waveSize : 0;
+			int wingPadTarget = (airWingExpand && !wing_soviet) ? waveSize : 0;
 			int stripWant = (stripDemand > wingStripTarget) ? stripDemand : wingStripTarget;
 			int padWant = (padDemand > wingPadTarget) ? padDemand : wingPadTarget;
 			if (wing_soviet && padWant > 1) padWant = 1; // single support helipad only
@@ -7709,8 +7724,12 @@ int HouseClass::AI_Building(void)
 							int padHave = (wantPad == STRUCT_AIRSTRIP) ? (int)BQuantity[STRUCT_AIRSTRIP] : (int)BQuantity[STRUCT_HELIPAD];
 							int padTarget = (wantPad == STRUCT_AIRSTRIP) ? stripWant : padWant;
 							AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
-								"AI_Building air wing pads: house=%d type=%d have=%d want=%d parity_short=%d expand=1 soviet=%d wave=%d",
-								(int)ID, (int)wantPad, padHave, padTarget, parityShort ? 1 : 0, wing_soviet ? 1 : 0, waveSize);
+								"AI_Building air wing pads: house=%d type=%d have=%d want=%d parity_short=%d expand=%d soviet=%d wave=%d gate_econ=%d weap=%d tanks=%d state=%d",
+								(int)ID, (int)wantPad, padHave, padTarget, parityShort ? 1 : 0,
+								airWingExpand ? 1 : 0, wing_soviet ? 1 : 0, waveSize,
+								LLMStrategist_EconomyHealthy(this) ? 1 : 0, (int)BQuantity[STRUCT_WEAP],
+								(int)(UQuantity[UNIT_HTANK] + UQuantity[UNIT_MTANK] + UQuantity[UNIT_MTANK2] + UQuantity[UNIT_LTANK]),
+								(int)State);
 						}
 					}
 				}

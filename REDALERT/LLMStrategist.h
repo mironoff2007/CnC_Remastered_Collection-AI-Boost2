@@ -111,6 +111,14 @@ bool LLMStrategist_EconomyHealthy(HouseClass* house);
 // than the enemy's ("соразмерна с противником или больше").
 bool LLMStrategist_ArmyAtLeastEnemy(HouseClass* house);
 
+// Airstrip / combat air-wing expansion gate. True only when the economy is
+// strong (healthy income with at least two refineries), at least two war
+// factories exist, at least ten tanks have been built, the base is not under
+// attack, our tank/vehicle force is at least on par with the enemy (an enemy
+// tank rush is unlikely), and the house is not in a rush/turtle personal mode
+// or LLM DEFEND strategy. Explicit AIR_RUSH personal mode (4) is allowed.
+bool LLMStrategist_AirWingExpansionAllowed(HouseClass* house);
+
 // Required size of a homogeneous strike wave for this house's air force:
 // Rule.AIStrikeWaveMin planes of ONE combat type (MiG / Longbow / Hind), plus
 // Rule.AIStrikeSamMarginPerSite extra per enemy SAM/AA site. AI_Aircraft keeps

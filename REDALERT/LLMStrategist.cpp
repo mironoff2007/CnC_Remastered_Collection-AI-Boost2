@@ -1654,6 +1654,51 @@ bool LLMStrategist_ArmyAtLeastEnemy(HouseClass* house)
 	return (mine >= theirs);
 }
 
+static int StratCountHouseTanks(HouseClass* h)
+{
+	if (h == NULL) return 0;
+	return (int)h->QuantityU(UNIT_HTANK)
+		+ (int)h->QuantityU(UNIT_MTANK)
+		+ (int)h->QuantityU(UNIT_MTANK2)
+		+ (int)h->QuantityU(UNIT_LTANK);
+}
+
+bool LLMStrategist_AirWingExpansionAllowed(HouseClass* house)
+{
+	if (house == NULL || house->IsHuman) return false;
+
+	// Personal modes: explicit AIR_RUSH (4) always wants air infrastructure.
+	// Naval/infantry/tank rush and Defender (3/5/6/7) do not build airstrips.
+	if (house->AIPersonalStrategyMode == 4) return true;
+	if (house->AIPersonalStrategyMode == 3 || house->AIPersonalStrategyMode == 5 ||
+		house->AIPersonalStrategyMode == 6 || house->AIPersonalStrategyMode == 7) {
+		return false;
+	}
+
+	// Strong economy: income running, stable power, and more than one refinery.
+	if (!LLMStrategist_EconomyHealthy(house)) return false;
+	if ((int)house->Get_Quantity(STRUCT_REFINERY) < 2) return false;
+
+	// Several war factories must already exist before spending on an air wing.
+	if ((int)house->QuantityB(STRUCT_WEAP) < 2) return false;
+
+	// Many tanks built: the army is already a real tank force.
+	int myTanks = StratCountHouseTanks(house);
+	if (myTanks < 10) return false;
+
+	// Tank rush against this house is unlikely: base not under direct attack,
+	// not told to turtle, enemy has no more tanks than we do, and our overall
+	// combat vehicle count is at least on par with the enemy.
+	if (house->State == STATE_ATTACKED) return false;
+	if (LLMStrategist_StrategyIs(LLM_STRAT_DEFEND)) return false;
+	HouseClass* enemy = StratFindEnemyHouse(house);
+	int enemyTanks = (enemy != NULL) ? StratCountHouseTanks(enemy) : 0;
+	if (myTanks < enemyTanks) return false;
+	if (!LLMStrategist_ArmyAtLeastEnemy(house)) return false;
+
+	return true;
+}
+
 bool LLMStrategist_TryGetDirective(StrategicDirective& out)
 {
 	LONG cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);

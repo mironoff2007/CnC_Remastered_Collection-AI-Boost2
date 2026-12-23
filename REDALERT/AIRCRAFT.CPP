@@ -92,6 +92,7 @@
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #include	"function.h"
+#include	"LLMStrategist.h"
 
 //#include "CFEDEBUG.H"
 
@@ -654,6 +655,18 @@ int AircraftClass::Mission_Hunt(void)
 {
 	assert(Aircraft.ID(this) == ID);
 	assert(IsActive);
+
+	/*
+	**	The LLM strategist owns the air wing: planes only fly at the single target
+	**	assigned to the coordinated strike wave. Without a live target or ammo,
+	**	land instead of selecting a solo Greatest_Threat target.
+	*/
+	if (!House->IsHuman && LLMStrategist_DirectiveActive()) {
+		if (!Target_Legal(TarCom) || Ammo == 0) {
+			Enter_Idle_Mode();
+			return(1);
+		}
+	}
 
 	if (Class->IsFixedWing) {
 
@@ -4094,6 +4107,8 @@ int AircraftClass::Mission_Guard(void)
         return(MissionControl[exitmission].Normal_Delay());
     }
 
+	const bool llmAirControl = LLMStrategist_DirectiveActive();
+
 	/*
 	**	If the aircraft is very badly damaged, then it will search for a
 	**	repair bay first.
@@ -4121,7 +4136,13 @@ int AircraftClass::Mission_Guard(void)
 	*/
 	if (Ammo == 0 && Is_Weapon_Equipped()) {
 		if (!In_Radio_Contact()) {
-			BuildingClass * building = Find_Docking_Bay(STRUCT_HELIPAD, false);
+			// Use the type's preferred landing building: fixed-wing MiGs must
+			// rearm on an airstrip, never on a helipad.
+			StructType dockType = Class->Building;
+			if (dockType == STRUCT_NONE) {
+				dockType = Class->IsFixedWing ? STRUCT_AIRSTRIP : STRUCT_HELIPAD;
+			}
+			BuildingClass * building = Find_Docking_Bay(dockType, false);
 #ifdef FIXIT_CARRIER	//	checked - ajw 9/28/98
 	if (!Class->IsFixedWing) {
 		int dist = 0x7FFFFFFF;
@@ -4145,6 +4166,14 @@ int AircraftClass::Mission_Guard(void)
 				return(1);
 			}
 		}
+	}
+
+	/*
+	**	Do not pick targets autonomously: the wave order from StratOrderAirStrike
+	**	sets MISSION_ATTACK on the whole pack; a parked or rearming plane waits.
+	*/
+	if (llmAirControl) {
+		return(TICKS_PER_SECOND);
 	}
 
 	/*
@@ -4215,6 +4244,7 @@ int AircraftClass::Mission_Guard_Area(void)
 		return(1);
 	}
 	if (House->IsHuman) return(TICKS_PER_SECOND);
+	if (LLMStrategist_DirectiveActive()) return(TICKS_PER_SECOND);
 
 	if (Height == 0 && !In_Radio_Contact()) {
 		Scatter(0, true);
