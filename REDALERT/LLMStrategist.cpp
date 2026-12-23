@@ -154,6 +154,28 @@ static void StratLogWarn(const char* fmt, ...)
 	AILog.Log(AI_LOG_WARN, AI_MOD_LLM, "%s", buf);
 }
 
+// Common header for the tactic-response debug log written to aiboost-llm.log
+// (the same file/format the useNavy analysis uses), so every strategy answer
+// can be correlated with its request: house / match / snapshot / endpoint.
+static std::string StratResponseDebugHeader(const GameSnapshot& snap, const char* endpoint,
+	const char* model, bool image_sent, DWORD elapsed_ms, size_t body_bytes)
+{
+	char buf[512];
+	std::string s = "----- LLM strategy response -----\n";
+	sprintf_s(buf, sizeof(buf), "house: %d, match: %llu, snapshot: %llu\n",
+		snap.house_id, (unsigned long long)(snap.match_id & 0xFFFFFFFFULL),
+		(unsigned long long)snap.snapshot_id);
+	s += buf;
+	s += "endpoint: ";
+	s += endpoint;
+	s += "\nmodel: ";
+	s += model;
+	sprintf_s(buf, sizeof(buf), ", image_sent: %s, http_ms: %lu, request_body_bytes: %zu\n",
+		image_sent ? "yes" : "no", (unsigned long)elapsed_ms, body_bytes);
+	s += buf;
+	return s;
+}
+
 //============================================================================
 // Pixel helpers (512x256 RGB composited image)
 //============================================================================
@@ -1343,6 +1365,25 @@ static void StratProcessSnapshot(GameSnapshot& snap)
 	userText += snap.state_json;
 	userText += "\nRespond with the directive JSON object only.";
 
+	// Debug log: full request details for every tactic snapshot (same file as useNavy).
+	if (Rule.AILLMDebug) {
+		char buf[512];
+		std::string req_log = "=== LLM strategy request ===\n";
+		sprintf_s(buf, sizeof(buf), "house: %d, match: %llu, snapshot: %llu\n",
+			snap.house_id, (unsigned long long)(snap.match_id & 0xFFFFFFFFULL),
+			(unsigned long long)snap.snapshot_id);
+		req_log += buf;
+		req_log += "endpoint: ";
+		req_log += endpoint;
+		req_log += "\nmodel: ";
+		req_log += model;
+		sprintf_s(buf, sizeof(buf), ", image_sent: %s\n", (sendImage && !png.empty()) ? "yes" : "no");
+		req_log += buf;
+		req_log += "state_json:\n" + snap.state_json;
+		req_log += "\nprompt_tail: Respond with the directive JSON object only.\n";
+		LLMStrategy_Log(req_log.c_str());
+	}
+
 	std::string body = LLMStrategy_BuildChatBody(model, StratSystemPrompt(), userText, png, sendImage);
 	std::string response;
 	std::string error;
@@ -1352,12 +1393,37 @@ static void StratProcessSnapshot(GameSnapshot& snap)
 
 	if (!ok) {
 		StratLogWarn("strategy worker: HTTP failed after %lu ms: %s", (unsigned long)elapsed, error.c_str());
+		if (Rule.AILLMDebug) {
+			std::string err_log = StratResponseDebugHeader(snap, endpoint, model, sendImage && !png.empty(), elapsed, body.size());
+			err_log += "http_ok: no\nerror: ";
+			err_log += error;
+			err_log += "\n";
+			LLMStrategy_Log(err_log.c_str());
+		}
 		InterlockedExchange(&g_RetryNotBeforeTick, (LONG)(GetTickCount() + 5000UL));
 		return;
 	}
 
 	std::string content;
-	if (!LLMStrategy_ExtractAssistantContent(response, content)) {
+	bool have_content = LLMStrategy_ExtractAssistantContent(response, content);
+
+	// Debug log: EVERY assistant answer of the tactic layer goes to aiboost-llm.log,
+	// not only failures - same treatment as the useNavy response block.
+	if (Rule.AILLMDebug) {
+		std::string resp_log = StratResponseDebugHeader(snap, endpoint, model, sendImage && !png.empty(), elapsed, body.size());
+		resp_log += "http_ok: yes\n";
+		resp_log += have_content ? "assistant content:\n" : "assistant content extraction FAILED (raw response tail below):\n";
+		if (have_content) {
+			resp_log += content;
+		} else if (!response.empty()) {
+			const char* rawTail = (response.size() > 4096) ? response.c_str() + response.size() - 4096 : response.c_str();
+			resp_log += rawTail;
+		}
+		resp_log += "\n";
+		LLMStrategy_Log(resp_log.c_str());
+	}
+
+	if (!have_content) {
 		StratLogWarn("strategy worker: could not extract assistant content from response (%lu bytes)", (unsigned long)response.size());
 		InterlockedExchange(&g_RetryNotBeforeTick, (LONG)(GetTickCount() + 2000UL));
 		return;
