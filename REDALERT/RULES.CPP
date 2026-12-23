@@ -569,6 +569,8 @@ bool RulesClass::General(CCINIClass & ini)
 		AILLMTimeoutMs = ini.Get_Int(MOREQOL, "AILLMTimeoutMs", 60000);
 		AILLMMaxTokens = ini.Get_Int(MOREQOL, "AILLMMaxTokens", 8192);
 		AILLMOnlyNavyMinWaterPercent = ini.Get_Int(MOREQOL, "AILLMOnlyNavyMinWaterPercent", 10);
+		AIStrikeWaveMin = ini.Get_Int(MOREQOL, "AIStrikeWaveMin", 6);
+		AIStrikeSamMarginPerSite = ini.Get_Int(MOREQOL, "AIStrikeSamMarginPerSite", 2);
 		ini.Get_String(MOREQOL, "AILLMEndpoint", "http://localhost:1234/v1/chat/completions", AILLMEndpoint, sizeof(AILLMEndpoint));
 		ini.Get_String(MOREQOL, "AILLMModel", "local-model", AILLMModel, sizeof(AILLMModel));
 		ini.Get_String(MOREQOL, "AILLMApiKey", "lm-studio", AILLMApiKey, sizeof(AILLMApiKey));

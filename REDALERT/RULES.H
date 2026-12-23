@@ -95,6 +95,11 @@ class RulesClass {
 		int AILLMTimeoutMs = 60000;
 		int AILLMMaxTokens = 8192;
 		int AILLMOnlyNavyMinWaterPercent = 10;
+		// Homogeneous strike-wave doctrine: an air strike only launches when at
+		// least AIStrikeWaveMin planes of ONE combat type are ready (MiG / Longbow
+		// / Hind), plus AIStrikeSamMarginPerSite extra per enemy SAM/AA site.
+		int AIStrikeWaveMin = 6;
+		int AIStrikeSamMarginPerSite = 2;
 		char AILLMEndpoint[256] = {0};
 		char AILLMModel[128] = {0};
 		char AILLMApiKey[128] = {0};

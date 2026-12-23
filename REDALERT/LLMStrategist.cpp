@@ -66,11 +66,23 @@ static volatile LONG	g_RetryNotBeforeTick = 0;
 static volatile LONG	g_LastSnapshotFrame = -1000000;
 static volatile LONG	g_LastOrderFrame[HOUSE_COUNT];
 static volatile LONG	g_ActiveHouseId = -1;
+static volatile LONG	g_DirectivePublishedMs = 0;
+// Per-house time (ms) before the next Tanya drop may begin loading again.
+static DWORD			g_TanyaDropReadyMs[HOUSE_COUNT] = {0};
 
 // Directive flag bits (computed once by the worker when publishing).
 #define STRAT_FLAG_AIR_COMBAT		(1L << 0)
 #define STRAT_FLAG_CHINOOK_TANYA	(1L << 1)
 #define STRAT_FLAG_TANYA_DROP		(1L << 2)
+
+// Minimum time a strategy is kept before the LLM may replace it with a different
+// one. Without this the worker (polling every few seconds) flipped TANK_RUSH <->
+// DEFEND every turn and no multi-step plan (build helipad -> Chinook -> Tanya ->
+// drop) could ever finish.
+#define STRAT_MIN_HOLD_MS			90000UL
+// How many game frames between LLM strategy snapshots. 200 frames was ~5 s and
+// caused strategy flapping; 600 frames gives the macro layer time to act.
+#define STRAT_SNAPSHOT_INTERVAL_FRAMES	600
 
 //============================================================================
 // Small helpers
@@ -1089,10 +1101,12 @@ static const char* StratSystemPrompt(void)
 		"Allowed air_target_type values: CONYARD, SILOS_REF, POWER, HARVESTERS.\n"
 		"Allowed attack_side values: NORTH, SOUTH, EAST, WEST, NE, NW, SE, SW.\n"
 		"FACTION NOTES: the soviet faction has NO siege cruiser - never choose CRUISER_SIEGE for soviet (prefer AIR_STRIKE, TANK_RUSH, PHASE_INFILTRATION or CHRONO_FLANK).\n"
-		"Both factions can build a radar, then a tech centre, a helipad (Longbow/Hind) and an airfield (MiG/Yak); AIR_STRIKE and TANYA_DROP require those.\n"
+		"Both factions can build a radar, then a tech centre, a helipad (Longbow/Hind/Chinook) and an airfield (MiG/Yak); AIR_STRIKE and TANYA_DROP require those.\n"
+		"TARGET PRIORITY: CONYARD (stops enemy production) > SILOS_REF (refinery/silo, cripples economy) > POWER (defenses/radar) > HARVESTERS (economy). If the preferred target is heavily defended (look at pink/purple range circles), choose a softer high-value target instead; the whole army and air force will focus air_target_type.\n"
+		"STRATEGY PERSISTENCE: your directive is applied for at least 90 seconds before a different strategy can replace it. Choose ONE plan and keep it; do not flip strategies every turn. AIR_STRIKE and TANYA_DROP need minutes to build the aircraft/helipad, Chinook and Tanya, so keep them for several turns.\n"
 		"Vary your strategy over time: if my_state already has many tanks/navy/air relative to the enemy, pick a different strategy that exploits the enemy's weakness shown in the state and image.\n"
-		"build_chinook_tanya: true when Chinook + Tanya/engineer production should be prioritized.\n"
-		"build_air_combat: true when combat aircraft (Longbow/Hind/MiG/Yak) should be prioritized.\n"
+		"build_chinook_tanya: true when Chinook + Tanya/engineer production should be prioritized (required for TANYA_DROP).\n"
+		"build_air_combat: true when combat aircraft (Longbow/Hind/MiG/Yak) should be prioritized (required for AIR_STRIKE, useful alongside ground pushes).\n"
 		"Always answer with the JSON object only.";
 }
 
@@ -1255,17 +1269,45 @@ static void StratPublishDirective(const StrategicDirective& d)
 	if ((LONG)(uint32_t)(d.match_id & 0xFFFFFFFFULL) != curMatch) {
 		return;
 	}
+
+	int code = StratCodeFromName(d.strategy);
+	ULONG now = GetTickCount();
+
+	// Strategy stickiness: keep the active plan for at least STRAT_MIN_HOLD_MS.
+	// The LLM still gets a fresh snapshot every STRAT_SNAPSHOT_INTERVAL_FRAMES
+	// and can update air_target_type / flags when the strategy name is unchanged,
+	// but it cannot flip TANK_RUSH -> DEFEND -> TANK_RUSH every turn. That is what
+	// previously aborted TANYA_DROP before the Chinook/Tanya could even be built.
+	bool active = (InterlockedCompareExchange(&g_DirectiveValid, 0, 0) != 0) &&
+		(InterlockedCompareExchange(&g_DirectiveMatchId, 0, 0) == curMatch);
+	int curCode = LLM_STRAT_NONE;
+	if (active) {
+		curCode = (int)InterlockedCompareExchange(&g_DirectiveStrategy, 0, 0);
+		ULONG started = (ULONG)InterlockedCompareExchange(&g_DirectivePublishedMs, 0, 0);
+		if (code != curCode && started != 0 &&
+			(LONG)(now - started) < (LONG)STRAT_MIN_HOLD_MS) {
+			StratLogInfo("strategy flip suppressed: code %d -> %d ('%s') after %lu ms (hold %lu ms)",
+				curCode, code, d.strategy.c_str(), (unsigned long)(now - started),
+				(unsigned long)STRAT_MIN_HOLD_MS);
+			return;
+		}
+	}
+
 	{
 		std::lock_guard<std::mutex> lock(g_MailboxMutex);
 		g_ActiveDirective = d;
 		g_ActiveDirective.valid = true;
 	}
-	int code = StratCodeFromName(d.strategy);
 	LONG flags = StratComputeFlags(d, code);
 	// Publish fields before flipping valid/match id.
 	InterlockedExchange(&g_DirectiveStrategy, (LONG)code);
 	InterlockedExchange(&g_DirectiveFlags, flags);
 	InterlockedExchange(&g_DirectiveMatchId, curMatch);
+	// g_DirectivePublishedMs records when the current strategy started, not the
+	// last refresh of the same strategy, so the hold window is a real minimum.
+	if (!active || code != curCode) {
+		InterlockedExchange(&g_DirectivePublishedMs, (LONG)now);
+	}
 	InterlockedExchange(&g_DirectiveValid, 1);
 }
 
@@ -1403,8 +1445,10 @@ void LLMStrategist_NewMatch(void)
 	InterlockedExchange(&g_RetryNotBeforeTick, 0);
 	InterlockedExchange(&g_LastSnapshotFrame, -1000000);
 	InterlockedExchange(&g_ActiveHouseId, -1);
+	InterlockedExchange(&g_DirectivePublishedMs, 0);
 	for (int i = 0; i < (int)HOUSE_COUNT; i++) {
 		InterlockedExchange(&g_LastOrderFrame[i], -1000000);
+		g_TanyaDropReadyMs[i] = 0;
 	}
 	{
 		std::lock_guard<std::mutex> lock(g_MailboxMutex);
@@ -1490,6 +1534,45 @@ bool LLMStrategist_WantsSpySabotage(void)
 	return (InterlockedCompareExchange(&g_DogsNearBase, 0, 0) == 0);
 }
 
+//----------------------------------------------------------------------------
+// Air-wing pad doctrine gates. The production layer only expands the strike
+// wing's landing infrastructure while BOTH hold: a healthy economy and an army
+// that is at least on par with the enemy's ("экономика хорошо + армия
+// соразмерна или больше").
+//----------------------------------------------------------------------------
+
+static int StratCountHouseHarvesters(HouseClass* h)
+{
+	if (h == NULL) return 0;
+	int count = 0;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != h) continue;
+		if (u->Class->Type == UNIT_HARVESTER) count++;
+	}
+	return count;
+}
+
+bool LLMStrategist_EconomyHealthy(HouseClass* house)
+{
+	if (house == NULL || house->IsHuman) return false;
+	// Income running: refinery present, at least one harvester alive...
+	if ((int)house->Get_Quantity(STRUCT_REFINERY) <= 0) return false;
+	if (StratCountHouseHarvesters(house) <= 0) return false;
+	// ...ore not exhausted and the power grid stable (no brownout).
+	if (house->IsTiberiumShort) return false;
+	return (house->Power >= house->Drain);
+}
+
+bool LLMStrategist_ArmyAtLeastEnemy(HouseClass* house)
+{
+	if (house == NULL || house->IsHuman) return false;
+	HouseClass* enemy = StratFindEnemyHouse(house);
+	int mine = StratCountHouseCombatVehicles(house);
+	int theirs = (enemy != NULL) ? StratCountHouseCombatVehicles(enemy) : 0;
+	return (mine >= theirs);
+}
+
 bool LLMStrategist_TryGetDirective(StrategicDirective& out)
 {
 	LONG cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
@@ -1498,6 +1581,36 @@ bool LLMStrategist_TryGetDirective(StrategicDirective& out)
 	if ((LONG)(uint32_t)(g_ActiveDirective.match_id & 0xFFFFFFFFULL) != cur) return false;
 	out = g_ActiveDirective;
 	return true;
+}
+
+// Resolves the directive's priority target (air_target_type) to an actual
+// enemy object for the given AI house. Used by AI_Attack so the army attacks
+// the strategic priority instead of the vanilla "closest object" hunt target.
+bool LLMStrategist_GetPriorityTargetForHouse(HouseClass* house, long& out)
+{
+	out = TARGET_NONE;
+	if (house == NULL || house->IsHuman) return false;
+	if (!LLMStrategist_DirectiveActive()) return false;
+
+	StrategicDirective d;
+	if (!LLMStrategist_TryGetDirective(d)) return false;
+
+	HouseClass* enemy = StratFindEnemyHouse(house);
+	if (enemy == NULL) return false;
+
+	if (d.air_target_type == "HARVESTERS") {
+		UnitClass* u = StratFindAnyHarvester(enemy, NULL, NULL, NULL);
+		if (u != NULL) {
+			out = u->As_Target();
+			return true;
+		}
+	}
+	BuildingClass* b = StratFindTargetBuilding(enemy, d.air_target_type);
+	if (b != NULL) {
+		out = b->As_Target();
+		return true;
+	}
+	return false;
 }
 
 bool LLMStrategist_PrefersStructure(int struct_type)
@@ -1675,6 +1788,32 @@ static void StratOrderHuntHarvesters(HouseClass* house, HouseClass* enemy)
 	}
 }
 
+// Counts the enemy's SAM sites and AA guns. Every one of them adds to the
+// strike-wave size needed to get through ("more with a margin if there is AA").
+static int StratCountEnemySamSites(HouseClass* enemy)
+{
+	if (enemy == NULL) return 0;
+	int count = 0;
+	for (int i = 0; i < Buildings.Count(); i++) {
+		BuildingClass* b = Buildings.Ptr(i);
+		if (!StratObjectAlive(b) || StratHouseOf(b) != enemy) continue;
+		StructType t = b->Class->Type;
+		if (t == STRUCT_SAM || t == STRUCT_AAGUN) count++;
+	}
+	return count;
+}
+
+int LLMStrategist_StrikeWaveSize(HouseClass* house)
+{
+	int base = Rule.AIStrikeWaveMin > 0 ? Rule.AIStrikeWaveMin : 6;
+	int margin = Rule.AIStrikeSamMarginPerSite > 0 ? Rule.AIStrikeSamMarginPerSite : 0;
+	HouseClass* enemy = StratFindEnemyHouse(house);
+	int req = base + margin * StratCountEnemySamSites(enemy);
+	// Cap the requirement so a wave stays achievable against heavy AA.
+	if (req > 18) req = 18;
+	return req;
+}
+
 static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
 {
 	int ex = 0, ey = 0;
@@ -1690,15 +1829,73 @@ static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const Stra
 	}
 	TARGET tgt = (tb != NULL) ? tb->As_Target() : ((tu != NULL) ? tu->As_Target() : TARGET_NONE);
 
-	int ew = 0, ew2 = 0;
-	StratComputeEdgeWaypoint(d.attack_side, ex, ey, ew, ew2);
-	CELL edgeCell = XY_Cell(ew, ew2);
-	TARGET edgeTgt = ::As_Target(edgeCell);
+	// Staging point 12 cells from the selected target on the requested side.
+	// (The old code sent aircraft to the far map edge, so they never got within
+	// attack range of the target and just orbited there while AI_Attack sent
+	// them at the closest object instead.)
+	int tx = ex, ty = ey;
+	if (tb != NULL) {
+		CELL tc = Coord_Cell(tb->Center_Coord());
+		tx = Cell_X(tc);
+		ty = Cell_Y(tc);
+	} else if (tu != NULL) {
+		CELL tc = Coord_Cell(tu->Center_Coord());
+		tx = Cell_X(tc);
+		ty = Cell_Y(tc);
+	}
+	int wx = tx, wy = ty;
+	StratComputeFlankWaypoint(d.attack_side, tx, ty, wx, wy);
+	CELL approachCell = XY_Cell(wx, wy);
+	TARGET approachTgt = ::As_Target(approachCell);
+
+	// Homogeneous-wave doctrine: human players don't send mixed air wings
+	// (3 MiG + 3 Longbow), so neither does this AI. A strike only launches when
+	// ONE combat type has at least StrikeWaveSize() ready planes - more against
+	// AA sites. Otherwise the wing keeps building and existing aircraft hold.
+	int required = LLMStrategist_StrikeWaveSize(house);
+	int migReady = 0, lbReady = 0, hindReady = 0;
+	for (int i = 0; i < Aircraft.Count(); i++) {
+		AircraftClass* a = Aircraft.Ptr(i);
+		if (!StratObjectAlive(a) || StratHouseOf(a) != house) continue;
+		if (a->Ammo <= 0) continue;
+		switch (a->Class->Type) {
+			case AIRCRAFT_MIG: migReady++; break;
+			case AIRCRAFT_LONGBOW: lbReady++; break;
+			case AIRCRAFT_HIND: hindReady++; break;
+			default: break; // transports, Yak and other types never join a wave
+		}
+	}
+	AircraftType waveType = AIRCRAFT_NONE;
+	int bestCount = 0;
+	if (migReady >= required) { waveType = AIRCRAFT_MIG; bestCount = migReady; }
+	if (lbReady > bestCount && lbReady >= required) { waveType = AIRCRAFT_LONGBOW; bestCount = lbReady; }
+	if (hindReady > bestCount && hindReady >= required) { waveType = AIRCRAFT_HIND; bestCount = hindReady; }
+
+	static DWORD last_wave_log = 0;
+	DWORD nowMs = GetTickCount();
+	bool logWave = ((DWORD)(nowMs - last_wave_log) >= 15000u);
+
+	if (waveType == AIRCRAFT_NONE) {
+		if (logWave) {
+			last_wave_log = nowMs;
+			StratLogInfo("AirStrike hold house=%d: no homogeneous wave ready (mig=%d longbow=%d hind=%d, need %d incl. AA margin)",
+				(int)house->ID, migReady, lbReady, hindReady, required);
+		}
+		return;
+	}
+
+	if (logWave) {
+		last_wave_log = nowMs;
+		StratLogInfo("AirStrike launch house=%d: %s wave of %d (need %d incl. AA margin)",
+			(int)house->ID,
+			waveType == AIRCRAFT_MIG ? "MIG" : (waveType == AIRCRAFT_LONGBOW ? "LONGBOW" : "HIND"),
+			bestCount, required);
+	}
 
 	for (int i = 0; i < Aircraft.Count(); i++) {
 		AircraftClass* a = Aircraft.Ptr(i);
 		if (!StratObjectAlive(a) || StratHouseOf(a) != house) continue;
-		if (a->Class->Type == AIRCRAFT_TRANSPORT) continue;
+		if (a->Class->Type != waveType) continue; // only the chosen type flies the sortie
 		if (a->Ammo <= 0) continue;
 		if (a->Team) a->Team->Remove(a);
 
@@ -1708,8 +1905,8 @@ static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const Stra
 			a->Assign_Target(tgt);
 			a->Assign_Mission(MISSION_ATTACK);
 		} else {
-			if (a->Mission == MISSION_MOVE && a->NavCom == edgeTgt) continue;
-			a->Assign_Destination(edgeTgt);
+			if (a->Mission == MISSION_MOVE && a->NavCom == approachTgt) continue;
+			a->Assign_Destination(approachTgt);
 			a->Assign_Mission(MISSION_MOVE);
 		}
 	}
@@ -1725,16 +1922,49 @@ static bool StratIsPassengerInfantry(InfantryClass* inf)
 static void StratOrderLoadPassenger(InfantryClass* inf, TechnoClass* transport)
 {
 	if (inf == NULL || transport == NULL) return;
-	if (inf->Team) inf->Team->Remove(inf);
 	TARGET tt = transport->As_Target();
-	if (inf->Mission == MISSION_ENTER && inf->NavCom == tt) return;
+	if (inf->Team) inf->Team->Remove(inf);
+	// Mission_Enter (FootClass::Mission_Enter) looks the transport up in
+	// ArchiveTarget when not in radio contact. The old code only set NavCom,
+	// so the infantry aborted Mission_Enter immediately and never boarded.
+	if (inf->Mission == MISSION_ENTER && inf->ArchiveTarget == tt) return;
+	inf->ArchiveTarget = tt;
 	inf->Assign_Destination(tt);
 	inf->Assign_Mission(MISSION_ENTER);
 }
 
+static BuildingClass* StratFindAirBase(HouseClass* house)
+{
+	BuildingClass* b = StratFindBuildingOfType(house, STRUCT_HELIPAD);
+	if (b == NULL) b = StratFindBuildingOfType(house, STRUCT_AIRSTRIP);
+	return b;
+}
+
+// Finds a clear landing cell within a few cells of center (Is_LZ_Clear rejects
+// occupied/blocked cells, which is why handing the building's own cell to
+// Mission_Unload used to fall back to the reinforcement waypoint).
+static CELL StratFindLandingCellNear(CELL center, AircraftClass* a)
+{
+	for (int radius = 1; radius <= 8; radius++) {
+		int cx = Cell_X(center);
+		int cy = Cell_Y(center);
+		for (int dy = -radius; dy <= radius; dy++) {
+			for (int dx = -radius; dx <= radius; dx++) {
+				if (dx != -radius && dx != radius && dy != -radius && dy != radius) continue;
+				int x = cx + dx;
+				int y = cy + dy;
+				if (!StratCellInBounds(x, y)) continue;
+				CELL c = XY_Cell(x, y);
+				if (a == NULL || a->Is_LZ_Clear(::As_Target(c))) return c;
+			}
+		}
+	}
+	return center;
+}
+
 static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
 {
-	if (!StratHouseHasBuilding(house, STRUCT_HELIPAD)) return;
+	int id = house->ID;
 
 	BuildingClass* tb = StratFindTargetBuilding(enemy, d.air_target_type);
 	CELL destCell = 0;
@@ -1750,26 +1980,113 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 		}
 	}
 
+	BuildingClass* home = StratFindAirBase(house);
+	DWORD now = GetTickCount();
+	bool foundTransport = false;
+
 	for (int i = 0; i < Aircraft.Count(); i++) {
 		AircraftClass* a = Aircraft.Ptr(i);
 		if (!StratObjectAlive(a) || StratHouseOf(a) != house) continue;
 		if (a->Class->Type != AIRCRAFT_TRANSPORT) continue;
+		foundTransport = true;
 		if (a->Team) a->Team->Remove(a);
 
-		if (a->Is_Something_Attached() || a->How_Many() > 0) {
+		bool hasCargo = (a->Is_Something_Attached() || a->How_Many() > 0);
+		if (hasCargo) {
 			if (!haveDest) continue;
-			TARGET dt = ::As_Target(destCell);
-			if (a->Mission != MISSION_UNLOAD) {
-				a->Assign_Destination(dt);
-				a->Assign_Mission(MISSION_UNLOAD);
+			CELL lz = StratFindLandingCellNear(destCell, a);
+			TARGET lzTgt = ::As_Target(lz);
+			int dist = StratCoordGridDist(a->Center_Coord(), Cell_Coord(lz));
+			if (dist > 6) {
+				// For a helicopter Mission_Move is "fly to LZ and land". Assigning
+				// Mission_Unload while still landed at home would unload immediately
+				// at home (Mission_Unload checks Height == 0 && Target_Legal(NavCom)).
+				if (a->Mission != MISSION_MOVE || a->NavCom != lzTgt) {
+					a->Assign_Destination(lzTgt);
+					a->Assign_Mission(MISSION_MOVE);
+				}
+			} else {
+				if (a->Mission != MISSION_UNLOAD || a->NavCom != lzTgt) {
+					a->Assign_Destination(lzTgt);
+					a->Assign_Mission(MISSION_UNLOAD);
+				}
 			}
-		} else {
-			for (int ii = 0; ii < Infantry.Count(); ii++) {
-				InfantryClass* inf = Infantry.Ptr(ii);
-				if (!StratObjectAlive(inf) || StratHouseOf(inf) != house) continue;
-				if (!StratIsPassengerInfantry(inf)) continue;
-				StratOrderLoadPassenger(inf, a);
+			// Do not start loading another Tanya until this drop is complete.
+			g_TanyaDropReadyMs[id] = now + 60000;
+			continue;
+		}
+
+		// Empty transport: return to the air base first. Passengers are only
+		// loaded if they are already near the transport, so the Tanya that was
+		// just dropped at the enemy base stays there and fights.
+		if (home != NULL) {
+			CELL homeCell = Coord_Cell(home->Center_Coord());
+			int dHome = StratCoordGridDist(a->Center_Coord(), Cell_Coord(homeCell));
+			if (dHome > 14) {
+				// The transport is away from home with an empty hold: it has just
+				// dropped its passenger. Send a dropped Tanya (or other bomber
+				// infantry) at the priority building; InfantryClass::Mission_Attack
+				// converts that into MISSION_SABOTAGE (C4) for buildings.
+				if (tb != NULL) {
+					TARGET bt = tb->As_Target();
+					for (int ii = 0; ii < Infantry.Count(); ii++) {
+						InfantryClass* inf = Infantry.Ptr(ii);
+						if (!StratObjectAlive(inf) || StratHouseOf(inf) != house) continue;
+						if (!inf->Class->IsBomber) continue;
+						if (inf->Mission == MISSION_ATTACK && inf->TarCom == bt) continue;
+						if (inf->Mission == MISSION_SABOTAGE && inf->NavCom == bt) continue;
+						if (StratCoordGridDist(inf->Center_Coord(), Cell_Coord(destCell)) > 16) continue;
+						inf->Assign_Target(bt);
+						inf->Assign_Mission(MISSION_ATTACK);
+					}
+				}
+				CELL homeLz = StratFindLandingCellNear(homeCell, a);
+				TARGET hTgt = ::As_Target(homeLz);
+				if (a->Mission != MISSION_MOVE || a->NavCom != hTgt) {
+					a->Assign_Destination(hTgt);
+					a->Assign_Mission(MISSION_MOVE);
+				}
+				continue;
 			}
+		}
+		if (g_TanyaDropReadyMs[id] != 0 && (LONG)(now - g_TanyaDropReadyMs[id]) < 0) continue;
+
+		if (a->Height > 0) {
+			if (home != NULL) {
+				CELL homeCell = Coord_Cell(home->Center_Coord());
+				CELL homeLz = StratFindLandingCellNear(homeCell, a);
+				TARGET hTgt = ::As_Target(homeLz);
+				if (a->Mission != MISSION_MOVE || a->NavCom != hTgt) {
+					a->Assign_Destination(hTgt);
+					a->Assign_Mission(MISSION_MOVE);
+				}
+			}
+			continue;
+		}
+
+		for (int ii = 0; ii < Infantry.Count(); ii++) {
+			InfantryClass* inf = Infantry.Ptr(ii);
+			if (!StratObjectAlive(inf) || StratHouseOf(inf) != house) continue;
+			if (!StratIsPassengerInfantry(inf)) continue;
+			// The Chinook drop is for Tanya (bomber infantry), not for random
+			// engineers/spies that happen to stand near the helipad. Distance gate:
+			// only Tanys already around the air base board - those fighting on the
+			// ground stay and fight (Tanya is dual-role: ground attack AND drop).
+			if (!(inf->Class->IsBomber || inf->Class->Type == INFANTRY_TANYA)) continue;
+			if (StratCoordGridDist(inf->Center_Coord(), a->Center_Coord()) > 20) continue;
+			StratOrderLoadPassenger(inf, a);
+		}
+	}
+
+	if (!foundTransport && AILog.IsEnabled()) {
+		static unsigned long last_no_transport_log = 0;
+		unsigned long t = GetTickCount();
+		if ((unsigned long)(t - last_no_transport_log) >= 10000u) {
+			last_no_transport_log = t;
+			AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+				"TanyaDrop: no transport aircraft yet for house=%d (helipad=%d airstrip=%d tanya=%d)",
+				id, house->QuantityB(STRUCT_HELIPAD), house->QuantityB(STRUCT_AIRSTRIP),
+				house->QuantityI(INFANTRY_TANYA));
 		}
 	}
 }
@@ -1946,6 +2263,14 @@ static void StratApplyDirective(HouseClass* house)
 	int code = StratCodeFromName(d.strategy);
 	if (code == LLM_STRAT_NONE) return;
 
+	// Doctrine targets: the aviation strategy always strikes the enemy main
+	// building, and the harvester hunt sends the air wing after ore trucks too.
+	if (code == LLM_STRAT_AIR_STRIKE) {
+		d.air_target_type = "CONYARD";
+	} else if (code == LLM_STRAT_HUNT_HARVESTERS) {
+		d.air_target_type = "HARVESTERS";
+	}
+
 	HouseClass* enemy = StratFindEnemyHouse(house);
 	if (enemy == NULL) return;
 
@@ -1967,6 +2292,7 @@ static void StratApplyDirective(HouseClass* house)
 			break;
 		case LLM_STRAT_PHASE_INFILTRATION:
 			StratOrderPhaseInfiltration(house, enemy, d);
+			StratOrderTanyaDrop(house, enemy, d);
 			break;
 		case LLM_STRAT_CRUISER_SIEGE:
 			StratOrderCruiserSiege(house, enemy, d);
@@ -1979,6 +2305,17 @@ static void StratApplyDirective(HouseClass* house)
 			break;
 		default:
 			break;
+	}
+
+	// Combat aircraft always attack the directive's priority target for every
+	// offensive strategy (not only when the LLM set build_air_combat), and are
+	// left alone during DEFEND. The Chinook+Tanya capability is standing for
+	// every computer house, so its drop also runs under any offensive directive -
+	// otherwise a prepared transport would never be used (the macro layer picks
+	// TANK_RUSH/DEFEND far more often than TANYA_DROP).
+	if (code != LLM_STRAT_DEFEND) {
+		StratOrderAirStrike(house, enemy, d);
+		StratOrderTanyaDrop(house, enemy, d);
 	}
 }
 
@@ -1995,13 +2332,13 @@ void LLMStrategist_HouseTick(HouseClass* house)
 		InterlockedCompareExchange(&g_ActiveHouseId, (LONG)house->ID, -1);
 	}
 
-	// Dispatch a fresh snapshot every 200 game ticks when the worker is idle.
+	// Dispatch a fresh snapshot on the macro interval when the worker is idle.
 	long frame = Frame;
 	long lastFrame = InterlockedCompareExchange(&g_LastSnapshotFrame, 0, 0);
 	ULONG retryAt = (ULONG)InterlockedCompareExchange(&g_RetryNotBeforeTick, 0, 0);
 	ULONG now = GetTickCount();
 	bool retryPending = (retryAt != 0 && (LONG)(now - retryAt) < 0);
-	bool due = (frame >= 0 && (frame - lastFrame) >= 200);
+	bool due = (frame >= 0 && (frame - lastFrame) >= STRAT_SNAPSHOT_INTERVAL_FRAMES);
 
 	if (due && !retryPending && (int)house->ID == (int)InterlockedCompareExchange(&g_ActiveHouseId, 0, 0)) {
 		if (InterlockedCompareExchange(&g_WorkerBusy, 1, 0) == 0) {

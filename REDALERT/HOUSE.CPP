@@ -6260,20 +6260,55 @@ bool HouseClass::AI_Attack(UrgencyType)
 		PercentageToSend = Rule.AIAttackMinimaldefenseSendUnitsPrecentageLow; // Low defense, send lowest percentage of units.
 	}
 
+	// LLM macro-strategist ownership -------------------------------------------
+	// AI_Attack runs every few seconds and used to overwrite the strategist's
+	// priority targets with the vanilla "closest object" hunt. It also forced
+	// the Chinook to GUARD_AREA and scattered Tanya before she could board.
+	bool llmActive = LLMStrategist_DirectiveActive();
+	int llmCode = llmActive ? LLMStrategist_StrategyCode() : LLM_STRAT_NONE;
+	bool llmDefend = llmActive && llmCode == LLM_STRAT_DEFEND;
+	bool llmTanyaOp = llmActive && (llmCode == LLM_STRAT_TANYA_DROP || llmCode == LLM_STRAT_PHASE_INFILTRATION);
+	bool llmOwnsVehicles = llmDefend ||
+		(llmActive && (llmCode == LLM_STRAT_TANK_RUSH || llmCode == LLM_STRAT_HUNT_HARVESTERS));
+	bool llmOwnsInfantry = llmDefend ||
+		(llmActive && llmCode == LLM_STRAT_HUNT_HARVESTERS);
+	bool llmChrono = llmActive && llmCode == LLM_STRAT_CHRONO_FLANK;
+	bool llmSpyOp = llmActive && llmCode == LLM_STRAT_SPY_SABOTAGE;
+	long llmPrio = TARGET_NONE;
+	bool llmHavePrio = llmActive && !llmDefend &&
+		LLMStrategist_GetPriorityTargetForHouse(this, llmPrio) && Target_Legal(llmPrio);
+
 	// Air units
-	for (index = 0; index < Aircraft.Count(); index++) {
-		AircraftClass * a = Aircraft.Ptr(index);
-		if (a != NULL && !a->IsInLimbo && a->House == this && a->Strength > 0) {
-			if (a->Is_Weapon_Equipped() && (forced || Percent_Chance(PercentageToSend))) {
-				if (Percent_Chance(80)) {
-					a->Assign_Mission(MISSION_HUNT);
-				}
-				else {
-					a->Assign_Mission(MISSION_ATTACK);
+	// With an active directive StratApplyDirective owns the aircraft: combat
+	// planes go to / attack the directive's priority target and the Chinook runs
+	// the Tanya drop or phase infiltration. Only DEFEND parks them on guard.
+	if (llmActive) {
+		if (llmDefend) {
+			for (index = 0; index < Aircraft.Count(); index++) {
+				AircraftClass * a = Aircraft.Ptr(index);
+				if (a != NULL && !a->IsInLimbo && a->House == this && a->Strength > 0) {
+					if (a->Mission != MISSION_GUARD_AREA) {
+						a->Assign_Mission(MISSION_GUARD_AREA);
+					}
 				}
 			}
-			else {
-				a->Assign_Mission(MISSION_GUARD_AREA);
+		}
+	}
+	else {
+		for (index = 0; index < Aircraft.Count(); index++) {
+			AircraftClass * a = Aircraft.Ptr(index);
+			if (a != NULL && !a->IsInLimbo && a->House == this && a->Strength > 0) {
+				if (a->Is_Weapon_Equipped() && (forced || Percent_Chance(PercentageToSend))) {
+					if (Percent_Chance(80)) {
+						a->Assign_Mission(MISSION_HUNT);
+					}
+					else {
+						a->Assign_Mission(MISSION_ATTACK);
+					}
+				}
+				else {
+					a->Assign_Mission(MISSION_GUARD_AREA);
+				}
 			}
 		}
 	}
@@ -6331,6 +6366,8 @@ bool HouseClass::AI_Attack(UrgencyType)
 	}
 
 	//Do the tanks
+	// TANK_RUSH / HUNT_HARVESTERS / DEFEND are driven by the strategist.
+	if (!llmOwnsVehicles)
 	for (index = 0; index < Units.Count(); index++) {
 		UnitClass * u = Units.Ptr(index);
 		if (u != NULL && !u->IsInLimbo && u->House == this && u->Strength > 0) {
@@ -6340,6 +6377,14 @@ bool HouseClass::AI_Attack(UrgencyType)
 				}
 			}
 			else {
+				// Do not touch transport vehicles carrying passengers or the
+				// strategist's special units (phase APC, chronotanks, spies).
+				if (llmActive && (u->Is_Something_Attached() || u->How_Many() > 0)) continue;
+				if (llmTanyaOp && *u == UNIT_APC) continue;
+#ifdef FIXIT_PHASETRANSPORT
+				if (llmTanyaOp && *u == UNIT_PHASE) continue;
+#endif
+				if (llmChrono && *u == UNIT_CHRONOTANK) continue;
 				u->Scatter(false, true, true);
 				if ((*u == UNIT_MAD || *u == UNIT_CHRONOTANK) && Rule.AISpeedRush == 0) {
 					if (*u == UNIT_CHRONOTANK) {
@@ -6388,7 +6433,11 @@ bool HouseClass::AI_Attack(UrgencyType)
 				}
 				//if (!shuffle && u->Is_Weapon_Equipped() && (forced || Percent_Chance(75))) {
 				else if (forced || Percent_Chance(PercentageToSend)) {
-					if (Percent_Chance(95)) {
+					if (llmHavePrio) {
+						u->Assign_Target(llmPrio); // strategist priority target
+						u->Assign_Mission(MISSION_ATTACK);
+					}
+					else if (Percent_Chance(95)) {
 						u->Assign_Mission(MISSION_HUNT); // Set to attack the closest object.
 					}
 					else {
@@ -6412,6 +6461,15 @@ bool HouseClass::AI_Attack(UrgencyType)
 	for (index = 0; index < Infantry.Count(); index++) {
 		InfantryClass * i = Infantry.Ptr(index);
 		if (i != NULL && !i->IsInLimbo && i->House == this && i->Strength > 0) {
+			if (llmOwnsInfantry) continue;
+			// Strategist-controlled Tanya/passengers must not be scattered or
+			// redirected while boarding the Chinook/APC or after a drop.
+			if (llmTanyaOp && (*i == INFANTRY_TANYA || *i == INFANTRY_RENOVATOR || *i == INFANTRY_SPY || *i == INFANTRY_THIEF)) continue;
+			if (llmSpyOp && (*i == INFANTRY_SPY || *i == INFANTRY_THIEF)) continue;
+			// A Tanya walking to board her Chinook keeps that mission instead of being
+			// yanked into a ground attack; she resumes fighting after the drop or when
+			// no transport is ready (dual-role: ground attack AND Chinook drop).
+			if (*i == INFANTRY_TANYA && i->Mission == MISSION_ENTER) continue;
 			i->Scatter(false, true, true);
 			if (*i == INFANTRY_MEDIC || *i == INFANTRY_MECHANIC) {
 				i->Assign_Mission(MISSION_GUARD_AREA);
@@ -6424,7 +6482,11 @@ bool HouseClass::AI_Attack(UrgencyType)
 				//if (!shuffle && (i->Is_Weapon_Equipped() || *i == INFANTRY_RENOVATOR || *i == INFANTRY_SPY || *i == INFANTRY_THIEF) && (forced || Percent_Chance(90))) {
 				if (forced || Percent_Chance(PercentageToSend) || *i == INFANTRY_SPY || *i == INFANTRY_THIEF) {
 					//if (i->Team) i->Team->Remove(i); //make it not a member of a team
-					if (Percent_Chance(65) || *i == INFANTRY_SPY || *i == INFANTRY_THIEF) {
+					if (llmHavePrio) {
+						i->Assign_Target(llmPrio); // strategist priority target
+						i->Assign_Mission(MISSION_ATTACK);
+					}
+					else if (Percent_Chance(65) || *i == INFANTRY_SPY || *i == INFANTRY_THIEF) {
 						i->Assign_Mission(MISSION_HUNT);
 					}
 					else {
@@ -7300,7 +7362,8 @@ int HouseClass::AI_Building(void)
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
 				prio = 1;
-				if (BQuantity[STRUCT_STORAGE] > 0 || BQuantity[STRUCT_MSLO] > 0 || (AIPersonalStrategyMode == 4 && BQuantity[STRUCT_REFINERY] > 1)) { // 4 = air rush
+				if (BQuantity[STRUCT_STORAGE] > 0 || BQuantity[STRUCT_MSLO] > 0 || (AIPersonalStrategyMode == 4 && BQuantity[STRUCT_REFINERY] > 1)
+					|| LLMStrategist_WantsAirCombat() || LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop()) { // 4 = air rush
 					prio = AIAirstripLimit; // we have all type of buldings and/or a lot of cash, so lets build the rest as soon as possible
 				}
 					*choiceptr = BuildChoiceClass(BQuantity[STRUCT_AIRSTRIP] < prio ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
@@ -7309,14 +7372,17 @@ int HouseClass::AI_Building(void)
 		}
 
 		//helipad allied
-		if ((BQuantity[STRUCT_CAMOPILLBOX] + BQuantity[STRUCT_PILLBOX]) > 0 && BQuantity[STRUCT_HELIPAD] < AIHelipadAlliedLimit) {
+		if (((BQuantity[STRUCT_CAMOPILLBOX] + BQuantity[STRUCT_PILLBOX]) > 0 ||
+			LLMStrategist_WantsAirCombat() || LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop())
+			&& BQuantity[STRUCT_HELIPAD] < AIHelipadAlliedLimit) {
 
 			b = &BuildingTypeClass::As_Reference(STRUCT_HELIPAD);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
 				prio = 2;
-				if (BQuantity[STRUCT_STORAGE] > 0 || BQuantity[STRUCT_MSLO] > 0 || (AIPersonalStrategyMode == 4 && BQuantity[STRUCT_REFINERY] > 1)) { // 4 = air rush
+				if (BQuantity[STRUCT_STORAGE] > 0 || BQuantity[STRUCT_MSLO] > 0 || (AIPersonalStrategyMode == 4 && BQuantity[STRUCT_REFINERY] > 1)
+					|| LLMStrategist_WantsAirCombat() || LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop()) { // 4 = air rush
 					prio = AIHelipadAlliedLimit; // we have all type of buldings and/or a lot of cash, so lets build the rest as soon as possible
 				}
 				*choiceptr = BuildChoiceClass(BQuantity[STRUCT_HELIPAD] < prio ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
@@ -7325,14 +7391,17 @@ int HouseClass::AI_Building(void)
 		}
 
 		//helipad soviet
-		if (BQuantity[STRUCT_FLAME_TURRET] > 0 && BQuantity[STRUCT_HELIPAD] < AIHelipadSovietLimit) {
+		if ((BQuantity[STRUCT_FLAME_TURRET] > 0 || BQuantity[STRUCT_WEAP] > 0 ||
+			LLMStrategist_WantsAirCombat() || LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop())
+			&& BQuantity[STRUCT_HELIPAD] < AIHelipadSovietLimit) {
 
 			b = &BuildingTypeClass::As_Reference(STRUCT_HELIPAD);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
 				prio = 1;
-				if (BQuantity[STRUCT_STORAGE] > 0 || BQuantity[STRUCT_MSLO] > 0 || (AIPersonalStrategyMode == 4 && BQuantity[STRUCT_REFINERY] > 1)) { // 4 = air rush
+				if (BQuantity[STRUCT_STORAGE] > 0 || BQuantity[STRUCT_MSLO] > 0 || (AIPersonalStrategyMode == 4 && BQuantity[STRUCT_REFINERY] > 1)
+					|| LLMStrategist_WantsAirCombat() || LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop()) { // 4 = air rush
 					prio = AIHelipadSovietLimit; // we have all type of buldings and/or a lot of cash, so lets build the rest as soon as possible
 				}
 				*choiceptr = BuildChoiceClass(BQuantity[STRUCT_HELIPAD] < prio ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
@@ -7493,28 +7562,38 @@ int HouseClass::AI_Building(void)
 		// ---------------------------------------------------------------------------
 		if (!IsHuman) {
 			bool strat_soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
-			bool want_air = false;
+			bool want_air_combat = false;
+			bool want_transport = false;
 			bool want_tech = false;
 			if (LLMStrategist_DirectiveActive()) {
-				if (LLMStrategist_WantsAirCombat() || LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop()) {
-					want_air = true;
-				}
+				want_air_combat = LLMStrategist_WantsAirCombat();
+				want_transport = LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop();
 				if (LLMStrategist_PrefersStructure((int)STRUCT_SOVIET_TECH) || LLMStrategist_PrefersStructure((int)STRUCT_ADVANCED_TECH)) {
 					want_tech = true;
 				}
 			}
+			// Standing capability for every computer house (not only while an LLM
+			// directive asks): the Chinook+Tanya drop and a strike-ready air wing are
+			// always wanted, so radar -> helipad -> airstrip completes on its own.
+			// Skipped for the naval/infantry/tank rush doctrines (modes 3/5/6) which
+			// deliberately build no air infrastructure.
+			if (AIPersonalStrategyMode != 3 && AIPersonalStrategyMode != 5 && AIPersonalStrategyMode != 6) {
+				want_transport = true;
+				want_air_combat = true;
+			}
+			bool want_air = want_air_combat || want_transport;
 			// Default dynamic strategy (modes 1/2): tech up once the economy is running,
 			// otherwise the AI never builds radar/tech centre/air on its own.
 			if ((AIPersonalStrategyMode == 1 || AIPersonalStrategyMode == 2)
 				&& BQuantity[STRUCT_REFINERY] > 0 && BQuantity[STRUCT_WEAP] > 0 && CurBuildings >= 8) {
 				want_tech = true;
+				want_air_combat = true;
 				want_air = true;
 			}
 			if (want_tech || want_air) {
 				StructType tech_type = strat_soviet ? STRUCT_SOVIET_TECH : STRUCT_ADVANCED_TECH;
 				bool has_dome = (BQuantity[STRUCT_RADAR] > 0);
 				bool has_tech = (BQuantity[tech_type] > 0);
-				bool has_air_prod = (BQuantity[STRUCT_HELIPAD] > 0 || BQuantity[STRUCT_AIRSTRIP] > 0);
 				StructType strat = STRUCT_NONE;
 				if (!has_dome) {
 					strat = STRUCT_RADAR;			// prerequisite of tech centre and air
@@ -7522,9 +7601,20 @@ int HouseClass::AI_Building(void)
 				else if (want_tech && !has_tech) {
 					strat = tech_type;
 				}
-				else if (want_air && !has_air_prod) {
-					// Soviet: airfield (MiG/Yak). Allied: helipad (Longbow/Hind).
-					strat = strat_soviet ? STRUCT_AIRSTRIP : STRUCT_HELIPAD;
+				else if (want_transport && BQuantity[STRUCT_HELIPAD] == 0) {
+					// Both factions need a HELIPAD for the Chinook (and Hind/Longbow).
+					// The Soviet generic queue also gated the helipad behind a flame
+					// turret, so the Soviet AI never built one and never got a Chinook.
+					strat = STRUCT_HELIPAD;
+				}
+				else if (want_air_combat && strat_soviet && BQuantity[STRUCT_AIRSTRIP] == 0) {
+					// Airstrip for the Soviet MiG strike wing. Allied houses fly Longbows
+					// from helipads instead, so they never build airstrips (Yak is not used).
+					strat = STRUCT_AIRSTRIP;
+				}
+				else if (want_air_combat && BQuantity[STRUCT_HELIPAD] == 0) {
+					// Soviet helipad (Hind) / allied helipad (Longbow).
+					strat = STRUCT_HELIPAD;
 				}
 				if (strat != STRUCT_NONE && !Is_Build_Banned(strat)) {
 					b = &BuildingTypeClass::As_Reference(strat);
@@ -7549,6 +7639,79 @@ int HouseClass::AI_Building(void)
 							AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
 								"AI_Building strategic target blocked: house=%d type=%d can_build=%d cost=%d money=%d hasincome=%d power=%d drain=%d",
 								(int)ID, (int)strat, (int)can_build, b->Cost_Of(), money, (int)hasincome, Power, Drain);
+						}
+					}
+				}
+			}
+		}
+
+		// ---------------------------------------------------------------------------
+		// Air wing pad doctrine. Aircraft lose their landing spot when planes outnumber
+		// pads, so the number of strips/pads is always kept >= the number of aircraft
+		// that use them (MiG on airstrips; Longbow + Chinook on helipads - Yak is not
+		// used at all):
+		//   * Parity (always): queued as URGENCY_HIGH and wins ties among equally urgent picks.
+		//   * Expansion (gated by healthy economy + army parity with the enemy + an air
+		//     strategy directive AIR_STRIKE / HUNT_HARVESTERS): Soviet -> airstrips for the
+		//     MiG wing, Allied -> helipads for the Longbow wing ("allies get 6 Longbows in
+		//     both cases"), up to StrikeWaveSize() pads each (>= 6 by rule default). Queued
+		//     at URGENCY_CRITICAL so the infrastructure goes up before anything else.
+		// Hind is deliberately not counted: under TANYA_DROP it is a single-pad support
+		// element, capped at the pad count in AI_Aircraft ("one pad only").
+		// ---------------------------------------------------------------------------
+		StructType airPadParityShort = STRUCT_NONE; // parity-short pad wins HIGH ties below
+		if (!IsHuman) {
+			bool wing_soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
+			int waveSize = LLMStrategist_StrikeWaveSize(this); // >= 6 by rule default
+
+			// Landing-spot demand: never fewer pads than the planes that need them.
+			int stripDemand = (int)AQuantity[AIRCRAFT_MIG];
+			int padDemand = (int)AQuantity[AIRCRAFT_LONGBOW] + (int)AQuantity[AIRCRAFT_TRANSPORT];
+
+			// Doctrine expansion gate: air strategy directive + healthy economy + army >= enemy.
+			bool expandWingPads = false;
+			if ((LLMStrategist_StrategyIs(LLM_STRAT_AIR_STRIKE) || LLMStrategist_StrategyIs(LLM_STRAT_HUNT_HARVESTERS))
+				&& LLMStrategist_EconomyHealthy(this) && LLMStrategist_ArmyAtLeastEnemy(this)) {
+				expandWingPads = true;
+			}
+
+			int wingStripTarget = (expandWingPads && wing_soviet) ? waveSize : 0;
+			int wingPadTarget = (expandWingPads && !wing_soviet) ? waveSize : 0;
+			int stripWant = (stripDemand > wingStripTarget) ? stripDemand : wingStripTarget;
+			int padWant = (padDemand > wingPadTarget) ? padDemand : wingPadTarget;
+
+			StructType wantPad = STRUCT_NONE;
+			bool parityShort = false;
+			if (stripWant > (int)BQuantity[STRUCT_AIRSTRIP]) {
+				wantPad = STRUCT_AIRSTRIP;
+				parityShort = (stripDemand > (int)BQuantity[STRUCT_AIRSTRIP]);
+			} else if (padWant > (int)BQuantity[STRUCT_HELIPAD]) {
+				wantPad = STRUCT_HELIPAD;
+				parityShort = (padDemand > (int)BQuantity[STRUCT_HELIPAD]);
+			}
+
+			if (wantPad != STRUCT_NONE && !Is_Build_Banned(wantPad)) {
+				b = &BuildingTypeClass::As_Reference(wantPad);
+				bool can_build_pad = Can_Build(b, ActLike);
+				bool affordable_pad = (b->Cost_Of() < money || hasincome);
+				if (can_build_pad && affordable_pad) {
+					// Expansion is CRITICAL (the wing goes up first); plain parity repair is HIGH.
+					UrgencyType padUrgency = expandWingPads ? URGENCY_CRITICAL : URGENCY_HIGH;
+					choiceptr = BuildChoice.Alloc();
+					if (choiceptr != NULL) {
+						*choiceptr = BuildChoiceClass(padUrgency, wantPad);
+						if (padUrgency == URGENCY_HIGH && parityShort) airPadParityShort = wantPad;
+
+						static unsigned long last_wingpad_log[HOUSE_COUNT] = { 0 };
+						unsigned long nowt2 = GetTickCount();
+						int hid = ID;
+						if ((hid >= 0 && hid < (int)HOUSE_COUNT) && (unsigned long)(nowt2 - last_wingpad_log[hid]) >= 10000u) {
+							last_wingpad_log[hid] = nowt2;
+							int padHave = (wantPad == STRUCT_AIRSTRIP) ? (int)BQuantity[STRUCT_AIRSTRIP] : (int)BQuantity[STRUCT_HELIPAD];
+							int padTarget = (wantPad == STRUCT_AIRSTRIP) ? stripWant : padWant;
+							AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+								"AI_Building air wing pads: house=%d type=%d have=%d want=%d parity_short=%d expand=%d soviet=%d wave=%d",
+								(int)ID, (int)wantPad, padHave, padTarget, parityShort ? 1 : 0, expandWingPads ? 1 : 0, wing_soviet ? 1 : 0, waveSize);
 						}
 					}
 				}
@@ -7607,6 +7770,30 @@ int HouseClass::AI_Building(void)
 					for (int index = 0; index < BuildChoice.Count(); index++) {
 						StructType st = BuildChoice.Ptr(index)->Structure;
 						if ((st == STRUCT_SHIP_YARD || st == STRUCT_SUB_PEN) && !Is_Build_Banned(st) && BuildChoice.Ptr(index)->Urgency == best) {
+							bestindex = index;
+							break;
+						}
+					}
+				}
+				// Air wing pad doctrine: planes without a landing spot circle uselessly and
+				// lose their rearm/repair cycle, so a parity-short strip/pad wins ties among
+				// equally urgent HIGH choices.
+				if (!llmPick && airPadParityShort != STRUCT_NONE) {
+					for (int index = 0; index < BuildChoice.Count(); index++) {
+						if (BuildChoice.Ptr(index)->Structure == airPadParityShort && !Is_Build_Banned(airPadParityShort)) {
+							bestindex = index;
+							break;
+						}
+					}
+				}
+				// Standing war-factory priority: tank spam starts early - among equally urgent
+				// HIGH choices the first factories win. Deferred while the power grid browns out
+				// (Power <= Drain + AIPowerPlus) so power plants take those ties instead, and it
+				// never overrides a parity-short pad above.
+				if (!llmPick && airPadParityShort == STRUCT_NONE && BQuantity[STRUCT_WEAP] < AIWarFactoryLimit
+					&& Power > Drain + AIPowerPlus) {
+					for (int index = 0; index < BuildChoice.Count(); index++) {
+						if (BuildChoice.Ptr(index)->Structure == STRUCT_WEAP && !Is_Build_Banned(STRUCT_WEAP)) {
 							bestindex = index;
 							break;
 						}
@@ -7881,6 +8068,12 @@ int HouseClass::AI_Unit(void)
 				}
 				if (utype->Type == UNIT_MAD) { // Give the Mad Tank a own prio level
 					counter[index] = 5;
+				}
+				// Standing tank-spam doctrine: every computer house mass-produces its main
+				// battle tanks even without an LLM directive - they outweigh other armed units
+				// in the weighted pick (the rush-strategy bonus below stacks on top).
+				if (utype->Type == UNIT_HTANK || utype->Type == UNIT_MTANK || utype->Type == UNIT_MTANK2 || utype->Type == UNIT_LTANK) {
+					counter[index] += 30;
 				}
 				// LLM macro-strategist production priorities (LLMStrategist).
 				if (LLMStrategist_DirectiveActive()) {
@@ -8346,10 +8539,11 @@ int HouseClass::AI_Infantry(void)
 						break;
 
 					case INFANTRY_TANYA:
-						if (LLMStrategist_WantsTanyaDrop() || LLMStrategist_WantsChinookTanya()) {
-							if ((int)IQuantity[INFANTRY_TANYA] < 4) {
-								typetrack[count].Value = 18;
-							}
+						// Tanya is dual-role: she fights on the ground like normal infantry
+						// AND serves as the Chinook drop payload, so every computer house
+						// keeps a standing supply (not only while an LLM directive asks).
+						if (!IsHuman && (int)IQuantity[INFANTRY_TANYA] < 4) {
+							typetrack[count].Value = (LLMStrategist_WantsTanyaDrop() || LLMStrategist_WantsChinookTanya()) ? 18 : 6;
 						} else if ((int)IQuantity[INFANTRY_TANYA] < 2) {
 							typetrack[count].Value = 2;
 						}
@@ -8444,7 +8638,22 @@ int HouseClass::AI_Aircraft(void)
 	bool llmWantAir = LLMStrategist_WantsAirCombat();
 	bool llmWantTransport = LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop();
 
-	if (!IsHuman && (IQ >= Rule.IQAircraft || llmWantAir || llmWantTransport)) {
+	// Standing strike-wing doctrine, faction-split per the air wing pad rules:
+	// Soviet houses fly the MiG airstrip wing, Allied houses fly the Longbow helipad
+	// wing ("allies get 6 Longbows in both air cases"). Yak is never built - it is a
+	// cheap interceptor and part of no wing. Hind exists only under the Chinook+Tanya
+	// drop tactic and is capped at the number of pads it has (one plane per pad, "one
+	// pad only"), so it can neither strand nor drive pad expansion. Wings are kept >=
+	// StrikeWaveSize() planes (>= 6 by rule default: MiGs always six or more); matching
+	// landing spots are built in AI_Building's air wing pad doctrine.
+	int waveSize = LLMStrategist_StrikeWaveSize(this);
+	bool wing_soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
+	bool needMig = wing_soviet && BQuantity[STRUCT_AIRSTRIP] > 0 && (int)AQuantity[AIRCRAFT_MIG] < waveSize;
+	bool needLb = !wing_soviet && BQuantity[STRUCT_HELIPAD] > 0 && (int)AQuantity[AIRCRAFT_LONGBOW] < waveSize;
+	bool needHind = LLMStrategist_StrategyIs(LLM_STRAT_TANYA_DROP) && BQuantity[STRUCT_HELIPAD] > 0 && (int)AQuantity[AIRCRAFT_HIND] < (int)BQuantity[STRUCT_HELIPAD];
+	bool needWing = needMig || needLb || needHind;
+
+	if (!IsHuman && (IQ >= Rule.IQAircraft || llmWantAir || llmWantTransport || needWing)) {
 		// --- Production stall watchdog + no-producer guard --------------------------
 		// BuildAircraft / AircraftInProduction can only progress while a living producer
 		// building (airstrip/helipad) exists; if the last one died, clear the stale state
@@ -8469,11 +8678,12 @@ int HouseClass::AI_Aircraft(void)
 		if (AircraftInProduction) return(TICKS_PER_SECOND);
 
 		if ((int)CurAircraft >= Control.MaxAircraft) return(TICKS_PER_SECOND);
-		if ((int)CurAircraft > AIMaxAirNr && !llmWantAir && !llmWantTransport) return(TICKS_PER_SECOND);
+		if ((int)CurAircraft > AIMaxAirNr && !llmWantAir && !llmWantTransport && !needWing) return(TICKS_PER_SECOND);
 
-		// LLM macro-strategist: Chinook transport for Tanya drop / phase infiltration.
-		if (llmWantTransport &&
-			BQuantity[STRUCT_HELIPAD] > 0 &&
+		// Chinook transport for Tanya drops: standing capability of every computer
+		// house, not only while an LLM directive asks for it (the macro layer picks
+		// TANK_RUSH/DEFEND far more often than TANYA_DROP). Rebuilt if lost.
+		if (BQuantity[STRUCT_HELIPAD] > 0 &&
 			(int)AQuantity[AIRCRAFT_TRANSPORT] < 1 &&
 			Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_TRANSPORT), ActLike) &&
 			AircraftTypeClass::As_Reference(AIRCRAFT_TRANSPORT).Level <= (unsigned)Control.TechLevel) {
@@ -8481,68 +8691,32 @@ int HouseClass::AI_Aircraft(void)
 			return(TICKS_PER_SECOND);
 		}
 
-		// Helipad combat aircraft (Longbow / Hind).
-		if (llmWantAir) {
-			if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW), ActLike) &&
-				AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW).Level <= (unsigned)Control.TechLevel &&
-				BQuantity[STRUCT_HELIPAD] > AQuantity[AIRCRAFT_LONGBOW] + AQuantity[AIRCRAFT_HIND]) {
-				BuildAircraft = AIRCRAFT_LONGBOW;
-				return(TICKS_PER_SECOND);
-			}
-			if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_HIND), ActLike) &&
-				AircraftTypeClass::As_Reference(AIRCRAFT_HIND).Level <= (unsigned)Control.TechLevel &&
-				BQuantity[STRUCT_HELIPAD] > AQuantity[AIRCRAFT_LONGBOW] + AQuantity[AIRCRAFT_HIND]) {
-				BuildAircraft = AIRCRAFT_HIND;
-				return(TICKS_PER_SECOND);
-			}
+		// Helipad combat aircraft. Allied houses keep the Longbow wing topped up to
+		// waveSize (>= 6 by rule default). The old helipad-count overflow gate is gone:
+		// wings are exactly wave-size and AI_Building builds pads to match, so planes
+		// never outnumber their landing spots.
+		if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW), ActLike) &&
+			AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW).Level <= (unsigned)Control.TechLevel &&
+			BQuantity[STRUCT_HELIPAD] > 0 && needLb) {
+			BuildAircraft = AIRCRAFT_LONGBOW;
+			return(TICKS_PER_SECOND);
 		}
-		else if (Percent_Chance(70)) {
-			if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW), ActLike) &&
-				AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW).Level <= (unsigned)Control.TechLevel &&
-				BQuantity[STRUCT_HELIPAD] > AQuantity[AIRCRAFT_LONGBOW] + AQuantity[AIRCRAFT_HIND]) {
-				BuildAircraft = AIRCRAFT_LONGBOW;
-				return(TICKS_PER_SECOND);
-			}
-		}
-		else {
-			if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_HIND), ActLike) &&
-				AircraftTypeClass::As_Reference(AIRCRAFT_HIND).Level <= (unsigned)Control.TechLevel &&
-				BQuantity[STRUCT_HELIPAD] > AQuantity[AIRCRAFT_LONGBOW] + AQuantity[AIRCRAFT_HIND]) {
-				BuildAircraft = AIRCRAFT_HIND;
-				return(TICKS_PER_SECOND);
-			}
+		// Hind: single-pad support element under the Chinook+Tanya drop tactic only,
+		// capped at the pad count (needHind) - never a fleet, never extra pads.
+		if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_HIND), ActLike) &&
+			AircraftTypeClass::As_Reference(AIRCRAFT_HIND).Level <= (unsigned)Control.TechLevel &&
+			BQuantity[STRUCT_HELIPAD] > 0 && needHind) {
+			BuildAircraft = AIRCRAFT_HIND;
+			return(TICKS_PER_SECOND);
 		}
 
-		// Airstrip combat aircraft (MiG / Yak).
-		if (llmWantAir) {
-			if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_MIG), ActLike) &&
-				AircraftTypeClass::As_Reference(AIRCRAFT_MIG).Level <= (unsigned)Control.TechLevel &&
-				BQuantity[STRUCT_AIRSTRIP] > AQuantity[AIRCRAFT_MIG] + AQuantity[AIRCRAFT_YAK]) {
-				BuildAircraft = AIRCRAFT_MIG;
-				return(TICKS_PER_SECOND);
-			}
-			if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_YAK), ActLike) &&
-				AircraftTypeClass::As_Reference(AIRCRAFT_YAK).Level <= (unsigned)Control.TechLevel &&
-				BQuantity[STRUCT_AIRSTRIP] > AQuantity[AIRCRAFT_MIG] + AQuantity[AIRCRAFT_YAK]) {
-				BuildAircraft = AIRCRAFT_YAK;
-				return(TICKS_PER_SECOND);
-			}
-		}
-		else if (Percent_Chance(70)) {
-			if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_MIG), ActLike) &&
-				AircraftTypeClass::As_Reference(AIRCRAFT_MIG).Level <= (unsigned)Control.TechLevel &&
-				BQuantity[STRUCT_AIRSTRIP] > AQuantity[AIRCRAFT_MIG] + AQuantity[AIRCRAFT_YAK]) {
-				BuildAircraft = AIRCRAFT_MIG;
-				return(TICKS_PER_SECOND);
-			}
-		}
-		else {
-			if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_YAK), ActLike) &&
-				AircraftTypeClass::As_Reference(AIRCRAFT_YAK).Level <= (unsigned)Control.TechLevel &&
-				BQuantity[STRUCT_AIRSTRIP] > AQuantity[AIRCRAFT_MIG] + AQuantity[AIRCRAFT_YAK]) {
-				BuildAircraft = AIRCRAFT_YAK;
-				return(TICKS_PER_SECOND);
-			}
+		// Airstrip combat aircraft: MiG only - Yak is not used at all. The Soviet wing
+		// is kept >= waveSize (>= 6 by rule default, "MiGs always six or more").
+		if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_MIG), ActLike) &&
+			AircraftTypeClass::As_Reference(AIRCRAFT_MIG).Level <= (unsigned)Control.TechLevel &&
+			BQuantity[STRUCT_AIRSTRIP] > 0 && needMig) {
+			BuildAircraft = AIRCRAFT_MIG;
+			return(TICKS_PER_SECOND);
 		}
 	}
 	return(TICKS_PER_SECOND);
@@ -10707,6 +10881,16 @@ void HouseClass::AI_CalcDynamics(void)
 				AIMaxInfantryNr = Rule.AIMaxInfantryNaval;
 				AIMaxAirNr = Rule.AIMaxAirNaval;
 			}
+		}
+
+		//LLM strategist air/tanya demand: guarantee enough air production
+		//buildings and aircraft headroom so air is not capped at 1-2 planes.
+		if (LLMStrategist_DirectiveActive() &&
+			(LLMStrategist_WantsAirCombat() || LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop())) {
+			if (AIHelipadAlliedLimit < 3) AIHelipadAlliedLimit = 3;
+			if (AIHelipadSovietLimit < 3) AIHelipadSovietLimit = 3;
+			if (AIAirstripLimit < 3) AIAirstripLimit = 3;
+			if (AIMaxAirNr < 12) AIMaxAirNr = 12;
 		}
 
 		//Set AI refinery limit before dynamic code

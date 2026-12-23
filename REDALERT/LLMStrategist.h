@@ -99,8 +99,32 @@ bool LLMStrategist_WantsChinookTanya(void);
 bool LLMStrategist_WantsTanyaDrop(void);   // TANYA_DROP or PHASE_INFILTRATION
 bool LLMStrategist_WantsSpySabotage(void); // SPY_SABOTAGE and no dogs near enemy base
 
+//----------------------------------------------------------------------------
+// Air-wing pad doctrine gates (consumed by HouseClass::AI_Building).
+//----------------------------------------------------------------------------
+
+// Economy is healthy: a refinery with at least one living harvester, ore not
+// exhausted and the power grid not browned out.
+bool LLMStrategist_EconomyHealthy(HouseClass* house);
+
+// Army parity: our combat vehicle count is sufficient - equal to or greater
+// than the enemy's ("соразмерна с противником или больше").
+bool LLMStrategist_ArmyAtLeastEnemy(HouseClass* house);
+
+// Required size of a homogeneous strike wave for this house's air force:
+// Rule.AIStrikeWaveMin planes of ONE combat type (MiG / Longbow / Hind), plus
+// Rule.AIStrikeSamMarginPerSite extra per enemy SAM/AA site. AI_Aircraft keeps
+// each type's pool topped up to this number; StratOrderAirStrike only launches
+// a strike when one type has at least this many ready planes.
+int LLMStrategist_StrikeWaveSize(HouseClass* house);
+
 // Full directive copy (thread-safe). Returns false when none is active.
 bool LLMStrategist_TryGetDirective(StrategicDirective& out);
+
+// Resolves the active directive's priority target (air_target_type) to the
+// actual enemy object (TARGET value, passed as long to avoid game headers).
+// Returns false when there is no active directive or no valid target.
+bool LLMStrategist_GetPriorityTargetForHouse(HouseClass* house, long& out);
 
 // True when the active directive wants the given StructType built with
 // high priority (takes an int so callers do not need LLMStrategist.h to
