@@ -5483,6 +5483,19 @@ COORDINATE HouseClass::Find_Build_Location(BuildingClass * building) const
 {
 	assert(Houses.ID(this) == ID);
 
+	// AIBoost naval chain: while extending the base toward water with power plants,
+	// place them at the in-zone cell closest to the water goal so the chain walks
+	// outward (each plant shifts Center/Radius via Recalc_Center, extending the zones).
+	if (AINavalChainActive && AINavalChainGoal != 0 && building != NULL) {
+		StructType btype = building->Class->Type;
+		if (btype == STRUCT_POWER || btype == STRUCT_ADVANCED_POWER) {
+			CELL chainCell = Find_Naval_Chain_Cell(btype);
+			if (chainCell) {
+				return(Cell_Coord(chainCell));
+			}
+		}
+	}
+
 	int zonerating[ZONE_COUNT];
 	struct {
 		int AntiAir;			// Average air defense for the base.
@@ -7235,6 +7248,37 @@ int HouseClass::AI_Building(void)
 		if (!LetsDoNaval && LLMDemandsDock) {
 			LetsDoNaval = true;
 		}
+		// --- AIBoost: naval dock access (power-plant chain + MCV fallback) ---------------
+		// The LLM may demand a dock, but a dock needs a water-adjacent cell inside the base
+		// zones. When water is too far, run the expansion state machine: walk a chain of
+		// power plants toward the nearest water (AI_Building queues them below and
+		// Find_Build_Location biases their placement); if that fails, route the MCV to
+		// deploy at the water. AINavalDockAccessible gates the dock queue + decision priority.
+		bool naval_soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
+		StructType naval_dock_type = naval_soviet ? STRUCT_SUB_PEN : STRUCT_SHIP_YARD;
+		if (LLMDemandsDock) {
+			AI_Naval_Expansion(naval_dock_type);
+			// Keep the chain walking: queue a power plant so one actually gets built.
+			if (AINavalChainActive && !AINavalChainFailed && !AINavalGiveUp) {
+				BuildingTypeClass const * chainb = NULL;
+				BuildingTypeClass const * advp = &BuildingTypeClass::As_Reference(STRUCT_ADVANCED_POWER);
+				BuildingTypeClass const * pwr = &BuildingTypeClass::As_Reference(STRUCT_POWER);
+				if (Can_Build(advp, ActLike)) {
+					chainb = advp;
+				} else if (Can_Build(pwr, ActLike)) {
+					chainb = pwr;
+				}
+				if (chainb != NULL && (chainb->Cost_Of() <= money || hasincome)) {
+					choiceptr = BuildChoice.Alloc();
+					if (choiceptr != NULL) {
+						*choiceptr = BuildChoiceClass(URGENCY_HIGH, chainb->Type);
+					}
+				}
+			}
+		} else if (AINavalChainActive || AINavalMCVDeployMode) {
+			// LLM no longer demands a dock: stop the expansion.
+			Naval_Chain_Reset("llm no longer demands dock");
+		}
 		// One-time per house: shows in the log whether the naval decision actually
 		// leads to a dock (shipyard / sub pen) being queued for construction.
 		static bool navy_queued_logged[HOUSE_COUNT] = { 0 };
@@ -7253,7 +7297,7 @@ int HouseClass::AI_Building(void)
 			// whole construction AI on failed placement).
 			bool soviet_faction = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
 			//naval allies (skip while the type is banned after repeated placement failures)
-			if (!soviet_faction && BQuantity[STRUCT_SHIP_YARD] < AINavalLimit && !Is_Build_Banned(STRUCT_SHIP_YARD)) {
+			if (!soviet_faction && BQuantity[STRUCT_SHIP_YARD] < AINavalLimit && !Is_Build_Banned(STRUCT_SHIP_YARD) && (!LLMDemandsDock || AINavalDockAccessible)) {
 				b = &BuildingTypeClass::As_Reference(STRUCT_SHIP_YARD);
 				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 					choiceptr = BuildChoice.Alloc();
@@ -7273,7 +7317,7 @@ int HouseClass::AI_Building(void)
 				}
 			}
 			//naval soviet (skip while the type is banned after repeated placement failures)
-			if (soviet_faction && BQuantity[STRUCT_SUB_PEN] < AINavalLimit && !Is_Build_Banned(STRUCT_SUB_PEN)) {
+			if (soviet_faction && BQuantity[STRUCT_SUB_PEN] < AINavalLimit && !Is_Build_Banned(STRUCT_SUB_PEN) && (!LLMDemandsDock || AINavalDockAccessible)) {
 				b = &BuildingTypeClass::As_Reference(STRUCT_SUB_PEN);
 				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 					choiceptr = BuildChoice.Alloc();
@@ -7796,27 +7840,43 @@ int HouseClass::AI_Building(void)
 			}
 			else if (best == URGENCY_HIGH) {
 				bool llmPick = false;
-				// LLM macro-strategist preferred structure wins ties between
-				// equally urgent choices.
-				if (LLMStrategist_DirectiveActive()) {
+				// When the LLM demands a dock (use_navy / only_navy) AND a legal
+				// water-adjacent dock spot exists in the base zones, the dock wins the tie
+				// over everything else - including the LLM macro-strategist's preferred
+				// structure. Previously llmPick (TANK_RUSH->WEAP, DEFEND->FLAME_TURRET)
+				// always won the tie and the dock never got built (SCMK4EA 23.12 game).
+				if (LLMDemandsDock && AINavalDockAccessible) {
 					for (int index = 0; index < BuildChoice.Count(); index++) {
-						if (BuildChoice.Ptr(index)->Urgency == best && !Is_Build_Banned(BuildChoice.Ptr(index)->Structure) &&
-							LLMStrategist_PrefersStructure((int)BuildChoice.Ptr(index)->Structure)) {
+						StructType st = BuildChoice.Ptr(index)->Structure;
+						if ((st == STRUCT_SHIP_YARD || st == STRUCT_SUB_PEN) && !Is_Build_Banned(st) && BuildChoice.Ptr(index)->Urgency == best) {
 							bestindex = index;
 							llmPick = true;
 							break;
 						}
 					}
 				}
-				// When the LLM demands a dock (use_navy / only_navy), prefer it over
-				// other equally urgent choices: ties go to the first queued entry and
-				// the naval block is queued after power/refinery/defense, which delayed
-				// the dock by minutes in tests.
-				if (!llmPick && LLMDemandsDock) {
+				// AIBoost naval chain: while walking power plants toward the water for
+				// the LLM-demanded dock, a chain plant wins the HIGH tie too - otherwise
+				// it systematically loses to llmPick (TANK_RUSH->WEAP) / the war-factory
+				// priority and the chain never gets built (straight to the MCV fallback).
+				if (!llmPick && LLMDemandsDock && AINavalChainActive && !AINavalChainFailed) {
 					for (int index = 0; index < BuildChoice.Count(); index++) {
 						StructType st = BuildChoice.Ptr(index)->Structure;
-						if ((st == STRUCT_SHIP_YARD || st == STRUCT_SUB_PEN) && !Is_Build_Banned(st) && BuildChoice.Ptr(index)->Urgency == best) {
+						if ((st == STRUCT_POWER || st == STRUCT_ADVANCED_POWER) && !Is_Build_Banned(st) && BuildChoice.Ptr(index)->Urgency == best) {
 							bestindex = index;
+							llmPick = true;
+							break;
+						}
+					}
+				}
+				// LLM macro-strategist preferred structure wins ties between equally
+				// urgent choices (unless the dock above already claimed this tick).
+				if (!llmPick && LLMStrategist_DirectiveActive()) {
+					for (int index = 0; index < BuildChoice.Count(); index++) {
+						if (BuildChoice.Ptr(index)->Urgency == best && !Is_Build_Banned(BuildChoice.Ptr(index)->Structure) &&
+							LLMStrategist_PrefersStructure((int)BuildChoice.Ptr(index)->Structure)) {
+							bestindex = index;
+							llmPick = true;
 							break;
 						}
 					}
@@ -7908,6 +7968,22 @@ int HouseClass::AI_Unit(void)
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "AI_Unit watchdog: cleared stale UnitInProduction (producing factory gone)");
 			}
 			UnitInProduction = false;
+		}
+	}
+
+	// AIBoost: reserve credits for the LLM-demanded dock. While the dock is demanded
+	// but not yet built, don't let unit production drain credits below the dock's cost,
+	// so the construction yard can actually pay for it (TANK_RUSH spam used to drive
+	// credits to 0 and starve the dock build - SCMK4EA 23.12 game). Guarded on having
+	// harvesters so blocking units can never stall income entirely.
+	if (!IsHuman && (AILLMNavyDecision == LLM_NAVY_USE || AILLMNavyDecision == LLM_NAVY_ONLY)) {
+		bool reserve_soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
+		StructType reserve_dock = reserve_soviet ? STRUCT_SUB_PEN : STRUCT_SHIP_YARD;
+		if (BQuantity[reserve_dock] == 0 && UQuantity[UNIT_HARVESTER] > 0) {
+			int reserve_cost = BuildingTypeClass::As_Reference(reserve_dock).Cost_Of();
+			if (Available_Money() < reserve_cost) {
+				return(TICKS_PER_SECOND);
+			}
 		}
 	}
 
@@ -10369,6 +10445,288 @@ CELL HouseClass::Random_Cell_In_Zone(ZoneType zone) const
 	}
 	return(cell);
 }
+
+/***********************************************************************************************
+ * HouseClass::Find_Naval_Dock_Spot -- Is there a legal water-adjacent dock spot in the zones?   *
+ *                                                                                             *
+ *    Mirrors Find_Cell_In_Zone's per-cell predicate exactly (radar + base zone + the dock's    *
+ *    own Legal_Placement + friendly-proximity), so a non-zero result means "the game's own     *
+ *    placement logic can put this dock here right now". Used to decide whether the LLM-demanded *
+ *    dock can be built yet, or whether the base must first be extended toward water.           *
+ *                                                                                             *
+ * INPUT:   dockType -- STRUCT_SUB_PEN (Soviet) or STRUCT_SHIP_YARD (Allied).                  *
+ * OUTPUT:  Returns with a legal dock cell, or 0 when none lies within the current base zones.  *
+ *=============================================================================================*/
+CELL HouseClass::Find_Naval_Dock_Spot(StructType dockType)
+{
+	BuildingTypeClass const * btype = &BuildingTypeClass::As_Reference(dockType);
+	short const * list = btype->Occupy_List(true);
+	HousesType house = Class->House;
+
+	for (CELL cell = 0; cell < MAP_CELL_TOTAL; cell++) {
+		if (!Map.In_Radar(cell)) continue;
+		if (Which_Zone(cell) == ZONE_NONE) continue;			// must lie in the current base zones
+		if (!btype->Legal_Placement(cell)) continue;				// dock legality (incl. water adjacency)
+		if (list != NULL && !Map.Passes_Proximity_Check(btype, house, list, cell)) continue;
+		return(cell);
+	}
+	return(0);
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Find_Naval_Chain_Cell -- Next power-plant cell walking toward the water goal.    *
+ *                                                                                             *
+ *    Picks the in-zone legal cell of the given type that is closest to AINavalChainGoal. Once   *
+ *    that cell is occupied by a placed plant, the next call returns the next-closest cell, so   *
+ *    a chain of power plants "walks" the base outward toward the water (each plant shifts       *
+ *    Center/Radius via Recalc_Center, extending the zones).                                     *
+ *                                                                                             *
+ * INPUT:   type -- the building type being placed (a power plant during the chain).            *
+ * OUTPUT:  Returns with the best cell, or 0 when nothing legal lies toward the goal.           *
+ *=============================================================================================*/
+CELL HouseClass::Find_Naval_Chain_Cell(StructType type) const
+{
+	if (AINavalChainGoal == 0) return(0);
+
+	BuildingTypeClass const * btype = &BuildingTypeClass::As_Reference(type);
+	short const * list = btype->Occupy_List(true);
+	HousesType house = Class->House;
+	COORDINATE goal = AINavalChainGoal;
+	int bestval = -1;
+	CELL bestcell = 0;
+
+	for (CELL cell = 0; cell < MAP_CELL_TOTAL; cell++) {
+		if (!Map.In_Radar(cell)) continue;
+		if (Which_Zone(cell) == ZONE_NONE) continue;
+		if (!btype->Legal_Placement(cell)) continue;
+		if (list != NULL && !Map.Passes_Proximity_Check(btype, house, list, cell)) continue;
+		int dist = Distance(Cell_Coord(cell), goal);
+		if (bestval == -1 || dist < bestval) {
+			bestval = dist;
+			bestcell = cell;
+		}
+	}
+	return(bestcell);
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Find_Naval_MCV_Cell -- CONST-deploy cell near the water goal for the MCV.       *
+ *                                                                                             *
+ *    MCV fallback mode: the power-plant chain could not reach the water, so the MCV is sent    *
+ *    to deploy a new construction yard at the water goal instead. The goal cell itself is      *
+ *    water (unbuildable), so scan a window around it and pick the cell whose NW neighbour       *
+ *    (where the MCV places the CONST on arrival, see UnitClass::Try_To_Deploy) is a legal       *
+ *    CONST placement, closest to the goal. Mirrors the Goto_Clear_Spot waypoint-branch         *
+ *    predicate so the arrival/deploy handoff works unchanged.                                  *
+ *                                                                                             *
+ * OUTPUT:  Returns with the best MCV destination cell, or 0 when no legal spot lies nearby.    *
+ *=============================================================================================*/
+CELL HouseClass::Find_Naval_MCV_Cell(void) const
+{
+	if (AINavalChainGoal == 0) return(0);
+
+	BuildingTypeClass const * constype = &BuildingTypeClass::As_Reference(STRUCT_CONST);
+	COORDINATE goal = AINavalChainGoal;
+	CELL goalcell = Coord_Cell(goal);
+	int gx = Cell_X(goalcell);
+	int gy = Cell_Y(goalcell);
+	enum { RADIUS = 20 };
+	int bestval = -1;
+	CELL bestcell = 0;
+
+	int x1 = gx - RADIUS;
+	int x2 = gx + RADIUS;
+	int y1 = gy - RADIUS;
+	int y2 = gy + RADIUS;
+	if (x1 < Map.MapCellX) x1 = Map.MapCellX;
+	if (y1 < Map.MapCellY) y1 = Map.MapCellY;
+	if (x2 >= Map.MapCellX + Map.MapCellWidth) x2 = Map.MapCellX + Map.MapCellWidth - 1;
+	if (y2 >= Map.MapCellY + Map.MapCellHeight) y2 = Map.MapCellY + Map.MapCellHeight - 1;
+
+	for (int y = y1; y <= y2; y++) {
+		for (int x = x1; x <= x2; x++) {
+			CELL cell = XY_Cell(x, y);
+			// The MCV drives to `cell` and deploys at its NW neighbour on arrival.
+			CELL checkcell = Adjacent_Cell(cell, FACING_NW);
+			if (!constype->Legal_Placement(checkcell)) continue;
+			int dist = Distance(Cell_Coord(cell), goal);
+			if (bestval == -1 || dist < bestval) {
+				bestval = dist;
+				bestcell = cell;
+			}
+		}
+	}
+	return(bestcell);
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Find_Nearest_Water_Coord -- Nearest water/river cell to the base center.         *
+ *                                                                                             *
+ *    Full-map scan (run once per expansion and cached in AINavalChainGoal). Returns 0 when the *
+ *    map has no water at all, in which case naval expansion is pointless and gets given up.    *
+ *                                                                                             *
+ * OUTPUT:  Returns with the coordinate of the nearest water cell, or 0.                        *
+ *=============================================================================================*/
+COORDINATE HouseClass::Find_Nearest_Water_Coord(void) const
+{
+	int bestval = -1;
+	COORDINATE best = 0;
+
+	for (int y = Map.MapCellY; y < Map.MapCellY + Map.MapCellHeight; y++) {
+		for (int x = Map.MapCellX; x < Map.MapCellX + Map.MapCellWidth; x++) {
+			CELL cell = XY_Cell(x, y);
+			if (!Map.In_Radar(cell)) continue;
+			LandType land = Map[cell].Land_Type();
+			if (land != LAND_WATER && land != LAND_RIVER) continue;
+			int dist = Distance(Center, Cell_Coord(cell));
+			if (bestval == -1 || dist < bestval) {
+				bestval = dist;
+				best = Cell_Coord(cell);
+			}
+		}
+	}
+	return(best);
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Naval_Chain_Reset -- Clear the naval expansion state.                            *
+ *                                                                                             *
+ *    Called when the dock becomes buildable (success) or when the LLM stops demanding a dock.   *
+ *=============================================================================================*/
+void HouseClass::Naval_Chain_Reset(char const * reason)
+{
+	if (AILog.IsEnabled() && (AINavalChainActive || AINavalChainFailed || AINavalMCVDeployMode || AINavalChainCount > 0)) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY, "house %d: naval expansion reset (%s), plants_used=%d",
+			(int)ID, reason != NULL ? reason : "?", AINavalChainCount);
+	}
+	AINavalChainActive = false;
+	AINavalChainFailed = false;
+	AINavalMCVDeployMode = false;
+	AINavalChainCount = 0;
+	AINavalChainStall = 0;
+	AINavalChainAttempts = 0;
+	AINavalChainGoal = 0;
+	AINavalChainAnchor = 0;
+	AINavalChainStartPlants = 0;
+	AINavalMCVTargetCell = 0;
+	AINavalSpotCell = 0;
+	AINavalSpotCheckTick = 0;
+	AINavalDockAccessible = false;
+	AINavalGiveUp = false;
+}
+
+
+/***********************************************************************************************
+ * HouseClass::AI_Naval_Expansion -- State machine: reach water for the LLM-demanded dock.      *
+ *                                                                                             *
+ *    Runs from AI_Building whenever the LLM demands a dock. Heavy scans (dock-spot search,      *
+ *    nearest-water search) are throttled to ~1.5s; the state machine itself is cheap.          *
+ *                                                                 *
+ *    1. Dock spot already legal in the zones  -> reset, the dock gets queued + prioritized.     *
+ *    2. No water on the map at all             -> give up (expansion pointless).                *
+ *    3. Chain mode: queue power plants toward the water goal (AI_Building queues them,          *
+ *       Find_Build_Location biases their placement). Up to AINavalChainMaxPlants (5) plants.    *
+ *    4. Chain exhausted / timed out           -> MCV mode: Goto_Clear_Spot routes an MCV to     *
+ *       deploy at the water goal, opening a base with dock access.                              *
+ *                                                                                             *
+ * INPUT:   dockType -- STRUCT_SUB_PEN or STRUCT_SHIP_YARD for this faction.                    *
+ *=============================================================================================*/
+void HouseClass::AI_Naval_Expansion(StructType dockType)
+{
+	if (AINavalGiveUp) {
+		return;
+	}
+
+	// Throttled heavy scans; reuse cached results in between.
+	unsigned long now = GetTickCount();
+	if (AINavalSpotCheckTick == 0 || (long)(now - AINavalSpotCheckTick) >= 1500) {
+		AINavalSpotCheckTick = now;
+		AINavalSpotCell = Find_Naval_Dock_Spot(dockType);
+		if (AINavalChainGoal == 0) {
+			AINavalChainGoal = Find_Nearest_Water_Coord();
+		}
+		// MCV mode: keep the cached deploy cell near the water goal fresh (the
+		// previous one may have been built on / blocked since the last scan).
+		if (AINavalChainGoal != 0 && (AINavalChainFailed || AINavalMCVDeployMode)) {
+			CELL oldtarget = AINavalMCVTargetCell;
+			AINavalMCVTargetCell = Find_Naval_MCV_Cell();
+			if (AILog.IsEnabled() && AINavalMCVTargetCell != oldtarget) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
+					"house %d: naval MCV deploy target cell=%d (goal=%d, %s)",
+					(int)ID, (int)AINavalMCVTargetCell, (int)AINavalChainGoal,
+					AINavalMCVTargetCell != 0 ? "routed" : "no legal spot near water");
+			}
+		}
+	}
+	AINavalDockAccessible = (AINavalSpotCell != 0);
+
+	// Success: a legal water-adjacent dock spot exists -> let the dock be built.
+	if (AINavalDockAccessible) {
+		if (AINavalChainActive || AINavalChainFailed || AINavalMCVDeployMode || AINavalChainCount > 0 || AINavalChainAttempts > 0) {
+			Naval_Chain_Reset("dock spot accessible");
+		}
+		return;
+	}
+
+	// No water anywhere on the map: expansion is pointless.
+	if (AINavalChainGoal == 0) {
+		AINavalGiveUp = true;
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY, "house %d: naval expansion - no water on map, giving up", (int)ID);
+		}
+		return;
+	}
+
+	// --- Chain mode: walk power plants toward the water goal. ---------------------------
+	if (!AINavalChainFailed) {
+		if (!AINavalChainActive) {
+			AINavalChainActive = true;
+			AINavalChainAttempts++;
+			AINavalChainStartPlants = BQuantity[STRUCT_POWER] + BQuantity[STRUCT_ADVANCED_POWER];
+			AINavalChainAnchor = Center;
+			AINavalModeStartMs = now;
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
+					"house %d: naval chain started (attempt %d, up to %d power plants toward water)",
+					(int)ID, AINavalChainAttempts, AINavalChainMaxPlants);
+			}
+		}
+		int curPlants = BQuantity[STRUCT_POWER] + BQuantity[STRUCT_ADVANCED_POWER];
+		AINavalChainCount = curPlants - AINavalChainStartPlants;
+		if (AINavalChainCount < 0) {
+			AINavalChainCount = 0;
+		}
+		if (AINavalChainCount >= AINavalChainMaxPlants || (long)(now - AINavalModeStartMs) > 180000) {
+			// Chain budget exhausted (or timed out) without reaching water -> MCV fallback.
+			AINavalChainFailed = true;
+			AINavalChainActive = false;
+			AINavalModeStartMs = now;
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY, "house %d: naval chain %s -> MCV expansion fallback",
+					(int)ID, AINavalChainCount >= AINavalChainMaxPlants ? "exhausted" : "timed out");
+			}
+			// fall through to MCV mode
+		} else {
+			return;	// chain still has budget; AI_Building queues the chain power plant
+		}
+	}
+
+	// --- MCV mode: route an MCV to the water goal and deploy there. ---------------------
+	AINavalMCVDeployMode = true;
+	if ((long)(now - AINavalModeStartMs) > 300000) {
+		// MCV expansion ran too long without success: stop trying for this game.
+		AINavalGiveUp = true;
+		AINavalMCVDeployMode = false;
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY, "house %d: naval MCV expansion timed out, giving up", (int)ID);
+		}
+	}
+}
+
 
 /***********************************************************************************************
  * HouseClass::Get_Ally_Flags --  Get the bit flags denoting the allies this house has.		  *

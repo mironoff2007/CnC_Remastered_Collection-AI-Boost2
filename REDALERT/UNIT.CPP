@@ -1698,6 +1698,17 @@ bool UnitClass::Goto_Clear_Spot(void)
 	if (!Target_Legal(NavCom)) {
 		//MCV does not have a target
 
+		// AIBoost naval expansion: the LLM demands a dock but the power-plant chain
+		// could not reach the water, so this house is in MCV deploy mode. Route the
+		// MCV to the cached cell near the water goal (HouseClass::Find_Naval_MCV_Cell)
+		// instead of scanning for a local spot; on arrival the standard deploy
+		// handoff (Try_To_Deploy -> Recalc_Center) opens a base with dock access.
+		if (House->AINavalMCVDeployMode && House->AINavalMCVTargetCell != 0) {
+			Assign_Destination(::As_Target(House->AINavalMCVTargetCell));
+			Mark(MARK_DOWN);
+			return(false);
+		}
+
 		/*
 		**	This scan table is skewed to north scanning only. This should
 		**	probably be converted to a more flexible method.

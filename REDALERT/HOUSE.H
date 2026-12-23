@@ -541,6 +541,37 @@ class HouseClass {
 		bool Has_Live_Producer(RTTIType rtti);
 		bool Has_Active_Factory_Product(RTTIType rtti);
 
+		// --- AIBoost: naval dock access (power-plant chain + MCV fallback) ---------
+		// The LLM useNavy decision demands a dock, but a dock needs a water-adjacent
+		// cell inside the base zones (Radius*4 around Center). When water is too far,
+		// queueing the dock only produced placement-failure bans (SCMK4EA sub-pen
+		// loop). Instead: walk a chain of up to AINavalChainMaxPlants power plants
+		// toward the nearest water (each plant shifts Center/Radius outward via
+		// Recalc_Center, extending the zones); if the chain stalls or is exhausted,
+		// send the MCV to deploy at the water goal so a new base opens a dock spot.
+		int AINavalChainCount = 0;				// power plants placed for the chain
+		int AINavalChainStall = 0;				// consecutive no-progress scan results
+		int AINavalChainAttempts = 0;			// full chain attempts this game (cap 2)
+		int AINavalChainMaxPlants = 5;			// chain length cap
+		COORDINATE AINavalChainGoal = 0;		// nearest water coordinate
+		COORDINATE AINavalChainAnchor = 0;		// last chain plant coord (Center at start)
+		bool AINavalChainActive = false;		// chain mode on
+		bool AINavalChainFailed = false;		// chain exhausted/stalled -> MCV mode
+		bool AINavalMCVDeployMode = false;		// MCV drives to the goal and deploys there
+		bool AINavalGiveUp = false;				// attempts exhausted, expansion off
+		unsigned long AINavalSpotCheckTick = 0;	// dock-spot rescan throttle (GetTickCount)
+		unsigned long AINavalModeStartMs = 0;		// current expansion phase start (timeouts)
+		CELL AINavalSpotCell = 0;				// cached legal dock cell (0 = none)
+		bool AINavalDockAccessible = false;		// cached: legal water-adjacent dock spot exists
+		int AINavalChainStartPlants = 0;		// power plants at chain activation (delta count)
+		CELL AINavalMCVTargetCell = 0;			// cached CONST-deploy cell near the water goal (MCV mode)
+		CELL Find_Naval_Dock_Spot(StructType dockType);
+		CELL Find_Naval_Chain_Cell(StructType type) const;
+		CELL Find_Naval_MCV_Cell(void) const;
+		COORDINATE Find_Nearest_Water_Coord(void) const;
+		void AI_Naval_Expansion(StructType dockType);
+		void Naval_Chain_Reset(char const * reason);
+
 		/*
 		** Stuff to keep track of the total number of units built by this house.
 		*/
