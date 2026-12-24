@@ -5491,15 +5491,31 @@ COORDINATE HouseClass::Find_Build_Location(BuildingClass * building) const
 {
 	assert(Houses.ID(this) == ID);
 
-	// AIBoost naval chain: while extending the base toward water with power plants,
+	// AIBoost naval chain: while extending the base toward water with ore silos,
 	// place them at the in-zone cell closest to the water goal so the chain walks
-	// outward (each plant shifts Center/Radius via Recalc_Center, extending the zones).
+	// outward (each silo shifts Center/Radius via Recalc_Center, extending the zones).
+	// Silos (cheap, power-free) replaced the power-plant chain: the APWR chain drained
+	// the credits the dock itself needs and its placement oscillated back and forth.
 	if (AINavalChainActive && AINavalChainGoal != 0 && building != NULL) {
 		StructType btype = building->Class->Type;
-		if (btype == STRUCT_POWER || btype == STRUCT_ADVANCED_POWER) {
+		if (btype == STRUCT_STORAGE) {
 			CELL chainCell = Find_Naval_Chain_Cell(btype);
 			if (chainCell) {
 				return(Cell_Coord(chainCell));
+			}
+		}
+	}
+
+	// AIBoost naval dock placement: a dock (sub pen / shipyard) must sit on the shore.
+	// Place it at the legal water-adjacent cell closest to the water goal so it slides
+	// along the coast to the best beach head instead of failing on one occupied cell.
+	// Only while a water goal is known (the LLM demands a dock and expansion is on).
+	if (building != NULL && AINavalChainGoal != 0) {
+		StructType btype = building->Class->Type;
+		if (btype == STRUCT_SUB_PEN || btype == STRUCT_SHIP_YARD) {
+			CELL dockCell = Find_Naval_Dock_Spot(btype);
+			if (dockCell) {
+				return(Cell_Coord(dockCell));
 			}
 		}
 	}
@@ -7323,42 +7339,34 @@ int HouseClass::AI_Building(void)
 		if (!LetsDoNaval && LLMDemandsDock) {
 			LetsDoNaval = true;
 		}
-		// --- AIBoost: naval dock access (power-plant chain + MCV fallback) ---------------
+		// --- AIBoost: naval dock access (ore-silo chain + MCV fallback) ------------------
 		// The LLM may demand a dock, but a dock needs a water-adjacent cell inside the base
 		// zones. When water is too far, run the expansion state machine: walk a chain of
-		// power plants toward the nearest water (AI_Building queues them below and
+		// ore silos toward the nearest water (AI_Building queues them below and
 		// Find_Build_Location biases their placement); if that fails, route the MCV to
-		// deploy at the water. AINavalDockAccessible gates the dock queue + decision priority.
+		// deploy at the water (or queue building one). AINavalDockAccessible gates the
+		// dock queue + decision priority.
 		bool naval_soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
 		StructType naval_dock_type = naval_soviet ? STRUCT_SUB_PEN : STRUCT_SHIP_YARD;
 		if (LLMDemandsDock) {
 			AI_Naval_Expansion(naval_dock_type);
-			// Keep the chain walking: queue a power plant so one actually gets built.
-			// Only while the rigid build order has reached the dock phase (5): before
-			// that the economy buildings (refinery / barracks / factory) must win the
-			// queue, otherwise the chain starves the refinery and income dies.
-			if (AINavalChainActive && !AINavalChainFailed && !AINavalGiveUp && AI_Build_Order_Phase() == 5) {
-			// Only while the rigid build order has reached the dock phase (6): before
-			// that the economy buildings (refinery / barracks / factory, incl. the
-			// tank-spam second factory at phase 5) must win the queue, otherwise the
-			// chain starves the refinery and income dies.
-			// if (AINavalChainActive && !AINavalChainFailed && !AINavalGiveUp && AI_Build_Order_Phase() == 6) {
-				BuildingTypeClass const * chainb = NULL;
-				BuildingTypeClass const * advp = &BuildingTypeClass::As_Reference(STRUCT_ADVANCED_POWER);
-				BuildingTypeClass const * pwr = &BuildingTypeClass::As_Reference(STRUCT_POWER);
-				if (Can_Build(advp, ActLike)) {
-					chainb = advp;
-				} else if (Can_Build(pwr, ActLike)) {
-					chainb = pwr;
-				}
-				if (chainb != NULL && (chainb->Cost_Of() <= money || hasincome)) {
+			// Keep the chain walking: queue an ore silo so one actually gets built.
+			// Only while the rigid build order has reached the dock phase (5): before
+			// that the economy buildings (refinery / barracks / factory) must win the
+			// queue, otherwise the chain starves the refinery and income dies.
+			if (AINavalChainActive && !AINavalChainFailed && !AINavalGiveUp && AI_Build_Order_Phase() == 5) {
+				// Chain building = ore silo: cheap (no credit drain), power-free and
+				// always placeable. The old APWR/POWER chain drained the credits the
+				// dock itself needs and its placement oscillated back and forth.
+				BuildingTypeClass const * silo = &BuildingTypeClass::As_Reference(STRUCT_STORAGE);
+				if (Can_Build(silo, ActLike) && (silo->Cost_Of() <= money || hasincome)) {
 					choiceptr = BuildChoice.Alloc();
 					if (choiceptr != NULL) {
-						*choiceptr = BuildChoiceClass(URGENCY_HIGH, chainb->Type);
+						*choiceptr = BuildChoiceClass(URGENCY_HIGH, silo->Type);
 					}
 				}
 			}
-		} else if (AINavalChainActive || AINavalMCVDeployMode) {
+		} else if (AINavalChainActive || AINavalChainFailed || AINavalMCVDeployMode || AINavalBuildMCV || AINavalMCVPending || AINavalDockQueued || AINavalChainCount > 0 || AINavalChainAttempts > 0 || AINavalChainGoal != 0) {
 			// LLM no longer demands a dock: stop the expansion.
 			Naval_Chain_Reset("llm no longer demands dock");
 		}
@@ -7388,6 +7396,10 @@ int HouseClass::AI_Building(void)
 					choiceptr = BuildChoice.Alloc();
 					if (choiceptr != NULL) {
 						*choiceptr = BuildChoiceClass((LLMDemandsDock || BQuantity[STRUCT_SHIP_YARD] < prio) ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
+						// AIBoost: remember the dock is queued so the naval chain waits
+						// for it instead of restarting behind it (see AI_Naval_Expansion).
+						AINavalDockQueued = true;
+						AINavalDockQueuedTick = GetTickCount();
 						if ((int)ID >= 0 && (int)ID < HOUSE_COUNT && !navy_queued_logged[(int)ID]) {
 							navy_queued_logged[(int)ID] = true;
 							char logbuf[256];
@@ -7410,6 +7422,10 @@ int HouseClass::AI_Building(void)
 					choiceptr = BuildChoice.Alloc();
 					if (choiceptr != NULL) {
 						*choiceptr = BuildChoiceClass((LLMDemandsDock || BQuantity[STRUCT_SUB_PEN] < prio) ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
+						// AIBoost: remember the dock is queued so the naval chain waits
+						// for it instead of restarting behind it (see AI_Naval_Expansion).
+						AINavalDockQueued = true;
+						AINavalDockQueuedTick = GetTickCount();
 						if ((int)ID >= 0 && (int)ID < HOUSE_COUNT && !navy_queued_logged[(int)ID]) {
 							navy_queued_logged[(int)ID] = true;
 							char logbuf[256];
@@ -8010,20 +8026,16 @@ int HouseClass::AI_Building(void)
 						}
 					}
 				}
-				// AIBoost naval chain: while walking power plants toward the water for
-				// the LLM-demanded dock, a chain plant wins the HIGH tie too - otherwise
+				// AIBoost naval chain: while walking ore silos toward the water for
+				// the LLM-demanded dock, a chain silo wins the HIGH tie too - otherwise
 				// it systematically loses to llmPick (TANK_RUSH->WEAP) / the war-factory
 				// priority and the chain never gets built (straight to the MCV fallback).
-				// Only while the dock phase (5) is current: before that the economy
-				// buildings must win the tie (see the chain-queue gate above).
-				if (!llmPick && LLMDemandsDock && AINavalChainActive && !AINavalChainFailed && AI_Build_Order_Phase() == 5) {
-				// Only while the dock phase (6) is current: before that the economy
-				// buildings (incl. the tank-spam second factory at phase 5) must win the
-				// tie (see the chain-queue gate above).
-				// if (!llmPick && LLMDemandsDock && AINavalChainActive && !AINavalChainFailed && AI_Build_Order_Phase() == 6) {
+				// Only while the dock phase (5) is current: before that the economy
+				// buildings must win the tie (see the chain-queue gate above).
+				if (!llmPick && LLMDemandsDock && AINavalChainActive && !AINavalChainFailed && AI_Build_Order_Phase() == 5) {
 					for (int index = 0; index < BuildChoice.Count(); index++) {
 						StructType st = BuildChoice.Ptr(index)->Structure;
-						if ((st == STRUCT_POWER || st == STRUCT_ADVANCED_POWER) && !Is_Build_Banned(st) && BuildChoice.Ptr(index)->Urgency == best) {
+						if (st == STRUCT_STORAGE && !Is_Build_Banned(st) && BuildChoice.Ptr(index)->Urgency == best) {
 							bestindex = index;
 							llmPick = true;
 							break;
@@ -8240,7 +8252,14 @@ int HouseClass::AI_Unit(void)
 		bool MCVProductionIsPossible = (IsBaseBuilding && !IsTiberiumShort && BQuantity[STRUCT_REPAIR] > 0 && (UnitTypeClass::As_Reference(UNIT_MCV).Level <= (unsigned)Control.TechLevel));
 		bool HaveNoConYardAndNoMCV = ((UQuantity[UNIT_MCV] + BQuantity[STRUCT_CONST]) == 0);
 		bool NotAtConYardLimit = ((UQuantity[UNIT_MCV] + BQuantity[STRUCT_CONST]) < AIMaxConYardsAndMCVs);
-		if (MCVProductionIsPossible && NotAtConYardLimit && (Percent_Chance(33) || HaveNoConYardAndNoMCV)) {
+		// AIBoost naval fallback: the dock chain failed and no free MCV exists -
+		// queue an MCV without the 33% coin flip so it can be redeployed at the
+		// water goal (AINavalBuildMCV is set by AI_Naval_Expansion and cleared
+		// once the MCV appears or expansion gives up). The MCV+CONST doctrine
+		// limit is deliberately bypassed: this is a one-shot naval expansion
+		// MCV, not general base expansion.
+		bool NavalMCVRequested = (AINavalBuildMCV && UQuantity[UNIT_MCV] == 0 && MCVProductionIsPossible);
+		if (NavalMCVRequested || (MCVProductionIsPossible && NotAtConYardLimit && (Percent_Chance(33) || HaveNoConYardAndNoMCV))) {
 			BuildUnit = UNIT_MCV;
 			return(TICKS_PER_SECOND);
 		}
@@ -10717,10 +10736,13 @@ int HouseClass::AI_Build_Order_Phase(void) const
 	// if (AIWarFactoryLimit > 1 && facHave < 2 && !Is_Build_Banned(STRUCT_WEAP)) return(5);
 	// Phase 6: dock, but only while the LLM actually demands one and the dock is
 	// still reachable (not banned after placement failures, expansion not given up).
+	// AINavalMCVPending: the dock chain failed and the MCV fallback waits for its
+	// prerequisites (repair bay = phase 7) - the dock phase must be skipped now,
+	// otherwise the order would freeze at 5 and the repair bay could never come up.
 	if (AILLMNavyDecision == LLM_NAVY_USE || AILLMNavyDecision == LLM_NAVY_ONLY) {
 		StructType dockType = soviet ? STRUCT_SUB_PEN : STRUCT_SHIP_YARD;
-		if ((int)BQuantity[dockType] < 1 && !Is_Build_Banned(dockType) && !AINavalGiveUp) {
-			return(5);
+		if ((int)BQuantity[dockType] < 1 && !Is_Build_Banned(dockType) && !AINavalGiveUp && !AINavalMCVPending) {
+			return(5);
 			// return(6);
 		}
 	}
@@ -10895,32 +10917,44 @@ bool HouseClass::AI_BuildOrderBlocked(StructType st) const
  * INPUT:   dockType -- STRUCT_SUB_PEN (Soviet) or STRUCT_SHIP_YARD (Allied).                  *
  * OUTPUT:  Returns with a legal dock cell, or 0 when none lies within the current base zones.  *
  *=============================================================================================*/
-CELL HouseClass::Find_Naval_Dock_Spot(StructType dockType)
+CELL HouseClass::Find_Naval_Dock_Spot(StructType dockType) const
 {
 	BuildingTypeClass const * btype = &BuildingTypeClass::As_Reference(dockType);
 	short const * list = btype->Occupy_List(true);
 	HousesType house = Class->House;
+	COORDINATE goal = AINavalChainGoal;
 
+	// Shore-slide: among all legal water-adjacent dock cells in the current zones,
+	// prefer the one closest to the water goal (the best beach head). Scanning for
+	// the closest - rather than the first - legal cell means a blocked or suboptimal
+	// spot is naturally skipped in favour of the next viable shoreline cell, so the
+	// dock "slides" along the coast instead of stalling on one occupied cell.
+	int bestval = -1;
+	CELL bestcell = 0;
 	for (CELL cell = 0; cell < MAP_CELL_TOTAL; cell++) {
 		if (!Map.In_Radar(cell)) continue;
 		if (Which_Zone(cell) == ZONE_NONE) continue;			// must lie in the current base zones
 		if (!btype->Legal_Placement(cell)) continue;				// dock legality (incl. water adjacency)
 		if (list != NULL && !Map.Passes_Proximity_Check(btype, house, list, cell)) continue;
-		return(cell);
+		int dist = (goal != 0) ? Distance(Cell_Coord(cell), goal) : 0;
+		if (bestval == -1 || dist < bestval) {
+			bestval = dist;
+			bestcell = cell;
+		}
 	}
-	return(0);
+	return(bestcell);
 }
 
 
 /***********************************************************************************************
- * HouseClass::Find_Naval_Chain_Cell -- Next power-plant cell walking toward the water goal.    *
+ * HouseClass::Find_Naval_Chain_Cell -- Next chain-building cell walking toward the water goal.  *
  *                                                                                             *
  *    Picks the in-zone legal cell of the given type that is closest to AINavalChainGoal. Once   *
- *    that cell is occupied by a placed plant, the next call returns the next-closest cell, so   *
- *    a chain of power plants "walks" the base outward toward the water (each plant shifts       *
+ *    that cell is occupied by a placed building, the next call returns the next-closest cell,   *
+ *    so a chain of ore silos "walks" the base outward toward the water (each silo shifts        *
  *    Center/Radius via Recalc_Center, extending the zones).                                     *
  *                                                                                             *
- * INPUT:   type -- the building type being placed (a power plant during the chain).            *
+ * INPUT:   type -- the building type being placed (an ore silo during the chain).              *
  * OUTPUT:  Returns with the best cell, or 0 when nothing legal lies toward the goal.           *
  *=============================================================================================*/
 CELL HouseClass::Find_Naval_Chain_Cell(StructType type) const
@@ -10952,7 +10986,7 @@ CELL HouseClass::Find_Naval_Chain_Cell(StructType type) const
 /***********************************************************************************************
  * HouseClass::Find_Naval_MCV_Cell -- CONST-deploy cell near the water goal for the MCV.       *
  *                                                                                             *
- *    MCV fallback mode: the power-plant chain could not reach the water, so the MCV is sent    *
+ *    MCV fallback mode: the ore-silo chain could not reach the water, so the MCV is sent         *
  *    to deploy a new construction yard at the water goal instead. The goal cell itself is      *
  *    water (unbuildable), so scan a window around it and pick the cell whose NW neighbour       *
  *    (where the MCV places the CONST on arrival, see UnitClass::Try_To_Deploy) is a legal       *
@@ -11037,19 +11071,23 @@ COORDINATE HouseClass::Find_Nearest_Water_Coord(void) const
  *=============================================================================================*/
 void HouseClass::Naval_Chain_Reset(char const * reason)
 {
-	if (AILog.IsEnabled() && (AINavalChainActive || AINavalChainFailed || AINavalMCVDeployMode || AINavalChainCount > 0)) {
-		AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY, "house %d: naval expansion reset (%s), plants_used=%d",
+	if (AILog.IsEnabled() && (AINavalChainActive || AINavalChainFailed || AINavalMCVDeployMode || AINavalBuildMCV || AINavalMCVPending || AINavalChainCount > 0)) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY, "house %d: naval expansion reset (%s), silos_used=%d",
 			(int)ID, reason != NULL ? reason : "?", AINavalChainCount);
 	}
 	AINavalChainActive = false;
 	AINavalChainFailed = false;
 	AINavalMCVDeployMode = false;
+	AINavalBuildMCV = false;
+	AINavalMCVPending = false;
+	AINavalDockQueued = false;
+	AINavalDockQueuedTick = 0;
 	AINavalChainCount = 0;
 	AINavalChainStall = 0;
 	AINavalChainAttempts = 0;
 	AINavalChainGoal = 0;
 	AINavalChainAnchor = 0;
-	AINavalChainStartPlants = 0;
+	AINavalChainStartSilos = 0;
 	AINavalMCVTargetCell = 0;
 	AINavalSpotCell = 0;
 	AINavalSpotCheckTick = 0;
@@ -11064,12 +11102,14 @@ void HouseClass::Naval_Chain_Reset(char const * reason)
  *    Runs from AI_Building whenever the LLM demands a dock. Heavy scans (dock-spot search,      *
  *    nearest-water search) are throttled to ~1.5s; the state machine itself is cheap.          *
  *                                                                 *
- *    1. Dock spot already legal in the zones  -> reset, the dock gets queued + prioritized.     *
+ *    1. Dock spot already legal in the zones  -> stop the chain, the dock gets queued +          *
+ *       prioritized (accessible flag + goal latched for the shore-slide placement bias).         *
  *    2. No water on the map at all             -> give up (expansion pointless).                *
- *    3. Chain mode: queue power plants toward the water goal (AI_Building queues them,          *
- *       Find_Build_Location biases their placement). Up to AINavalChainMaxPlants (5) plants.    *
- *    4. Chain exhausted / timed out           -> MCV mode: Goto_Clear_Spot routes an MCV to     *
- *       deploy at the water goal, opening a base with dock access.                              *
+ *    3. Chain mode: queue ore silos toward the water goal (AI_Building queues them,             *
+ *       Find_Build_Location biases their placement). Up to AINavalChainMaxPlants silos.         *
+ *    4. Chain exhausted / timed out           -> MCV mode: route a free MCV to the water goal   *
+ *       and deploy there; with no free MCV, queue building one (needs factory + repair bay)     *
+ *       and route it once it exists. Give up only when even that is impossible.                 *
  *                                                                                             *
  * INPUT:   dockType -- STRUCT_SUB_PEN or STRUCT_SHIP_YARD for this faction.                    *
  *=============================================================================================*/
@@ -11102,10 +11142,58 @@ void HouseClass::AI_Naval_Expansion(StructType dockType)
 	}
 	AINavalDockAccessible = (AINavalSpotCell != 0);
 
+	// Dock already built: this expansion cycle is complete - clear everything. The
+	// dock-queue gate no longer needs the accessible flag (BQuantity < AINavalLimit
+	// keeps any further dock demand on the normal path).
+	if (BQuantity[dockType] > 0) {
+		if (AINavalChainActive || AINavalChainFailed || AINavalMCVDeployMode || AINavalBuildMCV || AINavalMCVPending || AINavalDockQueued
+			|| AINavalChainCount > 0 || AINavalChainAttempts > 0 || AINavalChainGoal != 0) {
+			Naval_Chain_Reset("dock built");
+		}
+		return;
+	}
+
+	// Dock queued / under construction: wait for it instead of restarting the chain
+	// behind it. The old bug: the chain restarted after the dock spot was found (and
+	// kept running while the dock was being built) and drained credits on chain
+	// buildings the dock did not need. A stale queue (dock never finished, e.g. the
+	// factory was destroyed) expires after 240s so the chain can retry.
+	if (AINavalDockQueued) {
+		if ((long)(now - AINavalDockQueuedTick) > 240000) {
+			AINavalDockQueued = false;
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
+					"house %d: dock queue stale (not built in 240s) - naval chain may resume", (int)ID);
+			}
+		} else {
+			return;
+		}
+	}
+
 	// Success: a legal water-adjacent dock spot exists -> let the dock be built.
+	// Stop the chain but LATCH the accessible flag and KEEP the water goal: the dock
+	// queue gate (AI_Building) reads AINavalDockAccessible this very tick, and the
+	// shore-slide placement bias reads AINavalChainGoal. The old full Naval_Chain_Reset
+	// cleared both in the same tick, so the dock-queue gate always saw false and the
+	// dock was never queued (the "never builds a dock" bug).
 	if (AINavalDockAccessible) {
-		if (AINavalChainActive || AINavalChainFailed || AINavalMCVDeployMode || AINavalChainCount > 0 || AINavalChainAttempts > 0) {
-			Naval_Chain_Reset("dock spot accessible");
+		if (AINavalChainActive || AINavalChainFailed || AINavalMCVDeployMode || AINavalBuildMCV || AINavalMCVPending || AINavalDockQueued || AINavalChainCount > 0 || AINavalChainAttempts > 0) {
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
+					"house %d: naval chain stopped (dock spot accessible, cell=%d), silos_used=%d",
+					(int)ID, (int)AINavalSpotCell, AINavalChainCount);
+			}
+			AINavalChainActive = false;
+			AINavalChainFailed = false;
+			AINavalMCVDeployMode = false;
+			AINavalBuildMCV = false;
+			AINavalMCVPending = false;
+			AINavalChainCount = 0;
+			AINavalChainStall = 0;
+			AINavalChainAttempts = 0;
+			AINavalChainStartSilos = 0;
+			// NOTE: AINavalChainGoal, AINavalSpotCell and AINavalDockAccessible are
+			// deliberately preserved so the dock is queued + shore-slided this tick.
 		}
 		return;
 	}
@@ -11120,48 +11208,49 @@ void HouseClass::AI_Naval_Expansion(StructType dockType)
 	}
 
 	// The chain (and its timeout) only runs while the rigid build order has reached the
-	// dock phase (5): power / barracks / refinery / factory must be complete first, so
-	// the economy is established and the chain plants cannot starve the refinery. Before
-	// phase 5 the basic buildings win the queue; the dock-spot scan above still keeps
-	// AINavalDockAccessible fresh so an already-accessible dock is built as soon as the
-	// order reaches it (no chain needed).
-	if (AI_Build_Order_Phase() != 5) {
-	// dock phase (6): power / barracks / refinery / factory (incl. the tank-spam second
-	// factory at phase 5) must be complete first, so the economy is established and the
-	// chain plants cannot starve the refinery. Before phase 6 the basic buildings win the
-	// queue; the dock-spot scan above still keeps AINavalDockAccessible fresh so an
-	// already-accessible dock is built as soon as the order reaches it (no chain needed).
-	// if (AI_Build_Order_Phase() != 6) {
+	// dock phase (5): power / barracks / refinery / factory must be complete first, so
+	// the economy is established and the chain silos cannot starve the refinery. Before
+	// phase 5 the basic buildings win the queue; the dock-spot scan above still keeps
+	// AINavalDockAccessible fresh so an already-accessible dock is built as soon as the
+	// order reaches it (no chain needed). Exception: once the MCV fallback is engaged
+	// (AINavalMCVDeployMode / AINavalBuildMCV / AINavalMCVPending) we keep running past
+	// this gate - the pending state especially, because the build order then sits in
+	// phases 6-8 (building the repair bay the MCV needs) while this state machine
+	// waits for the prerequisites.
+	if (AI_Build_Order_Phase() != 5 && !AINavalMCVDeployMode && !AINavalBuildMCV && !AINavalMCVPending) {
 		return;
 	}
 
-	// --- Chain mode: walk power plants toward the water goal. ---------------------------
+	// --- Chain mode: walk ore silos toward the water goal. ------------------------------
+	// Silos replaced the power-plant chain: cheap ($$$ -> no credit drain), power-free
+	// and always placeable, so the chain can never starve the economy or oscillate on
+	// unaffordable APWR production (the 24.12 "back and forth" bug).
 	if (!AINavalChainFailed) {
 		if (!AINavalChainActive) {
 			AINavalChainActive = true;
 			AINavalChainAttempts++;
-			AINavalChainStartPlants = BQuantity[STRUCT_POWER] + BQuantity[STRUCT_ADVANCED_POWER];
+			AINavalChainStartSilos = BQuantity[STRUCT_STORAGE];
 			AINavalChainAnchor = Center;
 			AINavalModeStartMs = now;
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
-					"house %d: naval chain started (attempt %d, up to %d power plants toward water)",
+					"house %d: naval chain started (attempt %d, up to %d ore silos toward water)",
 					(int)ID, AINavalChainAttempts, AINavalChainMaxPlants);
 			}
 		}
-		int curPlants = BQuantity[STRUCT_POWER] + BQuantity[STRUCT_ADVANCED_POWER];
-		AINavalChainCount = curPlants - AINavalChainStartPlants;
+		int curSilos = BQuantity[STRUCT_STORAGE];
+		AINavalChainCount = curSilos - AINavalChainStartSilos;
 		if (AINavalChainCount < 0) {
 			AINavalChainCount = 0;
 		}
 		// Progress log (throttled): how far the base center still is from the water goal
-		// and how many chain plants have been placed. Shows whether the chain actually
+		// and how many chain silos have been placed. Shows whether the chain actually
 		// walks toward the water or stalls.
 		if (AINavalChainLogTick == 0 || (long)(now - AINavalChainLogTick) >= 15000) {
 			AINavalChainLogTick = now;
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
-					"house %d: naval chain progress: plants=%d/%d center->goal dist=%d",
+					"house %d: naval chain progress: silos=%d/%d center->goal dist=%d",
 					(int)ID, AINavalChainCount, AINavalChainMaxPlants, (int)Distance(Center, AINavalChainGoal));
 			}
 		}
@@ -11176,7 +11265,7 @@ void HouseClass::AI_Naval_Expansion(StructType dockType)
 			}
 			// fall through to MCV mode
 		} else {
-			return;	// chain still has budget; AI_Building queues the chain power plant
+			return;	// chain still has budget; AI_Building queues the chain silo
 		}
 	}
 
@@ -11184,17 +11273,62 @@ void HouseClass::AI_Naval_Expansion(StructType dockType)
 	// A second MCV is impractical in Red Alert (it needs a war factory + Service Depot,
 	// and the Service Depot is a later build-order phase than the dock), so in practice
 	// the starting MCV is already deployed as the CONST and there is no free MCV to
-	// redeploy. Only engage the fallback when a free (mobile) MCV actually exists;
-	// otherwise the power-plant chain was the only mechanism - give up instead of
-	// burning 300s routing a non-existent MCV.
+	// redeploy. Routing fallback engages only when a free (mobile) MCV actually exists;
+	// with no free MCV, queue building one (the requested fallback: "если не выходит,
+	// ставить в очередь постройку mcv флагом"). The MCV needs a war factory + repair bay,
+	// which the rigid build order only reaches AFTER the dock phase - so while the
+	// prerequisites are missing the house waits in AINavalMCVPending: the build order
+	// skips the (unreachable) dock phase, builds the economy + repair bay, and this
+	// state machine retries every tick. The MCV+CONST doctrine limit is deliberately
+	// bypassed for this one-shot naval expansion MCV (it is not general base expansion).
 	if (UQuantity[UNIT_MCV] == 0) {
-		AINavalGiveUp = true;
-		AINavalMCVDeployMode = false;
-		if (AILog.IsEnabled()) {
-			AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
-				"house %d: naval chain failed and no free MCV to redeploy - naval expansion given up", (int)ID);
+		bool MCVProducible = (IsBaseBuilding && !IsTiberiumShort && BQuantity[STRUCT_WEAP] > 0
+			&& BQuantity[STRUCT_REPAIR] > 0
+			&& (UnitTypeClass::As_Reference(UNIT_MCV).Level <= (unsigned)Control.TechLevel));
+		if (MCVProducible) {
+			AINavalMCVPending = false;
+			if (!AINavalBuildMCV) {
+				AINavalBuildMCV = true;
+				if (AILog.IsEnabled()) {
+					AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
+						"house %d: naval chain failed and no free MCV - queuing MCV construction for water expansion", (int)ID);
+				}
+			}
+			// AI_Unit queues the MCV (it skips the 33% coin flip while this flag is
+			// set); wait for it to finish, then give up if it never shows.
+			if ((long)(now - AINavalModeStartMs) > 420000) {
+				AINavalGiveUp = true;
+				AINavalBuildMCV = false;
+				if (AILog.IsEnabled()) {
+					AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
+						"house %d: waiting for MCV construction timed out - naval expansion given up", (int)ID);
+				}
+			}
+			return;
+		}
+		// Prerequisites missing (no war factory / repair bay yet, or production off):
+		// wait in pending mode instead of giving up. AINavalMCVPending lets the rigid
+		// build order skip the unreachable dock phase so the second refinery, the
+		// repair bay and the second factory still get built; once the repair bay
+		// appears, the MCV gets queued above. Pending has its own generous budget
+		// (the repair bay legitimately takes minutes to come up).
+		AINavalBuildMCV = false;
+		AINavalMCVPending = true;
+		if ((long)(now - AINavalModeStartMs) > 900000) {
+			AINavalGiveUp = true;
+			AINavalMCVPending = false;
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
+					"house %d: naval MCV prerequisites never appeared (no repair bay in 900s) - naval expansion given up", (int)ID);
+			}
 		}
 		return;
+	}
+	// A free MCV exists: route it to the water goal and deploy there.
+	if (AINavalBuildMCV || AINavalMCVPending) {
+		AINavalBuildMCV = false;
+		AINavalMCVPending = false;
+		AINavalModeStartMs = now;	// fresh routing budget now that the MCV exists
 	}
 	AINavalMCVDeployMode = true;
 	if ((long)(now - AINavalModeStartMs) > 300000) {

@@ -541,30 +541,40 @@ class HouseClass {
 		bool Has_Live_Producer(RTTIType rtti);
 		bool Has_Active_Factory_Product(RTTIType rtti);
 
-		// --- AIBoost: naval dock access (power-plant chain + MCV fallback) ---------
+		// --- AIBoost: naval dock access (ore-silo chain + MCV fallback) ----------------
 		// The LLM useNavy decision demands a dock, but a dock needs a water-adjacent
 		// cell inside the base zones (Radius*4 around Center). When water is too far,
 		// queueing the dock only produced placement-failure bans (SCMK4EA sub-pen
-		// loop). Instead: walk a chain of up to AINavalChainMaxPlants power plants
-		// toward the nearest water (each plant shifts Center/Radius outward via
-		// Recalc_Center, extending the zones); if the chain stalls or is exhausted,
-		// send the MCV to deploy at the water goal so a new base opens a dock spot.
-		int AINavalChainCount = 0;				// power plants placed for the chain
+		// loop). Instead: walk a chain of up to AINavalChainMaxPlants ore silos
+		// toward the nearest water (each silo shifts Center/Radius outward via
+		// Recalc_Center, extending the zones); silos are cheap and power-free, so
+		// the chain never drains the credits the dock itself needs. If the chain
+		// stalls or is exhausted, fall back to an MCV: route a free one to the
+		// water goal, or - with none free - queue building one once the war
+		// factory + repair bay exist (AINavalMCVPending lets the build order skip
+		// the unreachable dock phase so those prerequisites still get built).
+		int AINavalChainCount = 0;				// ore silos placed for the chain
 		int AINavalChainStall = 0;				// consecutive no-progress scan results
 		int AINavalChainAttempts = 0;			// full chain attempts this game (cap 2)
-		int AINavalChainMaxPlants = 10;			// chain length cap (adjacency growth: ~1 footprint per plant)
+		int AINavalChainMaxPlants = 10;			// chain length cap (adjacency growth: ~1 footprint per silo)
 		unsigned long AINavalChainLogTick = 0;	// chain progress log throttle (GetTickCount)
 		COORDINATE AINavalChainGoal = 0;		// nearest water coordinate
-		COORDINATE AINavalChainAnchor = 0;		// last chain plant coord (Center at start)
+		COORDINATE AINavalChainAnchor = 0;		// last chain silo coord (Center at start)
 		bool AINavalChainActive = false;		// chain mode on
 		bool AINavalChainFailed = false;		// chain exhausted/stalled -> MCV mode
 		bool AINavalMCVDeployMode = false;		// MCV drives to the goal and deploys there
+		bool AINavalBuildMCV = false;			// no free MCV: queue building one (needs repair bay)
+		bool AINavalMCVPending = false;			// chain failed, waiting for MCV prerequisites (repair bay):
+											// build order skips the dock phase so the economy +
+											// repair bay still get built, then the MCV is queued
+		bool AINavalDockQueued = false;			// dock queued / in production: chain waits for it
+		unsigned long AINavalDockQueuedTick = 0;	// when the dock got queued (stale-queue timeout)
 		bool AINavalGiveUp = false;				// attempts exhausted, expansion off
 		unsigned long AINavalSpotCheckTick = 0;	// dock-spot rescan throttle (GetTickCount)
 		unsigned long AINavalModeStartMs = 0;		// current expansion phase start (timeouts)
 		CELL AINavalSpotCell = 0;				// cached legal dock cell (0 = none)
 		bool AINavalDockAccessible = false;		// cached: legal water-adjacent dock spot exists
-		int AINavalChainStartPlants = 0;		// power plants at chain activation (delta count)
+		int AINavalChainStartSilos = 0;		// ore silos at chain activation (delta count)
 		CELL AINavalMCVTargetCell = 0;			// cached CONST-deploy cell near the water goal (MCV mode)
 		// AIBoost rigid build order: 1 power -> 2 barracks -> 3 refinery -> 4 war factory
 		// -> 5 dock (only while the LLM demands one) -> 6 second refinery -> 7 repair bay
@@ -580,7 +590,7 @@ class HouseClass {
 		// owes them and no harvester (income) exists yet. Production that would drop
 		// the balance to/below the reserve is blocked (AI_Infantry / AI_Unit).
 		// int AI_EconomyReserve(void) const;
-		CELL Find_Naval_Dock_Spot(StructType dockType);
+		CELL Find_Naval_Dock_Spot(StructType dockType) const;
 		CELL Find_Naval_Chain_Cell(StructType type) const;
 		CELL Find_Naval_MCV_Cell(void) const;
 		COORDINATE Find_Nearest_Water_Coord(void) const;
