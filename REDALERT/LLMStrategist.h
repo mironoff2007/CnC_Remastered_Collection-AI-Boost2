@@ -37,8 +37,8 @@ struct StrategicDirective {
 	uint64_t match_id = 0;
 	bool valid = false;
 	// Variants of strategy:
-	// "TANK_RUSH", "HUNT_HARVESTERS", "AIR_STRIKE", "TANYA_DROP", "DEFEND",
-	// "PHASE_INFILTRATION", "CRUISER_SIEGE", "SPY_SABOTAGE", "CHRONO_FLANK"
+	// "TANK_RUSH", "TANYA_GROUND", "HUNT_HARVESTERS", "AIR_STRIKE", "TANYA_DROP",
+	// "DEFEND", "PHASE_INFILTRATION", "CRUISER_SIEGE", "SPY_SABOTAGE", "CHRONO_FLANK"
 	std::string strategy = "TANK_RUSH";
 	// Variants of air_target_type: "CONYARD", "SILOS_REF", "POWER", "HARVESTERS"
 	std::string air_target_type = "CONYARD";
@@ -62,6 +62,7 @@ enum LLMStrategyCode {
 	LLM_STRAT_CRUISER_SIEGE = 6,
 	LLM_STRAT_SPY_SABOTAGE = 7,
 	LLM_STRAT_CHRONO_FLANK = 8,
+	LLM_STRAT_TANYA_GROUND = 9,
 };
 
 //----------------------------------------------------------------------------
@@ -98,6 +99,20 @@ bool LLMStrategist_WantsAirCombat(void);
 bool LLMStrategist_WantsChinookTanya(void);
 bool LLMStrategist_WantsTanyaDrop(void);   // TANYA_DROP or PHASE_INFILTRATION
 bool LLMStrategist_WantsSpySabotage(void); // SPY_SABOTAGE and no dogs near enemy base
+
+// TANYA_GROUND gate: Tanya fights ON FOOT with the tank wave (no Chinook, no
+// helipad, no tech centre). True only while the directive is TANYA_GROUND and
+// the economy is reliable (income running) with a real tank force already on
+// the field. Used by AI_Infantry production and by the ground-push orders.
+bool LLMStrategist_WantsTanyaGround(HouseClass* house);
+
+// True when the active directive is a pure ground strategy (TANK_RUSH,
+// TANYA_GROUND, HUNT_HARVESTERS). Production gates use it to skip the
+// standing tech-centre / helipad / Chinook chain while the house is rushing:
+// that chain starves the tank production that wins ground rushes (AIBoost
+// 24.12 user feedback). The chain resumes when the strategist picks an air or
+// drop strategy (e.g. TANYA_DROP on a water-separated or large map).
+bool LLMStrategist_GroundRushActive(void);
 
 //----------------------------------------------------------------------------
 // Air-wing pad doctrine gates (consumed by HouseClass::AI_Building).

@@ -6305,8 +6305,12 @@ bool HouseClass::AI_Attack(UrgencyType)
 	int llmCode = llmActive ? LLMStrategist_StrategyCode() : LLM_STRAT_NONE;
 	bool llmDefend = llmActive && llmCode == LLM_STRAT_DEFEND;
 	bool llmTanyaOp = llmActive && (llmCode == LLM_STRAT_TANYA_DROP || llmCode == LLM_STRAT_PHASE_INFILTRATION);
+	// AIBoost 24.12 (user): TANYA_GROUND - Tanya walks to the fight on foot with
+	// the tank wave; the strategist owns her mission, vanilla must not scatter her.
+	bool llmGroundTanya = llmActive && llmCode == LLM_STRAT_TANYA_GROUND;
 	bool llmOwnsVehicles = llmDefend ||
-		(llmActive && (llmCode == LLM_STRAT_TANK_RUSH || llmCode == LLM_STRAT_HUNT_HARVESTERS));
+		(llmActive && (llmCode == LLM_STRAT_TANK_RUSH || llmCode == LLM_STRAT_HUNT_HARVESTERS ||
+			llmCode == LLM_STRAT_TANYA_GROUND));
 	bool llmOwnsInfantry = llmDefend ||
 		(llmActive && llmCode == LLM_STRAT_HUNT_HARVESTERS);
 	bool llmChrono = llmActive && llmCode == LLM_STRAT_CHRONO_FLANK;
@@ -6510,6 +6514,9 @@ bool HouseClass::AI_Attack(UrgencyType)
 			// Strategist-controlled Tanya/passengers must not be scattered or
 			// redirected while boarding the Chinook/APC or after a drop.
 			if (llmTanyaOp && (*i == INFANTRY_TANYA || *i == INFANTRY_RENOVATOR || *i == INFANTRY_SPY || *i == INFANTRY_THIEF)) continue;
+			// AIBoost 24.12 (user): under TANYA_GROUND the strategist walks Tanya
+			// onto the enemy on foot (StratOrderTanyaGround) - do not scatter her.
+			if (llmGroundTanya && *i == INFANTRY_TANYA) continue;
 			if (llmSpyOp && (*i == INFANTRY_SPY || *i == INFANTRY_THIEF)) continue;
 			// A Tanya walking to board her Chinook keeps that mission instead of being
 			// yanked into a ground attack; she resumes fighting after the drop or when
@@ -7590,7 +7597,14 @@ int HouseClass::AI_Building(void)
 		// support pad for the Chinook/Hind (Tanya drop). Cap it at 1 regardless of
 		// IncreaseLimit or LLM air-combat flags.
 		// AIBoost rigid build order: waits for the dock phase; parity repair bypasses.
-		if ((BQuantity[STRUCT_FLAME_TURRET] > 0 || BQuantity[STRUCT_WEAP] > 0 ||
+		// AIBoost 24.12 (user): while the LLM runs a pure ground rush (TANK_RUSH /
+		// TANYA_GROUND / HUNT_HARVESTERS) the helipad must NOT queue - the
+		// WEAP>0 trigger below spent the opening cash on HPAD+Chinook while the
+		// enemy out-spammed the bot with tanks (24.12 21:28 match). The pad chain
+		// resumes when the strategist picks TANYA_DROP (large / water-separated
+		// map or bypassing a tank wall) or any air strategy.
+		if (!LLMStrategist_GroundRushActive()
+			&& (BQuantity[STRUCT_FLAME_TURRET] > 0 || BQuantity[STRUCT_WEAP] > 0 ||
 			LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop())
 			&& BQuantity[STRUCT_HELIPAD] < 1
 			&& (!AI_BuildOrderBlocked(STRUCT_HELIPAD) || helipadParityShort)) {
@@ -7642,7 +7656,11 @@ int HouseClass::AI_Building(void)
 		//Allied tech center
 		// AIBoost rigid build order: tech centre waits for the dock phase and the rest
 		// of the ordered buildout (it is a "radar and air" class building).
-		if (BQuantity[STRUCT_ADVANCED_TECH] < (1 * IncreaseLimit) && !AI_BuildOrderBlocked(STRUCT_ADVANCED_TECH)) {
+		// AIBoost 24.12 (user): no tech centre under a pure ground rush - it is
+		// only needed by CHRONO_FLANK / PHASE_INFILTRATION / air strategies, and
+		// queueing it during TANK_RUSH/TANYA_GROUND starves tank production.
+		if (!LLMStrategist_GroundRushActive()
+			&& BQuantity[STRUCT_ADVANCED_TECH] < (1 * IncreaseLimit) && !AI_BuildOrderBlocked(STRUCT_ADVANCED_TECH)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_ADVANCED_TECH);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome) && Power_Fraction() >= 1) {
 				choiceptr = BuildChoice.Alloc();
@@ -7655,7 +7673,10 @@ int HouseClass::AI_Building(void)
 		//Soviet tech center
 		// AIBoost rigid build order: tech centre waits for the dock phase and the rest
 		// of the ordered buildout (it is a "radar and air" class building).
-		if (BQuantity[STRUCT_SOVIET_TECH] < (1 * IncreaseLimit) && !AI_BuildOrderBlocked(STRUCT_SOVIET_TECH)) {
+		// AIBoost 24.12 (user): no tech centre under a pure ground rush (see Allied
+		// tech center above) - STEK during the tank rush was pure waste.
+		if (!LLMStrategist_GroundRushActive()
+			&& BQuantity[STRUCT_SOVIET_TECH] < (1 * IncreaseLimit) && !AI_BuildOrderBlocked(STRUCT_SOVIET_TECH)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_SOVIET_TECH);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome) && Power_Fraction() >= 1) {
 				choiceptr = BuildChoice.Alloc();
@@ -7793,14 +7814,21 @@ int HouseClass::AI_Building(void)
 			// several war factories, many tanks, no likely enemy tank rush).
 			// Skipped for the naval/infantry/tank rush doctrines (modes 3/5/6) which
 			// deliberately build no air infrastructure.
-			if (AIPersonalStrategyMode != 3 && AIPersonalStrategyMode != 5 && AIPersonalStrategyMode != 6) {
+			// AIBoost 24.12 (user): ALSO skipped while the LLM runs a pure ground
+			// rush (TANK_RUSH / TANYA_GROUND / HUNT_HARVESTERS) - the standing
+			// chain queued radar/tech/helipad/Chinook straight after the war
+			// factory and starved the tank spam that wins ground rushes. The
+			// chain resumes as soon as the strategist picks an air/drop strategy.
+			if (!LLMStrategist_GroundRushActive()
+				&& AIPersonalStrategyMode != 3 && AIPersonalStrategyMode != 5 && AIPersonalStrategyMode != 6) {
 				want_transport = true;
 				want_air_combat = true;
 			}
 			bool want_air = want_air_combat || want_transport;
 			// Default dynamic strategy (modes 1/2): tech up once the economy is running,
 			// otherwise the AI never builds radar/tech centre/air on its own.
-			if ((AIPersonalStrategyMode == 1 || AIPersonalStrategyMode == 2)
+			if (!LLMStrategist_GroundRushActive()
+				&& (AIPersonalStrategyMode == 1 || AIPersonalStrategyMode == 2)
 				&& BQuantity[STRUCT_REFINERY] > 0 && BQuantity[STRUCT_WEAP] > 0 && CurBuildings >= 8) {
 				want_tech = true;
 				want_air_combat = true;
@@ -8419,13 +8447,15 @@ int HouseClass::AI_Unit(void)
 				// LLM macro-strategist production priorities (LLMStrategist).
 				if (LLMStrategist_DirectiveActive()) {
 					if (utype->Type == UNIT_MTANK || utype->Type == UNIT_MTANK2 || utype->Type == UNIT_LTANK) {
-						if (LLMStrategist_StrategyIs(LLM_STRAT_TANK_RUSH) || LLMStrategist_StrategyIs(LLM_STRAT_CHRONO_FLANK) || LLMStrategist_StrategyIs(LLM_STRAT_HUNT_HARVESTERS)) {
+						// TANYA_GROUND is a tank push too - Tanya only walks with the
+						// wave once the economy gate opens (AIBoost 24.12 user).
+						if (LLMStrategist_StrategyIs(LLM_STRAT_TANK_RUSH) || LLMStrategist_StrategyIs(LLM_STRAT_CHRONO_FLANK) || LLMStrategist_StrategyIs(LLM_STRAT_HUNT_HARVESTERS) || LLMStrategist_StrategyIs(LLM_STRAT_TANYA_GROUND)) {
 							counter[index] += 60;
 						}
 					}
 					if (utype->Type == UNIT_HTANK) {
 						// Mammoth stays a limited heavy punch, never the spam unit.
-						if ((LLMStrategist_StrategyIs(LLM_STRAT_TANK_RUSH) || LLMStrategist_StrategyIs(LLM_STRAT_CHRONO_FLANK) || LLMStrategist_StrategyIs(LLM_STRAT_HUNT_HARVESTERS))
+						if ((LLMStrategist_StrategyIs(LLM_STRAT_TANK_RUSH) || LLMStrategist_StrategyIs(LLM_STRAT_CHRONO_FLANK) || LLMStrategist_StrategyIs(LLM_STRAT_HUNT_HARVESTERS) || LLMStrategist_StrategyIs(LLM_STRAT_TANYA_GROUND))
 							&& UQuantity[UNIT_HTANK] < 4) {
 							counter[index] += 20;
 						}
@@ -8932,7 +8962,12 @@ int HouseClass::AI_Infantry(void)
 						// Tanya is dual-role: she fights on the ground like normal infantry
 						// AND serves as the Chinook drop payload, so every computer house
 						// keeps a standing supply (not only while an LLM directive asks).
-						if (!IsHuman && (int)IQuantity[INFANTRY_TANYA] < 4) {
+						// AIBoost 24.12 (user): TANYA_GROUND with a reliable economy -
+						// she is the on-foot assault package that walks with the tank
+						// wave, so keep a slightly larger group than the drop doctrine.
+						if (LLMStrategist_WantsTanyaGround(this) && (int)IQuantity[INFANTRY_TANYA] < 6) {
+							typetrack[count].Value = 20;
+						} else if (!IsHuman && (int)IQuantity[INFANTRY_TANYA] < 4) {
 							typetrack[count].Value = (LLMStrategist_WantsTanyaDrop() || LLMStrategist_WantsChinookTanya()) ? 18 : 6;
 						} else if ((int)IQuantity[INFANTRY_TANYA] < 2) {
 							typetrack[count].Value = 2;
@@ -9080,7 +9115,11 @@ int HouseClass::AI_Aircraft(void)
 		// Chinook transport for Tanya drops: standing capability of every computer
 		// house, not only while an LLM directive asks for it (the macro layer picks
 		// TANK_RUSH/DEFEND far more often than TANYA_DROP). Rebuilt if lost.
-		if (BQuantity[STRUCT_HELIPAD] > 0 &&
+		// AIBoost 24.12 (user): NOT rebuilt while the LLM runs a pure ground rush -
+		// the two idle Chinooks of the 24.12 21:28 match were dead weight; the drop
+		// capability resumes with TANYA_DROP / any chinook-flagged directive.
+		if ((!LLMStrategist_GroundRushActive() || llmWantTransport) &&
+			BQuantity[STRUCT_HELIPAD] > 0 &&
 			(int)AQuantity[AIRCRAFT_TRANSPORT] < 1 &&
 			Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_TRANSPORT), ActLike) &&
 			AircraftTypeClass::As_Reference(AIRCRAFT_TRANSPORT).Level <= (unsigned)Control.TechLevel) {

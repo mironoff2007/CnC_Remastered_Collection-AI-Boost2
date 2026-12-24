@@ -1197,12 +1197,35 @@ static std::string StratBuildStateJson(HouseClass* my, HouseClass* enemy, const 
 	// else if (my->AILLMNavyDecision == LLM_NAVY_ONLY) navyDecisionName = "only_navy";
 	// else if (my->AILLMNavyDecision == LLM_NAVY_GROUND) navyDecisionName = "ground_only";
 
+	// Map scale for the strategist (AIBoost 24.12 user): the LLM must be able
+	// to tell a small map from a large one and spot water separation - a
+	// TANYA_DROP Chinook op is only worth its tech-centre+helipad cost when the
+	// map is large, the bases are water-separated, or the enemy tank force has
+	// to be bypassed by air. Scan is cheap (one Land_Type() per cell) and runs
+	// on the game thread once per snapshot interval.
+	long mapW = (Map.MapCellWidth > 0) ? (long)Map.MapCellWidth : 0L;
+	long mapH = (Map.MapCellHeight > 0) ? (long)Map.MapCellHeight : 0L;
+	long waterCells = 0;
+	for (long cy = 0; cy < mapH; cy++) {
+		for (long cx = 0; cx < mapW; cx++) {
+			LandType land = Map[XY_Cell((int)(Map.MapCellX + cx), (int)(Map.MapCellY + cy))].Land_Type();
+			if (land == LAND_WATER || land == LAND_RIVER) waterCells++;
+		}
+	}
+	long totalCells = (mapW > 0 && mapH > 0) ? mapW * mapH : 1L;
+	int waterPct = (int)((waterCells * 100) / totalCells);
+
 	std::string s;
 	s.reserve(1024);
 	s += "{";
 	s += "\"faction\":";
 	s += (soviet ? "\"soviet\"" : "\"allies\"");
 	s += ",";
+	s += "\"map\":{";
+	StratJsonInt(s, "width_cells", mapW, true);
+	StratJsonInt(s, "height_cells", mapH, true);
+	StratJsonInt(s, "water_pct", (long)waterPct, false);
+	s += "},";
 	s += "\"my_state\":{";
 	StratJsonInt(s, "credits", (long)my->Credits, true);
 	StratJsonInt(s, "tanks", (long)StratCountHouseCombatVehicles(my), true);
@@ -1327,12 +1350,14 @@ static const char* StratSystemPrompt(void)
 		"  Enemy buildings: red = construction yard, orange = refinery/storage, light blue = power plants, magenta = war factory/barracks/airfield/helipad, gray = other.\n"
 		"  Enemy dogs = orange 4x4, enemy rocket infantry = red, enemy vehicles = red, enemy harvesters = yellow, our units = green.\n"
 		"  Range circles: pink = enemy ground defenses (Tesla/turret/pillbox/flame turret), purple = enemy anti-air (SAM/AA gun/rocket infantry).\n"
+		"The JSON also contains map:{width_cells,height_cells,water_pct} - the real map scale and its water share. Use it with the image to judge the map: a small map has both bases close and reachable on foot; a large map or water-separated bases cannot be reached by ground alone.\n"
 		"You must adapt your macro strategy to this specific game state and map.\n"
 		"STRATEGY OPTIONS:\n"
-		"- TANK_RUSH: mass tanks and assault the enemy construction yard/war factory.\n"
+		"- TANK_RUSH: mass tanks and assault the enemy construction yard/war factory. The default strong answer on small maps and whenever the economy is weak or credits are low: put every war factory on tanks the moment a factory exists. No tech centre, no helipad, no Chinook, no aircraft needed. Pure tank rush is a complete strategy by itself - do not stack Tanya or air units on top of it unless the economy is strong.\n"
+		"- TANYA_GROUND: Tanya fights ON FOOT together with the tank wave (no Chinook, no helipad, no tech centre). Choose ONLY when the economy is reliable (healthy income, credits not starving) and you already have a solid tank force; she leads and finishes the ground push.\n"
 		"- HUNT_HARVESTERS: send mobile ground forces to destroy enemy harvesters, prioritizing harvesters farthest from enemy turrets.\n"
 		"- AIR_STRIKE: build helipad/airfield and combat aircraft, then strike the chosen air_target_type.\n"
-		"- TANYA_DROP: build a Chinook transport and Tanya/engineers, drop them behind enemy lines.\n"
+		"- TANYA_DROP: build a Chinook transport and Tanya/engineers, drop them behind enemy lines. EXPENSIVE and SLOW (tech centre + helipad + Chinook + Tanya). Choose ONLY when ground cannot reach or cannot win: (a) the map is large (map.width_cells/height_cells big) or your base is separated from the enemy by water/long distance, or (b) the enemy fields a large tank force (enemy_state.tanks high) that a ground push cannot break - bypass it by air. NEVER on small maps or against a weak enemy army: there TANK_RUSH or TANYA_GROUND win instead.\n"
 		"- DEFEND: turtle with defenses and keep mobile forces near our base.\n"
 		"- PHASE_INFILTRATION: use phase transport/APC to infiltrate Tanya, spies or engineers into the enemy base.\n"
 		"- CRUISER_SIEGE: build naval shipyard and siege ships to bombard the enemy base.\n"
@@ -1341,15 +1366,16 @@ static const char* StratSystemPrompt(void)
 		"You MUST reply with ONE valid JSON object and NOTHING ELSE (no markdown, no explanations, no code fences).\n"
 		"Exact schema:\n"
 		"{\"strategy\":\"TANK_RUSH\",\"air_target_type\":\"CONYARD\",\"attack_side\":\"SOUTH\",\"build_chinook_tanya\":false,\"build_air_combat\":false}\n"
-		"Allowed strategy values: TANK_RUSH, HUNT_HARVESTERS, AIR_STRIKE, TANYA_DROP, DEFEND, PHASE_INFILTRATION, CRUISER_SIEGE, SPY_SABOTAGE, CHRONO_FLANK.\n"
+		"Allowed strategy values: TANK_RUSH, TANYA_GROUND, HUNT_HARVESTERS, AIR_STRIKE, TANYA_DROP, DEFEND, PHASE_INFILTRATION, CRUISER_SIEGE, SPY_SABOTAGE, CHRONO_FLANK.\n"
 		"Allowed air_target_type values: CONYARD, SILOS_REF, POWER, HARVESTERS.\n"
 		"Allowed attack_side values: NORTH, SOUTH, EAST, WEST, NE, NW, SE, SW.\n"
-		"FACTION NOTES: the soviet faction has NO siege cruiser - never choose CRUISER_SIEGE for soviet (prefer AIR_STRIKE, TANK_RUSH, PHASE_INFILTRATION or CHRONO_FLANK).\n"
-		"Both factions can build a radar, then a tech centre, a helipad (Longbow/Hind/Chinook) and an airfield (MiG/Yak); AIR_STRIKE and TANYA_DROP require those.\n"
+		"FACTION NOTES: the soviet faction has NO siege cruiser - never choose CRUISER_SIEGE for soviet (prefer AIR_STRIKE, TANK_RUSH, TANYA_GROUND, PHASE_INFILTRATION or CHRONO_FLANK).\n"
+		"Both factions can build a radar, then a tech centre, a helipad (Longbow/Hind/Chinook) and an airfield (MiG/Yak); AIR_STRIKE, TANYA_DROP and PHASE_INFILTRATION require those.\n"
+		"NO WASTE RULE: never build a tech centre, helipad or Chinook unless your chosen strategy (or a build flag below) actually requires it. On small maps with a reachable enemy, the tech-centre+helipad+Chinook chain starves the tank production that wins the game.\n"
 		"TARGET PRIORITY: CONYARD (stops enemy production) > SILOS_REF (refinery/silo, cripples economy) > POWER (defenses/radar) > HARVESTERS (economy). If the preferred target is heavily defended (look at pink/purple range circles), choose a softer high-value target instead; the whole army and air force will focus air_target_type.\n"
-		"STRATEGY PERSISTENCE: your directive is applied for at least 90 seconds before a different strategy can replace it. Choose ONE plan and keep it; do not flip strategies every turn. AIR_STRIKE and TANYA_DROP need minutes to build the aircraft/helipad, Chinook and Tanya, so keep them for several turns.\n"
+		"STRATEGY PERSISTENCE: your directive is applied for at least 90 seconds before a different strategy can replace it. Choose ONE plan and keep it; do not flip strategies every turn. AIR_STRIKE and TANYA_DROP need minutes to build the aircraft/helipad, Chinook and Tanya, so keep them for several turns. TANK_RUSH and TANYA_GROUND pay off immediately - prefer them when in doubt.\n"
 		"Vary your strategy over time: if my_state already has many tanks/navy/air relative to the enemy, pick a different strategy that exploits the enemy's weakness shown in the state and image.\n"
-		"build_chinook_tanya: true when Chinook + Tanya/engineer production should be prioritized (required for TANYA_DROP).\n"
+		"build_chinook_tanya: true ONLY together with TANYA_DROP (Chinook + Tanya/engineer production). Never set it for TANK_RUSH or TANYA_GROUND.\n"
 		"build_air_combat: true when combat aircraft (Longbow/Hind/MiG/Yak) should be prioritized (required for AIR_STRIKE, useful alongside ground pushes).\n"
 		"Always answer with the JSON object only.";
 }
@@ -1379,6 +1405,7 @@ static int StratCodeFromName(const std::string& raw)
 {
 	std::string name = StratUpper(StratTrim(raw));
 	if (name == "TANK_RUSH") return LLM_STRAT_TANK_RUSH;
+	if (name == "TANYA_GROUND") return LLM_STRAT_TANYA_GROUND;
 	if (name == "HUNT_HARVESTERS") return LLM_STRAT_HUNT_HARVESTERS;
 	if (name == "AIR_STRIKE") return LLM_STRAT_AIR_STRIKE;
 	if (name == "TANYA_DROP") return LLM_STRAT_TANYA_DROP;
@@ -1502,6 +1529,12 @@ static LONG StratComputeFlags(const StrategicDirective& d, int code)
 {
 	LONG flags = 0;
 	if (d.build_air_combat || code == LLM_STRAT_AIR_STRIKE) flags |= STRAT_FLAG_AIR_COMBAT;
+	// AIBoost 24.12 (user): TANYA_GROUND is a pure ground tactic - Tanya fights
+	// on foot, never via Chinook. Strip any chinook/tanya-drop flags the LLM may
+	// have set anyway so the helipad/tech-centre/Chinook chain cannot start
+	// under a ground directive (that chain starved the tank rush in the
+	// 24.12 21:28 match).
+	if (code == LLM_STRAT_TANYA_GROUND) return flags;
 	if (d.build_chinook_tanya || code == LLM_STRAT_TANYA_DROP) flags |= STRAT_FLAG_CHINOOK_TANYA;
 	if (code == LLM_STRAT_TANYA_DROP || code == LLM_STRAT_PHASE_INFILTRATION || d.build_chinook_tanya) flags |= STRAT_FLAG_TANYA_DROP;
 	return flags;
@@ -2343,6 +2376,34 @@ static int StratCountHouseTanks(HouseClass* h)
 		+ (int)h->QuantityU(UNIT_LTANK);
 }
 
+//----------------------------------------------------------------------------
+// Ground-Tanya tactic gate (AIBoost 24.12 user): "Tanya on foot when the
+// economy is reliable and there are enough tanks". Tanya joins an established
+// push - she never starts one, and never via Chinook (that is TANYA_DROP,
+// reserved for large / water-separated maps or bypassing a tank wall).
+//----------------------------------------------------------------------------
+bool LLMStrategist_WantsTanyaGround(HouseClass* house)
+{
+	if (!LLMStrategist_DirectiveActive()) return false;
+	if (!LLMStrategist_StrategyIs(LLM_STRAT_TANYA_GROUND)) return false;
+	if (!LLMStrategist_EconomyHealthy(house)) return false;
+	// A real tank force must already exist: Tanya escorts/completes the wave.
+	if (StratCountHouseTanks(house) < 4) return false;
+	return true;
+}
+
+//----------------------------------------------------------------------------
+// Pure ground strategies: while one is active the standing tech-centre /
+// helipad / Chinook chain must not queue (it starves the tank rush). The
+// chain resumes when the strategist picks an air or drop strategy.
+//----------------------------------------------------------------------------
+bool LLMStrategist_GroundRushActive(void)
+{
+	if (!LLMStrategist_DirectiveActive()) return false;
+	int code = (int)InterlockedCompareExchange(&g_DirectiveStrategy, 0, 0);
+	return (code == LLM_STRAT_TANK_RUSH || code == LLM_STRAT_TANYA_GROUND || code == LLM_STRAT_HUNT_HARVESTERS);
+}
+
 bool LLMStrategist_AirWingExpansionAllowed(HouseClass* house)
 {
 	if (house == NULL || house->IsHuman) return false;
@@ -2458,12 +2519,16 @@ bool LLMStrategist_PrefersStructure(int struct_type)
 			return (code == LLM_STRAT_DEFEND);
 		case STRUCT_WEAP:
 			return (code == LLM_STRAT_TANK_RUSH || code == LLM_STRAT_HUNT_HARVESTERS ||
+				code == LLM_STRAT_TANYA_GROUND ||
 				code == LLM_STRAT_CHRONO_FLANK || code == LLM_STRAT_CRUISER_SIEGE ||
 				code == LLM_STRAT_PHASE_INFILTRATION);
 		case STRUCT_BARRACKS:
 		case STRUCT_TENT:
+			// TANYA_GROUND needs the barracks (Tanya) but never the tech centre
+			// or a helipad - she walks to the fight.
 			return (code == LLM_STRAT_TANYA_DROP || code == LLM_STRAT_SPY_SABOTAGE ||
-				code == LLM_STRAT_PHASE_INFILTRATION || code == LLM_STRAT_HUNT_HARVESTERS);
+				code == LLM_STRAT_PHASE_INFILTRATION || code == LLM_STRAT_HUNT_HARVESTERS ||
+				code == LLM_STRAT_TANYA_GROUND);
 		case STRUCT_ADVANCED_TECH:
 		case STRUCT_SOVIET_TECH:
 			// AIBoost 24.12 (user): under TANYA_DROP the tech centre joins the
@@ -2597,6 +2662,30 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 				u->Assign_Mission(MISSION_ATTACK);
 			}
 		}
+	}
+}
+
+//----------------------------------------------------------------------------
+// TANYA_GROUND orders (AIBoost 24.12 user): Tanya walks to the fight ON FOOT
+// with the tank wave - no Chinook, no helipad, no tech centre. Gated by
+// LLMStrategist_WantsTanyaGround (reliable economy + an existing tank force);
+// until the gate opens the directive degrades gracefully to a plain tank rush
+// (StratOrderTankRush runs for this code as well). Infantry already boarding
+// a transport is left alone by StratOrderInfantryAttackTarget.
+//----------------------------------------------------------------------------
+static void StratOrderTanyaGround(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
+{
+	if (!LLMStrategist_WantsTanyaGround(house)) return;
+
+	BuildingClass* target = StratFindTargetBuilding(enemy, d.air_target_type);
+	TARGET tgt = (target != NULL) ? target->As_Target() : TARGET_NONE;
+	if (tgt == TARGET_NONE) return;
+
+	for (int i = 0; i < Infantry.Count(); i++) {
+		InfantryClass* inf = Infantry.Ptr(i);
+		if (!StratObjectAlive(inf) || StratHouseOf(inf) != house) continue;
+		if (inf->Class->Type != INFANTRY_TANYA) continue;
+		StratOrderInfantryAttackTarget(inf, tgt, true);
 	}
 }
 
@@ -3313,6 +3402,13 @@ static void StratApplyDirective(HouseClass* house)
 	switch (code) {
 		case LLM_STRAT_TANK_RUSH:
 			StratOrderTankRush(house, enemy, d);
+			break;
+		case LLM_STRAT_TANYA_GROUND:
+			// Tanks assault exactly as in TANK_RUSH; Tanya walks with the wave
+			// on foot once the reliable-economy gate opens (StratOrderTanyaGround
+			// is a no-op until then, so the directive degrades to a plain rush).
+			StratOrderTankRush(house, enemy, d);
+			StratOrderTanyaGround(house, enemy, d);
 			break;
 		case LLM_STRAT_HUNT_HARVESTERS:
 			StratOrderHuntHarvesters(house, enemy);
