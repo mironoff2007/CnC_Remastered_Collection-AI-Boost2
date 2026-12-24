@@ -7042,26 +7042,44 @@ int HouseClass::AI_Building(void)
 		//Lets do the build stuff:
 		//Power
 		if (Power <= Drain + AIPowerPlus) {
-			// AIBoost 24.12 (user's strict order): the SIMPLE power plant is the
-			// backbone - queue STRUCT_POWER first. APWR is only a last-resort
-			// fallback for the rare case where NO power plant exists yet and the
-			// simple one cannot be built / afforded (the old APWR-first order had
-			// the bot build advanced plants the early economy could not pay for,
-			// and phase 1 counted them as "done").
+			// AIBoost 24.12 (user): the SIMPLE power plant is the early-game
+			// backbone (cheap 2x2, 300 -> +100 power). But APWR must not turn
+			// into dead code again (the 24.12 strict-order pass made it a
+			// last-resort-only queue, and the 48MB action log showed ZERO
+			// BUILDING=APWR vs 5 BUILDING=POWR): once the FIRST war factory is
+			// up ("после первого завода"), the base draw grows and the bot takes
+			// the advanced plant "по необходимости" - whenever the grid browns
+			// out and it can pay (APWR: 500 -> +200 power, better
+			// credits-per-power than the simple plant). Before the first
+			// factory the old strict order stands (simple plant first), and the
+			// old last resort (no power plant exists at all and the simple one
+			// cannot be built / afforded) is kept.
 			b = &BuildingTypeClass::As_Reference(STRUCT_POWER);
-			if (Can_Build(b, ActLike) && b->Cost_Of() < money && (!(BQuantity[STRUCT_POWER] == 1 && Drain == 0))) { //only second allowed if drain not 0
+			bool canPower = Can_Build(b, ActLike) && b->Cost_Of() < money && (!(BQuantity[STRUCT_POWER] == 1 && Drain == 0)); //only second allowed if drain not 0
+
+			BuildingTypeClass const * apwr = &BuildingTypeClass::As_Reference(STRUCT_ADVANCED_POWER);
+			bool canAdvanced = Can_Build(apwr, ActLike) && apwr->Cost_Of() < money;
+			bool factoryUp = (int)BQuantity[STRUCT_WEAP] >= 1;
+
+			if (canAdvanced && factoryUp && Drain != 0) {
+				// After the first war factory + brownout + affordable -> APWR.
+				choiceptr = BuildChoice.Alloc();
+				if (choiceptr != NULL) {
+					*choiceptr = BuildChoiceClass(URGENCY_HIGH, apwr->Type);
+				}
+			}
+			else if (canPower) {
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
 					*choiceptr = BuildChoiceClass(URGENCY_HIGH, b->Type);
 				}
 			}
-			else if ((int)BQuantity[STRUCT_POWER] + (int)BQuantity[STRUCT_ADVANCED_POWER] == 0) {
-				b = &BuildingTypeClass::As_Reference(STRUCT_ADVANCED_POWER);
-				if (Can_Build(b, ActLike) && (b->Cost_Of() < money)) {
-					choiceptr = BuildChoice.Alloc();
-					if (choiceptr != NULL) {
-						*choiceptr = BuildChoiceClass(URGENCY_HIGH, b->Type);
-					}
+			else if (canAdvanced && ((int)BQuantity[STRUCT_POWER] + (int)BQuantity[STRUCT_ADVANCED_POWER] == 0)) {
+				// Last resort (kept): no power plant exists yet and the simple
+				// one cannot be built / afforded.
+				choiceptr = BuildChoice.Alloc();
+				if (choiceptr != NULL) {
+					*choiceptr = BuildChoiceClass(URGENCY_HIGH, apwr->Type);
 				}
 			}
 		}
