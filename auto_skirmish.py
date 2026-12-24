@@ -80,7 +80,21 @@ def find_game_window(substr: str = WINDOW_TITLE_SUBSTR):
         length = user32.GetWindowTextLengthW(hwnd)
         buf = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(hwnd, buf, length + 1)
-        if substr.lower() in buf.value.lower():
+        title = buf.value
+        # Исключаем браузерные окна: заголовок вкладки Chrome/Edge может содержать
+        # "red alert" (поиск пользователя) и ложно матчиться как игонное окно.
+        low = title.lower()
+        if "chrome" in low or "google" in low or "edge" in low or "firefox" in low or "mozilla" in low:
+            return True
+        if substr.lower() in low:
+            # Свёрнутое (iconic) окно игрыaccept по одному заголовку: размер у
+            # minimise-нного окна микроскопический (-32000,-32000 / 199x34), но
+            # это именно игонное окно - wait_game_window развернёт его через
+            # SW_RESTORE и перезапросит rect. Служебные окна с таким заголовком
+            # не встречаются, так что接受 iconic по заголовку безопасно.
+            if user32.IsIconic(hwnd):
+                result.append((hwnd, (0, 0, 0, 0)))
+                return True
             r = RECT()
             user32.GetWindowRect(hwnd, ctypes.byref(r))
             w, h = r.right - r.left, r.bottom - r.top
@@ -93,8 +107,17 @@ def find_game_window(substr: str = WINDOW_TITLE_SUBSTR):
     return result[0] if result else None
 
 
+def restore_window(hwnd) -> None:
+    """Разворачивает свёрнутое окно в нормальный размер (SW_RESTORE) и ждёт кадра."""
+    user32 = ctypes.windll.user32
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)      # SW_RESTORE
+        time.sleep(0.5)
+
+
 def bring_to_front(hwnd) -> None:
     user32 = ctypes.windll.user32
+    restore_window(hwnd)
     user32.ShowWindow(hwnd, 5)          # SW_SHOW
     user32.SetForegroundWindow(hwnd)
     time.sleep(0.7)
@@ -188,6 +211,10 @@ def launch_via_launcher() -> bool:
         return False
 
     bring_to_front(lfound[0])
+    # Если лаунчер был свёрнут, find_game_window вернул rect-заглушку (0,0,0,0) и
+    # клик ушёл бы в (0,0). После развёртывания перезапросим актуальный rect.
+    if lfound[1] == (0, 0, 0, 0):
+        lfound = find_game_window("CnCRemastered") or lfound
     click_launcher_red_alert(lfound[1])
     return wait_game_window(TIMEOUT_WINDOW)
 
@@ -201,10 +228,17 @@ def launch_direct() -> bool:
 def wait_game_window(timeout: int):
     """Ждём окно игры нормального размера; процесс жив, но окна нет = зависание на старте."""
     global GAME_WIN
+    user32 = ctypes.windll.user32
     deadline = time.time() + timeout
     while time.time() < deadline:
         found = find_game_window(WINDOW_TITLE_SUBSTR)
         if found:
+            hwnd = found[0]
+            # Если окно свёрнуто (rect-заглушка 0,0,0,0) - развернуть и перезапросить rect,
+            # иначе scaled_point посчитает координаты от нуля и клики уйдут мимо.
+            if found[1] == (0, 0, 0, 0):
+                restore_window(hwnd)
+                found = find_game_window(WINDOW_TITLE_SUBSTR) or found
             GAME_WIN = found
             print(f"[+] Окно игры найдено: hwnd={found[0]}, rect={found[1]}")
             return True
