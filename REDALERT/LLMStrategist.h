@@ -139,4 +139,45 @@ bool LLMStrategist_GetPriorityTargetForHouse(HouseClass* house, long& out);
 // include the game enum headers).
 bool LLMStrategist_PrefersStructure(int struct_type);
 
+//----------------------------------------------------------------------------
+// One-shot radar tactic plan (Phase 1: USSR only).
+//
+// The moment a Soviet AI house puts its radar up (BQuantity[STRUCT_RADAR] >= 1,
+// queued or built) the game thread hands a composite snapshot (map image +
+// state JSON) to a dedicated worker thread which asks the LLM to rank three
+// support tactics for the rest of the match:
+//   RADAR_TACTIC_TANYA_DROP  - Chinook + Tanya drop (helipad + tech centre)
+//   RADAR_TACTIC_MIG_SQUAD   - 6-MiG airstrip wing (no tech centre needed)
+//   RADAR_TACTIC_NAVAL_PUSH  - missile-sub naval push (tech centre + sub pen)
+// The ranked plan is published ONCE per house per match and never refreshed
+// (no flapping). It steers construction/production priorities only; the
+// periodic strategist directive keeps steering army orders. On conflict the
+// plan wins for build gates.
+//----------------------------------------------------------------------------
+
+// enum RadarTacticCode {
+	// RADAR_TACTIC_NONE       = 0,
+	// RADAR_TACTIC_TANYA_DROP = 1,
+	// RADAR_TACTIC_MIG_SQUAD  = 2,
+	// RADAR_TACTIC_NAVAL_PUSH = 3,
+// };
+
+// Game-thread entry point, called from HouseClass::AI while the radar is up.
+// One-shot per house per match (internally masked); Allied houses and rush
+// doctrines (personal modes 3/4/5) are skipped and logged. Returns true when
+// a request was started by this call. Never blocks.
+// bool LLMStrategist_RequestRadarTacticPlan(HouseClass* house);
+
+// True when this house was already evaluated for the radar plan in this match
+// (request started or deliberately skipped) - used by the trigger to avoid
+// re-entry.
+// bool LLMStrategist_RadarPlanRequested(HouseClass* house);
+
+// True when a ranked radar tactic plan is published for the current match.
+// bool LLMStrategist_RadarPlanActive(void);
+
+// Rank (1 = execute first .. 3) of the given RadarTacticCode in the active
+// plan; 0 when the tactic is not part of the plan or no plan is active.
+// int LLMStrategist_RadarPlanRank(int tactic_code);
+
 #endif // LLMSTRATEGIST_H

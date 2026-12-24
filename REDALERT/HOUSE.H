@@ -575,6 +575,11 @@ class HouseClass {
 #define		AI_BUILD_ORDER_DONE		9
 		int AI_Build_Order_Phase(void) const;
 		bool AI_BuildOrderBlocked(StructType st) const;
+		// AIBoost economy reserve (24.12): cash the computer must keep in hand for
+		// the first ore refinery / first war factory while the ordered buildout still
+		// owes them and no harvester (income) exists yet. Production that would drop
+		// the balance to/below the reserve is blocked (AI_Infantry / AI_Unit).
+		// int AI_EconomyReserve(void) const;
 		CELL Find_Naval_Dock_Spot(StructType dockType);
 		CELL Find_Naval_Chain_Cell(StructType type) const;
 		CELL Find_Naval_MCV_Cell(void) const;

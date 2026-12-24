@@ -992,6 +992,14 @@ void HouseClass::AI(void)
 		// building state / IQ. The request itself is sent only once per house.
 		AI_UpdateLLMNavyAnalysis();
 		LLMStrategist_HouseTick(this);
+		// One-shot radar tactic plan (USSR only): the moment the radar goes up
+		// (queued or built - BQuantity counts both), ask the LLM to rank
+		// TANYA_DROP / MIG_SQUAD / NAVAL_PUSH for the rest of the match. The
+		// call is one-shot per house per match and skips Allied houses and
+		// rush doctrines internally.
+		// if (BQuantity[STRUCT_RADAR] >= 1) {
+			// LLMStrategist_RequestRadarTacticPlan(this);
+		// }
 	}
 
 	/*
@@ -7023,7 +7031,12 @@ int HouseClass::AI_Building(void)
 		}
 
 		//dog house
-		if (BQuantity[STRUCT_KENNEL] < AIDogKennelLimit) {
+		if (BQuantity[STRUCT_KENNEL] < AIDogKennelLimit) {
+		// AIBoost rigid build order: the kennel is an "everything else" (DONE-phase)
+		// structure. Ungated it competed with power/barracks/refinery for money in
+		// the early phases and, once cash ran dry, became the perpetual
+		// build->sell->rebuild loop (AI_Raise_Money sells the kennel first).
+		// if (BQuantity[STRUCT_KENNEL] < AIDogKennelLimit && !AI_BuildOrderBlocked(STRUCT_KENNEL)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_KENNEL);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 				choiceptr = BuildChoice.Alloc();
@@ -7034,7 +7047,11 @@ int HouseClass::AI_Building(void)
 		}
 
 		//Soviet barracks
-		if (BQuantity[STRUCT_BARRACKS] < AIBarracksLimit) {
+		if (BQuantity[STRUCT_BARRACKS] < AIBarracksLimit) {
+		// AIBoost rigid build order: only the FIRST barracks belongs to phase 2;
+		// further barracks wait for the whole ordered buildout (DONE) so they can
+		// never starve the refinery / factory / dock phases ("4 barracks, no ore").
+		// if (BQuantity[STRUCT_BARRACKS] < AIBarracksLimit && !AI_BuildOrderBlocked(STRUCT_BARRACKS)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_BARRACKS);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 				choiceptr = BuildChoice.Alloc();
@@ -7049,7 +7066,10 @@ int HouseClass::AI_Building(void)
 		}
 
 		//Allied tent
-		if (BQuantity[STRUCT_TENT] < AIBarracksLimit) {
+		if (BQuantity[STRUCT_TENT] < AIBarracksLimit) {
+		// AIBoost rigid build order: same gate as the barracks above - only the
+		// first tent in phase 2, the rest wait for the ordered buildout to finish.
+		// if (BQuantity[STRUCT_TENT] < AIBarracksLimit && !AI_BuildOrderBlocked(STRUCT_TENT)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_TENT);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 				choiceptr = BuildChoice.Alloc();
@@ -7063,9 +7083,20 @@ int HouseClass::AI_Building(void)
 			}
 		}
 
+		// AIBoost: stale-flag recovery. IsTiberiumShort means "no ore in reach";
+		// if the house has a refinery but zero harvesters it can neither mine nor
+		// re-scan, so the flag would deadlock income forever (extra harvesters are
+		// only produced while the flag is clear). Clear it and let production resume.
+		// if (IsTiberiumShort && BQuantity[STRUCT_REFINERY] > 0 && UQuantity[UNIT_HARVESTER] == 0) {
+			// IsTiberiumShort = false;
+		// }
+
 		//refinery
-		// AIBoost rigid build order: the second refinery (phase 6) waits for the dock
-		// (phase 5); the first one is never gated.
+		// AIBoost rigid build order: the second refinery (phase 6) waits for the dock
+		// (phase 5); the first one is never gated.
+		// AIBoost rigid build order: the second refinery (phase 7) waits for the dock
+		// (phase 6) and the tank-spam second factory (phase 5); the first one is never
+		// gated.
 		if (BQuantity[STRUCT_REFINERY] < AIRefineryLimit && !AI_BuildOrderBlocked(STRUCT_REFINERY)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_REFINERY);
 			if (Can_Build(b, ActLike) && (money > b->Cost_Of() || hasincome) && !IsTiberiumShort) {
@@ -7102,9 +7133,13 @@ int HouseClass::AI_Building(void)
 		}
 
 		//pillbox
-		if (BQuantity[STRUCT_PILLBOX] < AIPillBoxLimit) {
+		if (BQuantity[STRUCT_PILLBOX] < AIPillBoxLimit) {
+		// AIBoost early-game defense trigger: waits for the first refinery (see
+		// AI_BuildOrderBlocked) and needs REAL cash - never eats the ore money.
+		// if (BQuantity[STRUCT_PILLBOX] < AIPillBoxLimit && !AI_BuildOrderBlocked(STRUCT_PILLBOX)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_PILLBOX);
-			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
+			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
+			// if (Can_Build(b, ActLike) && (b->Cost_Of() < money)) {
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
 					prio = 1 + ConstrYardCount; //On deploy increase so new base has this too
@@ -7127,9 +7162,13 @@ int HouseClass::AI_Building(void)
 		}
 
 		//camo pillbox
-		if (BQuantity[STRUCT_CAMOPILLBOX] < AICamoPillBoxLimit) {
+		if (BQuantity[STRUCT_CAMOPILLBOX] < AICamoPillBoxLimit) {
+		// AIBoost early-game defense trigger: waits for the first refinery and
+		// needs REAL cash (same trigger as the pillbox above).
+		// if (BQuantity[STRUCT_CAMOPILLBOX] < AICamoPillBoxLimit && !AI_BuildOrderBlocked(STRUCT_CAMOPILLBOX)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_CAMOPILLBOX);
-			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
+			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
+			// if (Can_Build(b, ActLike) && (b->Cost_Of() < money)) {
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
 					prio = ConstrYardCount; //On deploy increase so new base has this too
@@ -7152,9 +7191,18 @@ int HouseClass::AI_Building(void)
 		}
 
 		//flame turret
-		if (BQuantity[STRUCT_FLAME_TURRET] < AIFlameTurretLimit) {
+		if (BQuantity[STRUCT_FLAME_TURRET] < AIFlameTurretLimit) {
+		// AIBoost early-game defense trigger: waits for the first refinery and
+		// needs REAL cash. Additionally capped at 3 towers until the second
+		// refinery proves the economy ("2-3 max at the start, the rest later").
+		// This kills both the ore starvation and the build->sell->rebuild
+		// flame turret loop (AI_Raise_Money sold them, the chain re-queued).
+		// int flameCap = AIFlameTurretLimit;
+		// if ((int)BQuantity[STRUCT_REFINERY] < 2 && flameCap > 3) flameCap = 3;
+		// if ((int)BQuantity[STRUCT_FLAME_TURRET] < flameCap && !AI_BuildOrderBlocked(STRUCT_FLAME_TURRET)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_FLAME_TURRET);
-			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
+			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
+			// if (Can_Build(b, ActLike) && (b->Cost_Of() < money)) {
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
 					prio = 2 + ConstrYardCount; //On deploy increase so new base has this too
@@ -7203,9 +7251,12 @@ int HouseClass::AI_Building(void)
 		}
 
 		//warfactory
-		// AIBoost rigid build order: a second factory waits for phase 8 (after the dock,
-		// the second refinery and the repair bay); the first one (or a rebuild after loss)
-		// is never gated.
+		// AIBoost rigid build order: a second factory waits for phase 8 (after the dock,
+		// the second refinery and the repair bay); the first one (or a rebuild after loss)
+		// is never gated.
+		// AIBoost rigid build order: extra factories wait for phase 5 (tank spam: the
+		// second factory comes right after the first); the first one (or a rebuild after
+		// loss) is never gated.
 		if (BQuantity[STRUCT_WEAP] < AIWarFactoryLimit && !AI_BuildOrderBlocked(STRUCT_WEAP)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_WEAP);
 			if (Can_Build(b, ActLike) && (money > b->Cost_Of() || hasincome)) {
@@ -7231,7 +7282,17 @@ int HouseClass::AI_Building(void)
 					}
 					// A missing war factory is CRITICAL (right after the silo): tanks and
 					// harvesters need it. Deferred while the grid browns out so power wins.
-					if (BQuantity[STRUCT_WEAP] == 0 && Power > Drain + AIPowerPlus) {
+					if (BQuantity[STRUCT_WEAP] == 0 && Power > Drain + AIPowerPlus) {
+					// AIBoost tank spam (24.12): the SECOND factory is CRITICAL too - it
+					// must outrank the flame turrets / tesla coils / repair bay (HIGH) and
+					// take the construction yard the moment the first factory lands, so the
+					// bot starts spamming tanks instead of stalling on defenses. Same
+					// brownout guard as the first factory. Rush doctrines with a factory
+					// limit of 0 (modes 3/4/5) never reach this block; mode 6 (tank rush,
+					// limit 5) wants exactly this.
+					// if ((BQuantity[STRUCT_WEAP] == 0
+						// || (BQuantity[STRUCT_WEAP] == 1 && AIWarFactoryLimit > 1))
+						// && Power > Drain + AIPowerPlus) {
 						*choiceptr = BuildChoiceClass(URGENCY_CRITICAL, b->Type);
 					} else {
 						*choiceptr = BuildChoiceClass(BQuantity[STRUCT_WEAP] < prio ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
@@ -7250,6 +7311,15 @@ int HouseClass::AI_Building(void)
 		// LLM useNavy decision (use_navy / only_navy): a dock MUST be built - no
 		// coin flip involved, and the first shipyard/sub pen gets top priority.
 		bool LLMDemandsDock = (AILLMNavyDecision == LLM_NAVY_USE || AILLMNavyDecision == LLM_NAVY_ONLY);
+		// Radar tactic plan (one-shot, USSR): a rank-1 NAVAL_PUSH demands the dock
+		// (sub pen) even when the one-time useNavy analysis said "ground_only" -
+		// otherwise the sub pen could never go up after the radar (SPEC R5).
+		// Soviet houses only: the plan is a Soviet tactic.
+		// if (!LLMDemandsDock && LLMStrategist_RadarPlanActive() &&
+			// LLMStrategist_RadarPlanRank(RADAR_TACTIC_NAVAL_PUSH) == 1 &&
+			// (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD)) {
+			// LLMDemandsDock = true;
+		// }
 		if (!LetsDoNaval && LLMDemandsDock) {
 			LetsDoNaval = true;
 		}
@@ -7264,10 +7334,15 @@ int HouseClass::AI_Building(void)
 		if (LLMDemandsDock) {
 			AI_Naval_Expansion(naval_dock_type);
 			// Keep the chain walking: queue a power plant so one actually gets built.
-			// Only while the rigid build order has reached the dock phase (5): before
-			// that the economy buildings (refinery / barracks / factory) must win the
-			// queue, otherwise the chain starves the refinery and income dies.
-			if (AINavalChainActive && !AINavalChainFailed && !AINavalGiveUp && AI_Build_Order_Phase() == 5) {
+			// Only while the rigid build order has reached the dock phase (5): before
+			// that the economy buildings (refinery / barracks / factory) must win the
+			// queue, otherwise the chain starves the refinery and income dies.
+			if (AINavalChainActive && !AINavalChainFailed && !AINavalGiveUp && AI_Build_Order_Phase() == 5) {
+			// Only while the rigid build order has reached the dock phase (6): before
+			// that the economy buildings (refinery / barracks / factory, incl. the
+			// tank-spam second factory at phase 5) must win the queue, otherwise the
+			// chain starves the refinery and income dies.
+			// if (AINavalChainActive && !AINavalChainFailed && !AINavalGiveUp && AI_Build_Order_Phase() == 6) {
 				BuildingTypeClass const * chainb = NULL;
 				BuildingTypeClass const * advp = &BuildingTypeClass::As_Reference(STRUCT_ADVANCED_POWER);
 				BuildingTypeClass const * pwr = &BuildingTypeClass::As_Reference(STRUCT_POWER);
@@ -7351,9 +7426,13 @@ int HouseClass::AI_Building(void)
 		}
 
 		//gun turret
-		if (BQuantity[STRUCT_TURRET] < AITurretGunLimit) {
+		if (BQuantity[STRUCT_TURRET] < AITurretGunLimit) {
+		// AIBoost early-game defense trigger: waits for the first refinery and
+		// needs REAL cash (same trigger as the pillbox above).
+		// if (BQuantity[STRUCT_TURRET] < AITurretGunLimit && !AI_BuildOrderBlocked(STRUCT_TURRET)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_TURRET);
-			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
+			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
+			// if (Can_Build(b, ActLike) && (b->Cost_Of() < money)) {
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
 					prio = 3 + ConstrYardCount; //On deploy increase so new base has this too
@@ -7376,9 +7455,13 @@ int HouseClass::AI_Building(void)
 		}
 
 		//tesla
-		if (BQuantity[STRUCT_TESLA] < AITeslaGunLimit) {
+		if (BQuantity[STRUCT_TESLA] < AITeslaGunLimit) {
+		// AIBoost early-game defense trigger: waits for the first refinery and
+		// needs REAL cash (same trigger as the pillbox above).
+		// if (BQuantity[STRUCT_TESLA] < AITeslaGunLimit && !AI_BuildOrderBlocked(STRUCT_TESLA)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_TESLA);
-			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome) && Power_Fraction() >= 1) {
+			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome) && Power_Fraction() >= 1) {
+			// if (Can_Build(b, ActLike) && (b->Cost_Of() < money) && Power_Fraction() >= 1) {
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
 					prio = 2 + ConstrYardCount; //On deploy increase so new base has this too
@@ -7401,8 +7484,11 @@ int HouseClass::AI_Building(void)
 		}
 
 		//repair bay
-		// AIBoost rigid build order: the repair bay (phase 7, Service Depot / MCV prereq)
-		// waits for the dock and the second refinery.
+		// AIBoost rigid build order: the repair bay (phase 7, Service Depot / MCV prereq)
+		// waits for the dock and the second refinery.
+		// AIBoost rigid build order: the repair bay (phase 8, Service Depot / MCV prereq)
+		// waits for the tank-spam second factory (phase 5), the dock and the second
+		// refinery.
 		if (BQuantity[STRUCT_REPAIR] < AIRepairBayLimit && !AI_BuildOrderBlocked(STRUCT_REPAIR)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_REPAIR);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
@@ -7504,18 +7590,26 @@ int HouseClass::AI_Building(void)
 				prio = airthreat_quantity; // enemy has more than limit and we are allowed to use dynamic, so grow more
 			}
 
-			if (BQuantity[STRUCT_SAM] < prio) {
+			if (BQuantity[STRUCT_SAM] < prio) {
+			// AIBoost early-game defense trigger: AA waits for the first refinery
+			// and needs REAL cash (same trigger as the pillbox above).
+			// if (BQuantity[STRUCT_SAM] < prio && !AI_BuildOrderBlocked(STRUCT_SAM)) {
 				b = &BuildingTypeClass::As_Reference(STRUCT_SAM);
-				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
+				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
+				// if (Can_Build(b, ActLike) && (b->Cost_Of() < money)) {
 					choiceptr = BuildChoice.Alloc();
 					if (choiceptr != NULL) {
 						*choiceptr = BuildChoiceClass(BQuantity[STRUCT_SAM] < prio ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
 					}
 				}
 			}
-			if (BQuantity[STRUCT_AAGUN] < prio) {
+			if (BQuantity[STRUCT_AAGUN] < prio) {
+			// AIBoost early-game defense trigger: AA waits for the first refinery
+			// and needs REAL cash (same trigger as the pillbox above).
+			// if (BQuantity[STRUCT_AAGUN] < prio && !AI_BuildOrderBlocked(STRUCT_AAGUN)) {
 				b = &BuildingTypeClass::As_Reference(STRUCT_AAGUN);
-				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
+				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
+				// if (Can_Build(b, ActLike) && (b->Cost_Of() < money)) {
 					choiceptr = BuildChoice.Alloc();
 					if (choiceptr != NULL) {
 						*choiceptr = BuildChoiceClass(BQuantity[STRUCT_AAGUN] < prio ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
@@ -7620,6 +7714,10 @@ int HouseClass::AI_Building(void)
 			for (int pi = 0; pi < (int)(sizeof(LLMPreferredStructures) / sizeof(LLMPreferredStructures[0])); pi++) {
 				StructType st = LLMPreferredStructures[pi];
 				if (!LLMStrategist_PrefersStructure((int)st)) continue;
+				// AIBoost rigid build order: directive-preferred structures must not
+				// jump the ordered phases (this block used to queue a 2nd barracks /
+				// tech / pads at URGENCY_HIGH while refinery / factory were missing).
+				// if (AI_BuildOrderBlocked(st)) continue;
 				bool already = false;
 				for (int ci = 0; ci < BuildChoice.Count(); ci++) {
 					if (BuildChoice.Ptr(ci)->Structure == st) { already = true; break; }
@@ -7685,6 +7783,25 @@ int HouseClass::AI_Building(void)
 				want_air_combat = true;
 				want_air = true;
 			}
+			// Radar tactic plan (one-shot, USSR): the ranked plan owns the
+			// tech-up ORDER for the rest of the match and wins over the periodic
+			// directive / default strategy on conflicts (plan = build priorities).
+			// Soviet houses only - the plan is a Soviet tactic.
+			// if (strat_soviet && LLMStrategist_RadarPlanActive()) {
+				// if (LLMStrategist_RadarPlanRank(RADAR_TACTIC_TANYA_DROP) == 1) {
+					// want_tech = true;			// tech centre ...
+					// want_transport = true;		// ... + helipad first (Chinook + Tanya)
+				// } else if (LLMStrategist_RadarPlanRank(RADAR_TACTIC_MIG_SQUAD) == 1) {
+					// want_air_combat = true;		// airstrip + MiG wing ...
+					// want_tech = false;			// ... WITHOUT the tech centre: fast 6 MiGs
+				// } else if (LLMStrategist_RadarPlanRank(RADAR_TACTIC_NAVAL_PUSH) == 1) {
+					// want_tech = true;			// tech centre for the missile subs
+				// }
+				// The plan may have changed any of the three flags: recompute the
+				// combined gate (MIG_SQUAD sets want_tech=false, so want_air alone
+				// must carry the chain below).
+				// want_air = want_air_combat || want_transport;
+			// }
 			if (want_tech || want_air) {
 				StructType tech_type = strat_soviet ? STRUCT_SOVIET_TECH : STRUCT_ADVANCED_TECH;
 				bool has_dome = (BQuantity[STRUCT_RADAR] > 0);
@@ -7897,9 +8014,13 @@ int HouseClass::AI_Building(void)
 				// the LLM-demanded dock, a chain plant wins the HIGH tie too - otherwise
 				// it systematically loses to llmPick (TANK_RUSH->WEAP) / the war-factory
 				// priority and the chain never gets built (straight to the MCV fallback).
-				// Only while the dock phase (5) is current: before that the economy
-				// buildings must win the tie (see the chain-queue gate above).
-				if (!llmPick && LLMDemandsDock && AINavalChainActive && !AINavalChainFailed && AI_Build_Order_Phase() == 5) {
+				// Only while the dock phase (5) is current: before that the economy
+				// buildings must win the tie (see the chain-queue gate above).
+				if (!llmPick && LLMDemandsDock && AINavalChainActive && !AINavalChainFailed && AI_Build_Order_Phase() == 5) {
+				// Only while the dock phase (6) is current: before that the economy
+				// buildings (incl. the tank-spam second factory at phase 5) must win the
+				// tie (see the chain-queue gate above).
+				// if (!llmPick && LLMDemandsDock && AINavalChainActive && !AINavalChainFailed && AI_Build_Order_Phase() == 6) {
 					for (int index = 0; index < BuildChoice.Count(); index++) {
 						StructType st = BuildChoice.Ptr(index)->Structure;
 						if ((st == STRUCT_POWER || st == STRUCT_ADVANCED_POWER) && !Is_Build_Banned(st) && BuildChoice.Ptr(index)->Urgency == best) {
@@ -8028,6 +8149,17 @@ int HouseClass::AI_Unit(void)
 			}
 		}
 	}
+
+	// AIBoost economy reserve (24.12): same cash floor as AI_Infantry - unit
+	// production (tanks, MCVs, extra harvesters) must not eat the cash the ordered
+	// refinery / war factory still need. Mostly a safety net: units require a war
+	// factory, which is ordered after the refinery (the refinery hands out a free
+	// harvester, lifting the reserve). But when the refinery / factory is destroyed
+	// early, this keeps the credits for rebuilding the economy instead of flooding
+	// tanks with the leftovers.
+	// if (!IsHuman && Available_Money() <= AI_EconomyReserve()) {
+		// return(TICKS_PER_SECOND);
+	// }
 
 	if (BuildUnit != UNIT_NONE) return(TICKS_PER_SECOND);
 
@@ -8456,6 +8588,22 @@ int HouseClass::AI_Vessel(void)
 	if (IsBaseBuilding) {
 		//Added by Bast75, this was empy, result no naval units in skirmish. We want them!!!
 
+		// Radar tactic plan (one-shot, USSR): rank-1 NAVAL_PUSH prioritizes the
+		// missile submarine. The plan parser already rejects NAVAL_PUSH when the
+		// missile sub is not buildable (no Aftermath content), so the VESSEL_CA
+		// fallback below only matters for houses where both exist.
+		// if ((ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD) &&
+			// LLMStrategist_RadarPlanActive() && LLMStrategist_RadarPlanRank(RADAR_TACTIC_NAVAL_PUSH) == 1) {
+			// if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_MISSILESUB), ActLike)) {
+				// BuildVessel = VESSEL_MISSILESUB;
+				// return(TICKS_PER_SECOND);
+			// }
+			// if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_CA), ActLike)) {
+				// BuildVessel = VESSEL_CA;
+				// return(TICKS_PER_SECOND);
+			// }
+		// }
+
 		// LLM macro-strategist: CRUISER_SIEGE prioritizes the heavy siege ship.
 		if (LLMStrategist_StrategyIs(LLM_STRAT_CRUISER_SIEGE)) {
 			if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_CA), ActLike)) {
@@ -8552,6 +8700,32 @@ int HouseClass::AI_Infantry(void)
 	if (!IsHuman && (int)CurInfantry > AIMaxInfantryNr) {
 		return(TICKS_PER_SECOND);
 	}
+
+	// AIBoost economy gate (rigid build order): while the ordered buildout has
+	// no income yet (zero harvesters), barracks infantry must NOT drain the cash
+	// the refinery / war factory need. The vanilla team-reinforcement flood kept
+	// credits below the refinery cost forever - "infantry spam, then frozen, no
+	// ore" (SCMK4EA 24.12 game: credits=4, 0 buildings, refinery never queued).
+	// The gate lifts as soon as one harvester exists (income flowing) or the
+	// whole order is done; rush doctrines (3/4/5) report phase DONE and are
+	// unaffected (R0.4); houses that cannot build harvesters at all (IQ too low)
+	// keep the vanilla flood rather than freezing completely.
+	// if (!IsHuman && !IsTiberiumShort && UQuantity[UNIT_HARVESTER] == 0
+		// && IQ >= Rule.IQHarvester
+		// && AI_Build_Order_Phase() < AI_BUILD_ORDER_DONE) {
+		// return(TICKS_PER_SECOND);
+	// }
+
+	// AIBoost economy reserve (user request 24.12): while the rigid order still owes
+	// the first refinery / war factory and no harvester exists, keep that much cash in
+	// hand - infantry is produced only while the balance stays ABOVE the reserve, so
+	// the bot never drains everything into infantry and can always afford the refinery
+	// and the factory afterwards. The freeze above already stops the flood for normal
+	// houses; this floor additionally covers its escapes (houses below
+	// Rule.IQHarvester) and any future production path that drains credits early.
+	// if (!IsHuman && Available_Money() <= AI_EconomyReserve()) {
+		// return(TICKS_PER_SECOND);
+	// }
 
 	//Primary stuff:
 	if (!InfantryInProduction) {
@@ -10508,10 +10682,19 @@ int HouseClass::AI_Build_Order_Phase(void) const
 		return(AI_BUILD_ORDER_DONE);
 	}
 
-	// Soviet factions use the Tent as their barracks; Allies the real Barracks.
+	// Soviet factions use the Tent as their barracks; Allies the real Barracks.
 	bool soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
 	int powerHave = (int)BQuantity[STRUCT_POWER] + (int)BQuantity[STRUCT_ADVANCED_POWER];
-	int barrHave = soviet ? (int)BQuantity[STRUCT_TENT] : (int)BQuantity[STRUCT_BARRACKS];
+	int barrHave = soviet ? (int)BQuantity[STRUCT_TENT] : (int)BQuantity[STRUCT_BARRACKS];
+	// AIBoost fix 24.12: count BOTH infantry production building types for every
+	// faction. The old split (soviet = TENT, allies = BARRACKS) was wrong for this
+	// content: the AI_Building queue queues STRUCT_BARRACKS for every house and the
+	// Production_Begun log shows BARR being built by USSR while STRUCT_TENT was
+	// never built once in any recorded game. Counting only TENT for the Soviets
+	// froze phase 2 forever, which blocked the refinery (phase 3), the war factory
+	// (phase 4) and everything after them - "power + barracks, then infantry spam,
+	// no ore ever" (24.12 10:54 game). Same sum as the AI_Infantry producer check.
+	// int barrHave = (int)BQuantity[STRUCT_BARRACKS] + (int)BQuantity[STRUCT_TENT];
 	int refHave = (int)BQuantity[STRUCT_REFINERY];
 	int facHave = (int)BQuantity[STRUCT_WEAP];
 
@@ -10523,20 +10706,34 @@ int HouseClass::AI_Build_Order_Phase(void) const
 	if (AIRefineryLimit > 0 && refHave < 1) return(3);
 	// Phase 4: war factory (vehicle) present.
 	if (AIWarFactoryLimit > 0 && facHave < 1) return(4);
-	// Phase 5: dock, but only while the LLM actually demands one and the dock is
+	// Phase 5: dock, but only while the LLM actually demands one and the dock is
+	// Phase 5 (AIBoost tank spam, 24.12): a SECOND war factory comes right after the
+	// first - before the dock, the second refinery and the repair bay. The user wants
+	// the bot to spam tanks from the moment the factory lands, and every extra factory
+	// multiplies the tank output. The old order (dock -> refinery -> repair bay ->
+	// factory) let a low-urgency repair bay / an LLM-demanded dock stall the second
+	// factory for the whole match (SCMK4EA 24.12 game: 1 factory until the end while
+	// flame turrets and the naval power chain ate the construction yard).
+	// if (AIWarFactoryLimit > 1 && facHave < 2 && !Is_Build_Banned(STRUCT_WEAP)) return(5);
+	// Phase 6: dock, but only while the LLM actually demands one and the dock is
 	// still reachable (not banned after placement failures, expansion not given up).
 	if (AILLMNavyDecision == LLM_NAVY_USE || AILLMNavyDecision == LLM_NAVY_ONLY) {
 		StructType dockType = soviet ? STRUCT_SUB_PEN : STRUCT_SHIP_YARD;
 		if ((int)BQuantity[dockType] < 1 && !Is_Build_Banned(dockType) && !AINavalGiveUp) {
-			return(5);
+			return(5);
+			// return(6);
 		}
 	}
-	// Phase 6: second ore refinery (only when the doctrine wants more than one).
-	if (AIRefineryLimit > 1 && refHave < 2 && !Is_Build_Banned(STRUCT_REFINERY)) return(6);
-	// Phase 7: repair bay (Service Depot) - prerequisite of the second MCV.
-	if (AIRepairBayLimit > 0 && (int)BQuantity[STRUCT_REPAIR] < 1 && !Is_Build_Banned(STRUCT_REPAIR)) return(7);
-	// Phase 8: a second war factory ("ещё завод") before radar / air infrastructure.
-	if (AIWarFactoryLimit > 1 && facHave < 2 && !Is_Build_Banned(STRUCT_WEAP)) return(8);
+	// Phase 6: second ore refinery (only when the doctrine wants more than one).
+	if (AIRefineryLimit > 1 && refHave < 2 && !Is_Build_Banned(STRUCT_REFINERY)) return(6);
+	// Phase 7: repair bay (Service Depot) - prerequisite of the second MCV.
+	if (AIRepairBayLimit > 0 && (int)BQuantity[STRUCT_REPAIR] < 1 && !Is_Build_Banned(STRUCT_REPAIR)) return(7);
+	// Phase 8: a second war factory ("ещё завод") before radar / air infrastructure.
+	if (AIWarFactoryLimit > 1 && facHave < 2 && !Is_Build_Banned(STRUCT_WEAP)) return(8);
+	// Phase 7: second ore refinery (only when the doctrine wants more than one).
+	// if (AIRefineryLimit > 1 && refHave < 2 && !Is_Build_Banned(STRUCT_REFINERY)) return(7);
+	// Phase 8: repair bay (Service Depot) - prerequisite of the second MCV.
+	// if (AIRepairBayLimit > 0 && (int)BQuantity[STRUCT_REPAIR] < 1 && !Is_Build_Banned(STRUCT_REPAIR)) return(8);
 	return(AI_BUILD_ORDER_DONE);
 }
 
@@ -10550,7 +10747,8 @@ int HouseClass::AI_Build_Order_Phase(void) const
  *      - STRUCT_STORAGE / STRUCT_MSLO are economy support and never gated (a full silo stalls  *
  *        the harvesters).                                                                       *
  *      - The first war factory (or a rebuild after loss) is always allowed; a second factory   *
- *        waits for phase 8.                                                                     *
+ *        waits for phase 8.                                                                     *
+ // *        waits for phase 5 (tank spam: it comes right after the first one).                    *
  *      - Special strategy modes (3 = naval rush, 4 = air rush, 5 = infantry rush) bypass the    *
  *        whole gate; they deliberately skip parts of the order.                                 *
  *=============================================================================================*/
@@ -10568,11 +10766,14 @@ bool HouseClass::AI_BuildOrderBlocked(StructType st) const
 	int phase = AI_Build_Order_Phase();
 
 	// War factory: the first one (or a rebuild after loss) is always allowed;
-	// a second factory waits for phase 8 ("ещё завод" before radar / air).
+	// a second factory waits for phase 8 ("ещё завод" before radar / air).
+	// extra factories wait for phase 5 (tank spam: the second factory comes
+	// right after the first) and are free again once the order moved on.
 	if (st == STRUCT_WEAP) {
 		int have = (int)BQuantity[STRUCT_WEAP];
 		if (have < 1) return(false);
-		if (have < AIWarFactoryLimit) return(phase < 8);
+		if (have < AIWarFactoryLimit) return(phase < 8);
+		// if (have < AIWarFactoryLimit) return(phase < 5);
 		return(false);
 	}
 
@@ -10581,18 +10782,45 @@ bool HouseClass::AI_BuildOrderBlocked(StructType st) const
 	int stPhase;
 	switch (st) {
 		case STRUCT_BARRACKS:
-		case STRUCT_TENT:
-			stPhase = ((int)BQuantity[st] < 1) ? 2 : AI_BUILD_ORDER_DONE;
+		case STRUCT_TENT:
+			stPhase = ((int)BQuantity[st] < 1) ? 2 : AI_BUILD_ORDER_DONE;
+		// case STRUCT_TENT: {
+			// AIBoost fix 24.12: "first barracks" means ANY infantry production
+			// building. The per-type check let a house that already owns a BARRACKS
+			// also queue a TENT as its "first" barracks (and vice versa), wasting
+			// cash and delaying the refinery. Count both types, same sum as
+			// AI_Build_Order_Phase.
+			// int anyBarracks = (int)BQuantity[STRUCT_BARRACKS] + (int)BQuantity[STRUCT_TENT];
+			// stPhase = (anyBarracks < 1) ? 2 : AI_BUILD_ORDER_DONE;
 			break;
+		// }
 		case STRUCT_REFINERY:
-			stPhase = (refHave < 1) ? 3 : ((refHave < 2) ? 6 : AI_BUILD_ORDER_DONE);
+			stPhase = (refHave < 1) ? 3 : ((refHave < 2) ? 6 : AI_BUILD_ORDER_DONE);
+			// stPhase = (refHave < 1) ? 3 : ((refHave < 2) ? 7 : AI_BUILD_ORDER_DONE);
 			break;
 		case STRUCT_SUB_PEN:
 		case STRUCT_SHIP_YARD:
-			stPhase = ((int)BQuantity[st] < 1) ? 5 : AI_BUILD_ORDER_DONE;
+			stPhase = ((int)BQuantity[st] < 1) ? 5 : AI_BUILD_ORDER_DONE;
+			// stPhase = ((int)BQuantity[st] < 1) ? 6 : AI_BUILD_ORDER_DONE;
 			break;
 		case STRUCT_REPAIR:
-			stPhase = ((int)BQuantity[STRUCT_REPAIR] < 1) ? 7 : AI_BUILD_ORDER_DONE;
+			stPhase = ((int)BQuantity[STRUCT_REPAIR] < 1) ? 7 : AI_BUILD_ORDER_DONE;
+			// stPhase = ((int)BQuantity[STRUCT_REPAIR] < 1) ? 8 : AI_BUILD_ORDER_DONE;
+			// break;
+		// case STRUCT_PILLBOX:
+		// case STRUCT_CAMOPILLBOX:
+		// case STRUCT_FLAME_TURRET:
+		// case STRUCT_TURRET:
+		// case STRUCT_TESLA:
+		// case STRUCT_SAM:
+		// case STRUCT_AAGUN:
+			// AIBoost early-game defense trigger: proactive base defense is
+			// DEFERRED until the first ore refinery is up (phase 4). Ungated it
+			// drained the opening cash on pillboxes / flame turrets ("spent it
+			// all, nothing left for ore") and fed the build->sell->rebuild loop
+			// (AI_Raise_Money sells defenses, the chain re-queued them). Rush
+			// doctrines (3/4/5) bypass this gate entirely (early return above).
+			// stPhase = 4;
 			break;
 		default:
 			// Radar, tech, air pads, kennel, superweapons, walls, ...
@@ -10602,6 +10830,58 @@ bool HouseClass::AI_BuildOrderBlocked(StructType st) const
 
 	return(phase < stPhase);
 }
+
+// /***********************************************************************************************
+ // * HouseClass::AI_EconomyReserve -- Cash floor for the rigid early build order.                 *
+ // *                                                                                             *
+ // *    While the ordered buildout still owes its first ore refinery / first war factory and the  *
+ // *    house has no harvester (no income yet), the computer must keep this much cash in hand:    *
+ // *    production that would drop the balance to/below the reserve is blocked, so infantry /     *
+ // *    unit floods can never again drain the opening credits below the refinery + factory costs  *
+ // *    ("spent it all on E1s, no ore" - 24.12 games). The reserve lifts automatically once:      *
+ // *      - a harvester exists (the refinery hands out a free harvester on completion, so income  *
+ // *        starts the moment the first refinery finishes),                                       *
+ // *      - the ordered buildout is done,                                                          *
+ // *      - a rush doctrine (3/4/5) owns the order,                                                *
+ // *      - IsTiberiumShort blocks the refinery queue anyway (a reserve for a building that can   *
+ // *        never be queued would only freeze production with nothing to save for).               *
+ // *=============================================================================================*/
+// int HouseClass::AI_EconomyReserve(void) const
+// {
+	// Human players manage their own economy.
+	// if (IsHuman) return(0);
+
+	// Deliberate rush doctrines own their own order (AI_Build_Order_Phase reports
+	// DONE for them anyway; keep the guard explicit).
+	// if (AIPersonalStrategyMode == 3 || AIPersonalStrategyMode == 4 || AIPersonalStrategyMode == 5) {
+		// return(0);
+	// }
+
+	// Income exists (harvester mining or en route) - nothing to save for.
+	// if (UQuantity[UNIT_HARVESTER] > 0) return(0);
+
+	// Ordered buildout complete - the economy is self-sustaining by now.
+	// if (AI_Build_Order_Phase() >= AI_BUILD_ORDER_DONE) return(0);
+
+	// IsTiberiumShort blocks the refinery queue itself (see AI_Building); do not
+	// hoard cash for a building that can never be queued.
+	// if (IsTiberiumShort) return(0);
+
+	// int reserve = 0;
+
+	// First ore refinery (phase 3) - only when the doctrine actually wants one.
+	// if (AIRefineryLimit > 0 && (int)BQuantity[STRUCT_REFINERY] < 1) {
+		// reserve += BuildingTypeClass::As_Reference(STRUCT_REFINERY).Cost_Of();
+	// }
+
+	// First war factory (phase 4) - the user explicitly asked to keep enough cash
+	// for the factory as well (the reserve must cover both refinery and factory).
+	// if (AIWarFactoryLimit > 0 && (int)BQuantity[STRUCT_WEAP] < 1) {
+		// reserve += BuildingTypeClass::As_Reference(STRUCT_WEAP).Cost_Of();
+	// }
+
+	// return(reserve);
+// }
 
 
 /***********************************************************************************************
@@ -10840,12 +11120,18 @@ void HouseClass::AI_Naval_Expansion(StructType dockType)
 	}
 
 	// The chain (and its timeout) only runs while the rigid build order has reached the
-	// dock phase (5): power / barracks / refinery / factory must be complete first, so
-	// the economy is established and the chain plants cannot starve the refinery. Before
-	// phase 5 the basic buildings win the queue; the dock-spot scan above still keeps
-	// AINavalDockAccessible fresh so an already-accessible dock is built as soon as the
-	// order reaches it (no chain needed).
-	if (AI_Build_Order_Phase() != 5) {
+	// dock phase (5): power / barracks / refinery / factory must be complete first, so
+	// the economy is established and the chain plants cannot starve the refinery. Before
+	// phase 5 the basic buildings win the queue; the dock-spot scan above still keeps
+	// AINavalDockAccessible fresh so an already-accessible dock is built as soon as the
+	// order reaches it (no chain needed).
+	if (AI_Build_Order_Phase() != 5) {
+	// dock phase (6): power / barracks / refinery / factory (incl. the tank-spam second
+	// factory at phase 5) must be complete first, so the economy is established and the
+	// chain plants cannot starve the refinery. Before phase 6 the basic buildings win the
+	// queue; the dock-spot scan above still keeps AINavalDockAccessible fresh so an
+	// already-accessible dock is built as soon as the order reaches it (no chain needed).
+	// if (AI_Build_Order_Phase() != 6) {
 		return;
 	}
 

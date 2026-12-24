@@ -67,6 +67,17 @@ static volatile LONG	g_LastSnapshotFrame = -1000000;
 static volatile LONG	g_LastOrderFrame[HOUSE_COUNT];
 static volatile LONG	g_ActiveHouseId = -1;
 static volatile LONG	g_DirectivePublishedMs = 0;
+
+// One-shot radar tactic plan (USSR). Asked once per house per match when the
+// radar goes up; the worker thread publishes a ranked 3-tactic plan that is
+// never refreshed. The plan only steers build/production priorities.
+// static volatile LONG	g_RadarPlanAskedMask = 0;            // bit per house: evaluated (started or skipped)
+// static volatile LONG	g_RadarPlanBusy = 0;                // a plan worker thread is in flight
+// static volatile LONG	g_RadarPlanActive = 0;              // ranked plan published
+// static volatile LONG	g_RadarPlanMatchId = 0;             // match id the plan belongs to
+// static volatile LONG	g_RadarPlanHouseId = -1;            // house the plan was requested for
+// static volatile LONG	g_RadarPlanRanks[4] = {0, 0, 0, 0}; // [1..3] -> RadarTacticCode
+// static HANDLE			g_RadarPlanThread = NULL;          // joined at shutdown
 // Per-house time (ms) before the next Tanya drop may begin loading again.
 static DWORD			g_TanyaDropReadyMs[HOUSE_COUNT] = {0};
 
@@ -807,6 +818,11 @@ static bool StratGetEnemyZoomCenter(HouseClass* enemy, int& wx, int& wy)
 struct StratEnemyStats {
 	int tanks;
 	int aa;
+	// int aa;                  // mobile + static AA aggregate (SAM/AAGUN + rocket soldiers)
+	// int aa_sites;            // SAM site + AA gun buildings only
+	// int tesla_count;
+	// int flame_turret_count;
+	// int rocket_infantry_count; // rocket soldiers (mobile AA infantry)
 	int ground_turrets;
 	int dogs_near_base;
 	int harvesters_total;
@@ -889,6 +905,10 @@ static void StratComputeEnemyStats(HouseClass* me, HouseClass* enemy, StratEnemy
 {
 	st.tanks = 0;
 	st.aa = 0;
+	// st.aa_sites = 0;
+	// st.tesla_count = 0;
+	// st.flame_turret_count = 0;
+	// st.rocket_infantry_count = 0;
 	st.ground_turrets = 0;
 	st.dogs_near_base = 0;
 	st.harvesters_total = 0;
@@ -911,7 +931,10 @@ static void StratComputeEnemyStats(HouseClass* me, HouseClass* enemy, StratEnemy
 			}
 		} else if (type == STRUCT_SAM || type == STRUCT_AAGUN) {
 			st.aa++;
+			// st.aa_sites++;
 		}
+		// if (type == STRUCT_TESLA) st.tesla_count++;
+		// if (type == STRUCT_FLAME_TURRET) st.flame_turret_count++;
 		if (type == STRUCT_TESLA || type == STRUCT_TURRET || type == STRUCT_FLAME_TURRET ||
 			type == STRUCT_PILLBOX || type == STRUCT_CAMOPILLBOX) {
 			st.ground_turrets++;
@@ -942,6 +965,10 @@ static void StratComputeEnemyStats(HouseClass* me, HouseClass* enemy, StratEnemy
 		InfantryClass* inf = Infantry.Ptr(i);
 		if (!StratObjectAlive(inf) || StratHouseOf(inf) != enemy) continue;
 		if (inf->Class->Type == INFANTRY_E3) st.aa++;
+		// if (inf->Class->Type == INFANTRY_E3) {
+			// st.aa++;
+			// st.rocket_infantry_count++;
+		// }
 	}
 
 	// Dogs near our base.
@@ -1006,6 +1033,17 @@ static std::string StratBuildStateJson(HouseClass* my, HouseClass* enemy, const 
 		}
 	}
 
+	// Radar-plan availability flags (SPEC 4.3). Computed HERE on the game
+	// thread: the radar-plan worker must never touch live game state.
+	// bool canBuildTanya = my->Can_Build(&InfantryTypeClass::As_Reference(INFANTRY_TANYA), my->ActLike);
+	// bool canBuildMig = my->Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_MIG), my->ActLike);
+	// bool canBuildMissileSub = my->Can_Build(&VesselTypeClass::As_Reference(VESSEL_MISSILESUB), my->ActLike);
+	// bool canBuildCruiser = my->Can_Build(&VesselTypeClass::As_Reference(VESSEL_CA), my->ActLike);
+	// const char* navyDecisionName = "unknown";
+	// if (my->AILLMNavyDecision == LLM_NAVY_USE) navyDecisionName = "use_navy";
+	// else if (my->AILLMNavyDecision == LLM_NAVY_ONLY) navyDecisionName = "only_navy";
+	// else if (my->AILLMNavyDecision == LLM_NAVY_GROUND) navyDecisionName = "ground_only";
+
 	std::string s;
 	s.reserve(1024);
 	s += "{";
@@ -1024,6 +1062,14 @@ static std::string StratBuildStateJson(HouseClass* my, HouseClass* enemy, const 
 	StratJsonBool(s, "has_chronosphere", hasChrono, true);
 	StratJsonBool(s, "chronosphere_ready", chronoReady, true);
 	StratJsonBool(s, "tanya_or_eng_ready", tanyaOrEngReady, false);
+	// StratJsonBool(s, "tanya_or_eng_ready", tanyaOrEngReady, true);
+	// StratJsonBool(s, "can_build_tanya", canBuildTanya, true);
+	// StratJsonBool(s, "can_build_mig", canBuildMig, true);
+	// StratJsonBool(s, "can_build_missile_sub", canBuildMissileSub, true);
+	// StratJsonBool(s, "can_build_cruiser", canBuildCruiser, true);
+	// s += "\"navy_decision\":\"";
+	// s += navyDecisionName;
+	// s += "\"";
 	s += "},";
 	s += "\"enemy_state\":{";
 	StratJsonInt(s, "credits_cash", (enemy != NULL) ? (long)enemy->Credits : 0L, true);
@@ -1034,6 +1080,10 @@ static std::string StratBuildStateJson(HouseClass* my, HouseClass* enemy, const 
 	StratJsonInt(s, "conyard_hp_pct", (long)st.conyard_hp_pct, true);
 	StratJsonInt(s, "tanks", (long)st.tanks, true);
 	StratJsonInt(s, "aa_units_and_turrets", (long)st.aa, true);
+	// StratJsonInt(s, "aa_sites", (long)st.aa_sites, true);
+	// StratJsonInt(s, "tesla_count", (long)st.tesla_count, true);
+	// StratJsonInt(s, "flame_turret_count", (long)st.flame_turret_count, true);
+	// StratJsonInt(s, "rocket_infantry_count", (long)st.rocket_infantry_count, true);
 	StratJsonInt(s, "ground_turrets", (long)st.ground_turrets, true);
 	StratJsonInt(s, "dogs_near_base", (long)st.dogs_near_base, true);
 	StratJsonInt(s, "harvesters_total", (long)st.harvesters_total, true);
@@ -1508,6 +1558,446 @@ static void StratEnsureWorker(void)
 }
 
 //============================================================================
+// One-shot radar tactic plan (Phase 1: USSR only)
+//
+// Trigger: HouseClass::AI calls LLMStrategist_RequestRadarTacticPlan while
+// BQuantity[STRUCT_RADAR] >= 1. The game thread snapshots the map + state,
+// a dedicated worker thread (NOT the periodic strategist mailbox) asks the
+// LLM to rank TANYA_DROP / MIG_SQUAD / NAVAL_PUSH, validates the answer and
+// publishes the ranked plan once per house per match. The plan never
+// refreshes; it only steers construction/production priorities (build gates),
+// while the periodic directive keeps steering army orders.
+//============================================================================
+
+// struct StratRadarPlanRequest {
+	// uint64_t match_id;
+	// int house_id;
+	// std::vector<uint8_t> rgb_512x256;
+	// std::string state_json;
+	// Availability captured on the game thread at request time (inside the
+	// state JSON): the worker thread must NEVER touch live game state.
+	// bool can_build_tanya;
+	// bool can_build_mig;
+	// bool can_build_missile_sub;
+	// bool can_build_cruiser;
+	// int navy_decision; // LLM_NAVY_*
+	// bool send_image;
+	// std::string endpoint;
+	// std::string model;
+	// std::string api_key;
+	// int timeout_ms;
+	// StratRadarPlanRequest()
+		// : match_id(0), house_id(-1), can_build_tanya(false), can_build_mig(false),
+		  // can_build_missile_sub(false), can_build_cruiser(false), navy_decision(-1),
+		  // send_image(false), timeout_ms(60000) {}
+// };
+
+// static const char* StratRadarPlanTacticName(int code)
+// {
+	// if (code == RADAR_TACTIC_TANYA_DROP) return "TANYA_DROP";
+	// if (code == RADAR_TACTIC_MIG_SQUAD) return "MIG_SQUAD";
+	// if (code == RADAR_TACTIC_NAVAL_PUSH) return "NAVAL_PUSH";
+	// return "NONE";
+// }
+
+// static int StratRadarPlanTacticCode(const std::string& name)
+// {
+	// if (name == "TANYA_DROP") return RADAR_TACTIC_TANYA_DROP;
+	// if (name == "MIG_SQUAD") return RADAR_TACTIC_MIG_SQUAD;
+	// if (name == "NAVAL_PUSH") return RADAR_TACTIC_NAVAL_PUSH;
+	// return RADAR_TACTIC_NONE;
+// }
+
+// static const char* StratRadarPlanSystemPrompt(void)
+// {
+	// return "You are the tactical planner of a Soviet Red Alert AI commander. The radar just went up and the late-game support strategy is decided ONCE for the whole match. Rank the three available support tactics for THIS game.\n"
+	// "\n"
+	// "Respond with ONLY this JSON object, no markdown, no explanations:\n"
+	// "{\"plan\":[{\"tactic\":\"TANYA_DROP\",\"priority\":1},{\"tactic\":\"MIG_SQUAD\",\"priority\":2},{\"tactic\":\"NAVAL_PUSH\",\"priority\":3}]}\n"
+	// "\n"
+	// "Tactics and prerequisites:\n"
+	// "1. TANYA_DROP - fast Tanya drop by Chinook. Needs helipad + tech centre + Chinook + Tanya. Judge the enemy anti-air near your base from the right zoom panel and enemy_state: aa_units_and_turrets, aa_sites, rocket_infantry_count, ground_turrets, tesla_count, flame_turret_count, dogs_near_base. Chinooks are fragile: heavy AA, many rocket soldiers or dogs around the base => rank it LAST.\n"
+	// "2. MIG_SQUAD - strike wing of at least 6 MiGs from an airstrip, no tech centre needed. Fast and reliable; the safe default for Soviet commanders.\n"
+	// "3. NAVAL_PUSH - naval push with missile submarines. Needs tech centre + sub pen + water access. Check can_build_missile_sub and navy_decision in the state JSON: when can_build_missile_sub is false the tactic can never be executed - rank it LAST (the engine removes it automatically); when navy_decision is \"ground_only\" prefer ground tactics first.\n"
+	// "\n"
+	// "Rules:\n"
+	// "- priority 1 = execute first, 3 = execute last. List every tactic exactly once.\n"
+	// "- Map image: left panel = whole map (water fraction, ore spread), right panel = zoom on the enemy base.\n"
+	// "- Consider enemy_state.tanks and harvesters_total (economic warfare) and the \"faction\" field.\n"
+	// "- Never invent tactics outside the three above.";
+// }
+
+// Parses + validates the plan JSON (worker thread, string-only). Returns
+// false when no usable entry was found. Unavailable tactics (NAVAL_PUSH
+// without a buildable missile sub) are rejected with a WARN, duplicates and
+// unknown names are dropped, missing tactics are filled with the Soviet
+// baseline (MIG_SQUAD first), and the surviving ranks are renumbered 1..N
+// without gaps.
+// static bool StratParseRadarPlan(const std::string& content, const StratRadarPlanRequest* req, int ranks[4])
+// {
+	// size_t pos = content.find("\"plan\"");
+	// if (pos == std::string::npos) return false;
+	// pos = content.find('[', pos);
+	// if (pos == std::string::npos) return false;
+	// size_t arrEnd = content.find(']', pos);
+
+	// bool picked[4] = {false, false, false, false};
+	// int prioOf[4] = {0, 0, 0, 0}; // 99 = present but unranked
+	// int foundCount = 0;
+
+	// size_t scan = pos;
+	// for (;;) {
+		// size_t objStart = content.find('{', scan);
+		// if (objStart == std::string::npos) break;
+		// if (arrEnd != std::string::npos && objStart > arrEnd) break;
+		// size_t objEnd = content.find('}', objStart);
+		// if (objEnd == std::string::npos) break;
+		// scan = objEnd + 1;
+
+		// std::string entry = content.substr(objStart, objEnd - objStart + 1);
+
+		// size_t tpos = entry.find("\"tactic\"");
+		// if (tpos == std::string::npos) continue;
+		// tpos = entry.find(':', tpos);
+		// if (tpos == std::string::npos) continue;
+		// size_t q1 = entry.find('"', tpos);
+		// if (q1 == std::string::npos) continue;
+		// size_t q2 = entry.find('"', q1 + 1);
+		// if (q2 == std::string::npos) continue;
+		// int code = StratRadarPlanTacticCode(entry.substr(q1 + 1, q2 - q1 - 1));
+		// if (code == RADAR_TACTIC_NONE) {
+			// StratLogWarn("radar plan parse: unknown tactic entry dropped: %.40s", entry.c_str());
+			// continue;
+		// }
+
+		// int prio = 0;
+		// size_t ppos = entry.find("\"priority\"");
+		// if (ppos != std::string::npos) {
+			// ppos = entry.find(':', ppos);
+			// if (ppos != std::string::npos) prio = atoi(entry.c_str() + ppos + 1);
+		// }
+
+		// Availability demerit: the missile sub needs Aftermath content; without
+		// it NAVAL_PUSH can never be executed and is forbidden (SPEC R2/R5).
+		// if (code == RADAR_TACTIC_NAVAL_PUSH && !req->can_build_missile_sub) {
+			// StratLogWarn("radar plan parse: NAVAL_PUSH rejected - missile submarine NOT buildable (no Aftermath units?)");
+			// continue;
+		// }
+		// if (picked[code]) {
+			// StratLogWarn("radar plan parse: duplicate %s entry dropped", StratRadarPlanTacticName(code));
+			// continue;
+		// }
+
+		// picked[code] = true;
+		// prioOf[code] = (prio >= 1 && prio <= 3) ? prio : 99;
+		// foundCount++;
+	// }
+
+	// if (foundCount == 0) return false;
+
+	// Fill missing tactics with the Soviet baseline order (MIG_SQUAD is the
+	// safe default; NAVAL_PUSH only when actually available).
+	// static const int baseline[3] = { RADAR_TACTIC_MIG_SQUAD, RADAR_TACTIC_TANYA_DROP, RADAR_TACTIC_NAVAL_PUSH };
+	// for (int i = 0; i < 3; i++) {
+		// int code = baseline[i];
+		// if (code == RADAR_TACTIC_NAVAL_PUSH && !req->can_build_missile_sub) continue;
+		// if (!picked[code]) {
+			// picked[code] = true;
+			// prioOf[code] = 99;
+			// foundCount++;
+			// StratLogInfo("radar plan parse: %s missing from the answer, filled with the default rank", StratRadarPlanTacticName(code));
+		// }
+	// }
+
+	// Renumber: explicit priorities 1..3 first (ties keep the enum order),
+	// unranked (99) tactics last. Ranks end up as 1..N without gaps.
+	// int order[3];
+	// int n = 0;
+	// for (int slot = 1; slot <= 3 && n < 3; slot++) {
+		// for (int code = RADAR_TACTIC_TANYA_DROP; code <= RADAR_TACTIC_NAVAL_PUSH; code++) {
+			// if (picked[code] && prioOf[code] == slot && n < 3) order[n++] = code;
+		// }
+	// }
+	// for (int code = RADAR_TACTIC_TANYA_DROP; code <= RADAR_TACTIC_NAVAL_PUSH; code++) {
+		// if (picked[code] && prioOf[code] == 99 && n < 3) order[n++] = code;
+	// }
+
+	// ranks[1] = (n >= 1) ? order[0] : RADAR_TACTIC_NONE;
+	// ranks[2] = (n >= 2) ? order[1] : RADAR_TACTIC_NONE;
+	// ranks[3] = (n >= 3) ? order[2] : RADAR_TACTIC_NONE;
+	// return true;
+// }
+
+// static unsigned __stdcall StratRadarPlanThreadProc(void* param)
+// {
+	// StratRadarPlanRequest* req = (StratRadarPlanRequest*)param;
+
+	// LONG curMatch = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	// if ((LONG)(uint32_t)(req->match_id & 0xFFFFFFFFULL) != curMatch) {
+		// StratLogInfo("radar plan worker: stale request (match %u vs current %ld) dropped",
+			// (unsigned)(uint32_t)req->match_id, (long)curMatch);
+		// delete req;
+		// InterlockedExchange(&g_RadarPlanBusy, 0);
+		// return 0;
+	// }
+
+	// StratLogInfo("radar plan worker: START house=%d (rgb %zu bytes, state %zu chars)",
+		// req->house_id, req->rgb_512x256.size(), req->state_json.size());
+
+	// PNG encode (stb, in-memory).
+	// std::vector<unsigned char> png;
+	// if (!StratEncodePng(req->rgb_512x256, 512, 256, png)) {
+		// StratLogWarn("radar plan worker: PNG encode FAILED, plan abandoned (default build chain stays in effect)");
+		// delete req;
+		// InterlockedExchange(&g_RadarPlanBusy, 0);
+		// return 0;
+	// }
+
+	// std::string userText;
+	// userText.reserve(req->state_json.size() + 128);
+	// userText += "Current game state JSON:\n";
+	// userText += req->state_json;
+	// userText += "\nRespond with the plan JSON object only.";
+
+	// bool image_sent = (req->send_image && !png.empty());
+	// std::string body = LLMStrategy_BuildChatBody(req->model, StratRadarPlanSystemPrompt(), userText, png, image_sent);
+
+	// Up to 3 attempts, 5 s apart. The game thread never waits: this runs on
+	// the worker thread, and Sleep() here is fine (g_WorkerShutdown aborts).
+	// std::string response;
+	// std::string error;
+	// std::string content;
+	// bool have_content = false;
+	// bool http_ok = false;
+	// DWORD elapsed = 0;
+	// for (int attempt = 1; attempt <= 3; attempt++) {
+		// if (g_WorkerShutdown) break;
+		// Match may have changed between attempts: never serve an old match.
+		// curMatch = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+		// if ((LONG)(uint32_t)(req->match_id & 0xFFFFFFFFULL) != curMatch) {
+			// StratLogInfo("radar plan worker: match changed during retry, request dropped");
+			// break;
+		// }
+		// DWORD started = GetTickCount();
+		// http_ok = LLMStrategy_HttpPost(req->endpoint, req->api_key, body, req->timeout_ms, response, error);
+		// elapsed = GetTickCount() - started;
+		// if (http_ok) {
+			// have_content = LLMStrategy_ExtractAssistantContent(response, content);
+			// if (have_content) break;
+			// StratLogWarn("radar plan worker: attempt %d - content extraction failed (%lu bytes response)",
+				// attempt, (unsigned long)response.size());
+		// } else {
+			// StratLogWarn("radar plan worker: attempt %d - HTTP failed after %lu ms: %s",
+				// attempt, (unsigned long)elapsed, error.c_str());
+		// }
+		// if (attempt < 3 && !g_WorkerShutdown) Sleep(5000);
+	// }
+
+	// if (!http_ok || !have_content) {
+		// StratLogWarn("radar plan worker: house %d plan request GAVE UP (3 attempts) - default build chain stays in effect",
+			// req->house_id);
+		// if (Rule.AILLMDebug) {
+			// char buf[512];
+			// std::string log = "=== LLM radar tactic plan request (one-shot) ===\n";
+			// sprintf_s(buf, "house: %d, match: %llu\n", req->house_id,
+				// (unsigned long long)(req->match_id & 0xFFFFFFFFULL));
+			// log += buf;
+			// log += "state_json:\n" + req->state_json;
+			// log += "\navailability: can_build_tanya=";
+			// log += req->can_build_tanya ? "true" : "false";
+			// log += ", can_build_mig=";
+			// log += req->can_build_mig ? "true" : "false";
+			// log += ", can_build_missile_sub=";
+			// log += req->can_build_missile_sub ? "true" : "false";
+			// log += ", can_build_cruiser=";
+			// log += req->can_build_cruiser ? "true" : "false";
+			// log += "\nhttp_ok: no\nresult: GAVE UP (default build chain stays in effect)\n";
+			// LLMStrategy_Log(log.c_str());
+		// }
+		// delete req;
+		// InterlockedExchange(&g_RadarPlanBusy, 0);
+		// return 0;
+	// }
+
+	// Debug log: full assistant answer (same file/format as useNavy).
+	// if (Rule.AILLMDebug) {
+		// char buf[512];
+		// std::string log = "=== LLM radar tactic plan response ===\n";
+		// sprintf_s(buf, "house: %d, match: %llu, image_sent: %s, http_ms: %lu\n",
+			// req->house_id, (unsigned long long)(req->match_id & 0xFFFFFFFFULL),
+			// image_sent ? "yes" : "no", (unsigned long)elapsed);
+		// log += buf;
+		// log += "assistant content:\n" + content + "\n";
+		// LLMStrategy_Log(log.c_str());
+	// }
+
+	// int ranks[4] = {0, 0, 0, 0};
+	// if (!StratParseRadarPlan(content, req, ranks)) {
+		// StratLogWarn("radar plan worker: house %d plan JSON parse/validate FAILED - default build chain stays in effect, content: %.200s",
+			// req->house_id, content.c_str());
+		// delete req;
+		// InterlockedExchange(&g_RadarPlanBusy, 0);
+		// return 0;
+	// }
+
+	// Match may have changed during the last HTTP call: never publish a plan
+	// from an old match into a new scenario.
+	// curMatch = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	// if ((LONG)(uint32_t)(req->match_id & 0xFFFFFFFFULL) != curMatch) {
+		// StratLogInfo("radar plan worker: plan discarded, match changed during request");
+		// delete req;
+		// InterlockedExchange(&g_RadarPlanBusy, 0);
+		// return 0;
+	// }
+
+	// Publish: ranks first, match id second, active flag LAST - readers check
+	// active first, so they can never observe a half-published plan.
+	// InterlockedExchange(&g_RadarPlanRanks[3], ranks[3]);
+	// InterlockedExchange(&g_RadarPlanRanks[2], ranks[2]);
+	// InterlockedExchange(&g_RadarPlanRanks[1], ranks[1]);
+	// InterlockedExchange(&g_RadarPlanHouseId, req->house_id);
+	// InterlockedExchange(&g_RadarPlanMatchId, (LONG)(uint32_t)(req->match_id & 0xFFFFFFFFULL));
+	// InterlockedExchange(&g_RadarPlanActive, 1);
+
+	// StratLogInfo("radar plan worker: house %d PLAN PUBLISHED match=%u 1st=%s 2nd=%s 3rd=%s",
+		// req->house_id, (unsigned)(uint32_t)req->match_id,
+		// StratRadarPlanTacticName(ranks[1]), StratRadarPlanTacticName(ranks[2]),
+		// StratRadarPlanTacticName(ranks[3]));
+	// if (Rule.AILLMDebug) {
+		// std::string log = "radar tactic plan published: 1st=";
+		// log += StratRadarPlanTacticName(ranks[1]);
+		// log += " 2nd=";
+		// log += StratRadarPlanTacticName(ranks[2]);
+		// log += " 3rd=";
+		// log += StratRadarPlanTacticName(ranks[3]);
+		// log += "\n";
+		// LLMStrategy_Log(log.c_str());
+	// }
+
+	// delete req;
+	// InterlockedExchange(&g_RadarPlanBusy, 0);
+	// return 0;
+// }
+
+// bool LLMStrategist_RequestRadarTacticPlan(HouseClass* house)
+// {
+	// if (house == NULL || house->IsHuman) return false;
+	// if (!Rule.AIUseLLM) return false;
+
+	// int hid = (int)house->ID;
+	// if (hid < 0 || hid >= 31) return false; // mask bit space
+
+	// One-shot per house per match: already evaluated (started or skipped).
+	// LONG mask = InterlockedCompareExchange(&g_RadarPlanAskedMask, 0, 0);
+	// if (mask & (1L << hid)) return false;
+	// Mark as evaluated immediately so concurrent ticks cannot double-spawn.
+	// InterlockedOr(&g_RadarPlanAskedMask, 1L << hid);
+
+	// Soviet factions only (phase 1). Allies: skip, documented phase 2.
+	// bool soviet = (house->ActLike == HOUSE_USSR || house->ActLike == HOUSE_UKRAINE || house->ActLike == HOUSE_BAD);
+	// if (!soviet) {
+		// StratLogInfo("radar tactic plan: house %d skipped: allies, phase 2 (not implemented)", hid);
+		// return false;
+	// }
+
+	// Rush doctrines (3 = naval, 4 = air, 5 = infantry) own their build order:
+	// the plan must not interfere with them (SPEC R0.4 regression guard).
+	// if (house->AIPersonalStrategyMode == 3 || house->AIPersonalStrategyMode == 4 ||
+		// house->AIPersonalStrategyMode == 5) {
+		// StratLogInfo("radar tactic plan: house %d skipped: rush doctrine (AIPersonalStrategyMode=%d) owns its order",
+			// hid, house->AIPersonalStrategyMode);
+		// return false;
+	// }
+
+	// Only one plan in flight / published per match.
+	// if (InterlockedCompareExchange(&g_RadarPlanBusy, 1, 0) != 0) {
+		// Another house's plan is still in flight: un-mark so this house can
+		// retry on a later tick.
+		// InterlockedAnd(&g_RadarPlanAskedMask, ~(1L << hid));
+		// return false;
+	// }
+
+	// StratRadarPlanRequest* req = new StratRadarPlanRequest();
+
+	// Snapshot on the game thread (reads live game state; the worker must not).
+	// GameSnapshot snap;
+	// if (!StratBuildSnapshot(house, snap)) {
+		// delete req;
+		// InterlockedExchange(&g_RadarPlanBusy, 0);
+		// InterlockedAnd(&g_RadarPlanAskedMask, ~(1L << hid));
+		// return false;
+	// }
+
+	// req->match_id = snap.match_id;
+	// req->house_id = hid;
+	// req->rgb_512x256.swap(snap.rgb_512x256);
+	// req->state_json.swap(snap.state_json);
+
+	// Availability captured NOW (same values the state JSON reports).
+	// req->can_build_tanya = house->Can_Build(&InfantryTypeClass::As_Reference(INFANTRY_TANYA), house->ActLike);
+	// req->can_build_mig = house->Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_MIG), house->ActLike);
+	// req->can_build_missile_sub = house->Can_Build(&VesselTypeClass::As_Reference(VESSEL_MISSILESUB), house->ActLike);
+	// req->can_build_cruiser = house->Can_Build(&VesselTypeClass::As_Reference(VESSEL_CA), house->ActLike);
+	// req->navy_decision = (int)house->AILLMNavyDecision;
+	// req->send_image = Rule.AILLMSendMapImage;
+	// req->endpoint = (Rule.AILLMEndpoint[0] != 0) ? Rule.AILLMEndpoint : "http://localhost:1234/v1/chat/completions";
+	// req->model = (Rule.AILLMModel[0] != 0) ? Rule.AILLMModel : "local-model";
+	// req->api_key = (Rule.AILLMApiKey[0] != 0) ? Rule.AILLMApiKey : "lm-studio";
+	// req->timeout_ms = (Rule.AILLMTimeoutMs > 0) ? Rule.AILLMTimeoutMs : 60000;
+
+	// StratLogInfo("radar tactic plan: house %d REQUESTING one-shot plan (radar up; navy_decision=%d tanya=%d mig=%d missile_sub=%d cruiser=%d)",
+		// hid, req->navy_decision, req->can_build_tanya ? 1 : 0, req->can_build_mig ? 1 : 0,
+		// req->can_build_missile_sub ? 1 : 0, req->can_build_cruiser ? 1 : 0);
+	// if (Rule.AILLMDebug) {
+		// char buf[512];
+		// std::string log = "=== LLM radar tactic plan request (one-shot) ===\n";
+		// sprintf_s(buf, "house: %d, match: %llu\n", hid,
+			// (unsigned long long)(req->match_id & 0xFFFFFFFFULL));
+		// log += buf;
+		// log += "state_json:\n" + req->state_json;
+		// log += "\n";
+		// LLMStrategy_Log(log.c_str());
+	// }
+
+	// unsigned thread_id = 0;
+	// uintptr_t h = _beginthreadex(NULL, 0, StratRadarPlanThreadProc, req, 0, &thread_id);
+	// if (h == 0) {
+		// delete req;
+		// InterlockedExchange(&g_RadarPlanBusy, 0);
+		// InterlockedAnd(&g_RadarPlanAskedMask, ~(1L << hid)); // allow a retry
+		// StratLogWarn("radar tactic plan: house %d worker thread creation FAILED (will retry)", hid);
+		// return false;
+	// }
+	// g_RadarPlanThread = (HANDLE)h;
+	// StratLogInfo("radar tactic plan: house %d worker thread created (id=%u)", hid, thread_id);
+	// return true;
+// }
+
+// bool LLMStrategist_RadarPlanRequested(HouseClass* house)
+// {
+	// if (house == NULL) return false;
+	// int hid = (int)house->ID;
+	// if (hid < 0 || hid >= 31) return false;
+	// LONG mask = InterlockedCompareExchange(&g_RadarPlanAskedMask, 0, 0);
+	// return ((mask & (1L << hid)) != 0);
+// }
+
+// bool LLMStrategist_RadarPlanActive(void)
+// {
+	// if (InterlockedCompareExchange(&g_RadarPlanActive, 0, 0) == 0) return false;
+	// LONG cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	// LONG plan = InterlockedCompareExchange(&g_RadarPlanMatchId, 0, 0);
+	// return (plan == cur);
+// }
+
+// int LLMStrategist_RadarPlanRank(int tactic_code)
+// {
+	// if (!LLMStrategist_RadarPlanActive()) return 0;
+	// if (tactic_code < RADAR_TACTIC_TANYA_DROP || tactic_code > RADAR_TACTIC_NAVAL_PUSH) return 0;
+	// return (int)InterlockedCompareExchange(&g_RadarPlanRanks[tactic_code], 0, 0);
+// }
+
+//============================================================================
 // Lifecycle / hot-path queries
 //============================================================================
 
@@ -1524,6 +2014,16 @@ void LLMStrategist_NewMatch(void)
 	InterlockedExchange(&g_LastSnapshotFrame, -1000000);
 	InterlockedExchange(&g_ActiveHouseId, -1);
 	InterlockedExchange(&g_DirectivePublishedMs, 0);
+	// Radar tactic plan: full reset (asked mask, published plan). g_RadarPlanBusy
+	// is NOT touched: an in-flight worker from the previous match clears itself
+	// (its match-id guard drops the stale result).
+	// InterlockedExchange(&g_RadarPlanAskedMask, 0);
+	// InterlockedExchange(&g_RadarPlanActive, 0);
+	// InterlockedExchange(&g_RadarPlanMatchId, 0);
+	// InterlockedExchange(&g_RadarPlanHouseId, -1);
+	// for (int i = 0; i < 4; i++) {
+		// InterlockedExchange(&g_RadarPlanRanks[i], 0);
+	// }
 	for (int i = 0; i < (int)HOUSE_COUNT; i++) {
 		InterlockedExchange(&g_LastOrderFrame[i], -1000000);
 		g_TanyaDropReadyMs[i] = 0;
@@ -1555,6 +2055,14 @@ void LLMStrategist_Shutdown(void)
 		CloseHandle(g_WorkerThread);
 		g_WorkerThread = NULL;
 	}
+	// Join the one-shot radar-plan worker (if any) so the DLL is not unloaded
+	// while its thread is still inside our code. The worker checks
+	// g_WorkerShutdown between attempts and aborts quickly.
+	// if (g_RadarPlanThread != NULL) {
+		// WaitForSingleObject(g_RadarPlanThread, 15000);
+		// CloseHandle(g_RadarPlanThread);
+		// g_RadarPlanThread = NULL;
+	// }
 	{
 		std::lock_guard<std::mutex> lock(g_MailboxMutex);
 		g_WorkerStop = false;
@@ -1600,6 +2108,11 @@ bool LLMStrategist_WantsChinookTanya(void)
 
 bool LLMStrategist_WantsTanyaDrop(void)
 {
+	// Radar tactic plan (one-shot, USSR): rank-1 TANYA_DROP keeps the
+	// Chinook/Tanya production wanted for the rest of the match.
+	// if (LLMStrategist_RadarPlanActive() && LLMStrategist_RadarPlanRank(RADAR_TACTIC_TANYA_DROP) == 1) {
+		// return true;
+	// }
 	if (!LLMStrategist_DirectiveActive()) return false;
 	LONG flags = InterlockedCompareExchange(&g_DirectiveFlags, 0, 0);
 	if (flags & STRAT_FLAG_TANYA_DROP) return true;
@@ -1674,6 +2187,15 @@ bool LLMStrategist_AirWingExpansionAllowed(HouseClass* house)
 		house->AIPersonalStrategyMode == 6 || house->AIPersonalStrategyMode == 7) {
 		return false;
 	}
+
+	// Radar tactic plan (one-shot, USSR): a rank-1 MIG_SQUAD wants the airstrip
+	// and the 6-MiG wing even before the full economy gate opens ("быстро 6
+	// мигов" - fast air without the tech centre). Soviet houses only: the plan
+	// is a Soviet tactic and must not open Allied wing expansion.
+	// if (LLMStrategist_RadarPlanActive() && LLMStrategist_RadarPlanRank(RADAR_TACTIC_MIG_SQUAD) == 1) {
+		// bool plan_soviet = (house->ActLike == HOUSE_USSR || house->ActLike == HOUSE_UKRAINE || house->ActLike == HOUSE_BAD);
+		// if (plan_soviet) return true;
+	// }
 
 	// Strong economy: income running, stable power, and more than one refinery.
 	if (!LLMStrategist_EconomyHealthy(house)) return false;
