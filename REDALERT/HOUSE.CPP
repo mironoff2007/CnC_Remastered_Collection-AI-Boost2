@@ -7064,7 +7064,9 @@ int HouseClass::AI_Building(void)
 		}
 
 		//refinery
-		if (BQuantity[STRUCT_REFINERY] < AIRefineryLimit) {
+		// AIBoost rigid build order: the second refinery (phase 6) waits for the dock
+		// (phase 5); the first one is never gated.
+		if (BQuantity[STRUCT_REFINERY] < AIRefineryLimit && !AI_BuildOrderBlocked(STRUCT_REFINERY)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_REFINERY);
 			if (Can_Build(b, ActLike) && (money > b->Cost_Of() || hasincome) && !IsTiberiumShort) {
 				choiceptr = BuildChoice.Alloc();
@@ -7201,7 +7203,10 @@ int HouseClass::AI_Building(void)
 		}
 
 		//warfactory
-		if (BQuantity[STRUCT_WEAP] < AIWarFactoryLimit) {
+		// AIBoost rigid build order: a second factory waits for phase 8 (after the dock,
+		// the second refinery and the repair bay); the first one (or a rebuild after loss)
+		// is never gated.
+		if (BQuantity[STRUCT_WEAP] < AIWarFactoryLimit && !AI_BuildOrderBlocked(STRUCT_WEAP)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_WEAP);
 			if (Can_Build(b, ActLike) && (money > b->Cost_Of() || hasincome)) {
 				choiceptr = BuildChoice.Alloc();
@@ -7259,7 +7264,10 @@ int HouseClass::AI_Building(void)
 		if (LLMDemandsDock) {
 			AI_Naval_Expansion(naval_dock_type);
 			// Keep the chain walking: queue a power plant so one actually gets built.
-			if (AINavalChainActive && !AINavalChainFailed && !AINavalGiveUp) {
+			// Only while the rigid build order has reached the dock phase (5): before
+			// that the economy buildings (refinery / barracks / factory) must win the
+			// queue, otherwise the chain starves the refinery and income dies.
+			if (AINavalChainActive && !AINavalChainFailed && !AINavalGiveUp && AI_Build_Order_Phase() == 5) {
 				BuildingTypeClass const * chainb = NULL;
 				BuildingTypeClass const * advp = &BuildingTypeClass::As_Reference(STRUCT_ADVANCED_POWER);
 				BuildingTypeClass const * pwr = &BuildingTypeClass::As_Reference(STRUCT_POWER);
@@ -7297,7 +7305,9 @@ int HouseClass::AI_Building(void)
 			// whole construction AI on failed placement).
 			bool soviet_faction = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
 			//naval allies (skip while the type is banned after repeated placement failures)
-			if (!soviet_faction && BQuantity[STRUCT_SHIP_YARD] < AINavalLimit && !Is_Build_Banned(STRUCT_SHIP_YARD) && (!LLMDemandsDock || AINavalDockAccessible)) {
+			// AIBoost rigid build order: while the LLM demands the dock, it is only queued
+			// once phases 1-4 (power / barracks / refinery / factory) are complete.
+			if (!soviet_faction && BQuantity[STRUCT_SHIP_YARD] < AINavalLimit && !Is_Build_Banned(STRUCT_SHIP_YARD) && (!LLMDemandsDock || (AINavalDockAccessible && !AI_BuildOrderBlocked(naval_dock_type)))) {
 				b = &BuildingTypeClass::As_Reference(STRUCT_SHIP_YARD);
 				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 					choiceptr = BuildChoice.Alloc();
@@ -7317,7 +7327,9 @@ int HouseClass::AI_Building(void)
 				}
 			}
 			//naval soviet (skip while the type is banned after repeated placement failures)
-			if (soviet_faction && BQuantity[STRUCT_SUB_PEN] < AINavalLimit && !Is_Build_Banned(STRUCT_SUB_PEN) && (!LLMDemandsDock || AINavalDockAccessible)) {
+			// AIBoost rigid build order: while the LLM demands the dock, it is only queued
+			// once phases 1-4 (power / barracks / refinery / factory) are complete.
+			if (soviet_faction && BQuantity[STRUCT_SUB_PEN] < AINavalLimit && !Is_Build_Banned(STRUCT_SUB_PEN) && (!LLMDemandsDock || (AINavalDockAccessible && !AI_BuildOrderBlocked(naval_dock_type)))) {
 				b = &BuildingTypeClass::As_Reference(STRUCT_SUB_PEN);
 				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 					choiceptr = BuildChoice.Alloc();
@@ -7389,7 +7401,9 @@ int HouseClass::AI_Building(void)
 		}
 
 		//repair bay
-		if (BQuantity[STRUCT_REPAIR] < AIRepairBayLimit) {
+		// AIBoost rigid build order: the repair bay (phase 7, Service Depot / MCV prereq)
+		// waits for the dock and the second refinery.
+		if (BQuantity[STRUCT_REPAIR] < AIRepairBayLimit && !AI_BuildOrderBlocked(STRUCT_REPAIR)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_REPAIR);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 				choiceptr = BuildChoice.Alloc();
@@ -7400,7 +7414,9 @@ int HouseClass::AI_Building(void)
 		}
 
 		//radar
-		if (BQuantity[STRUCT_RADAR] < 1) {
+		// AIBoost rigid build order: radar (and everything air/tech) waits for the dock
+		// phase and the rest of the ordered buildout (phase 9 = last).
+		if (BQuantity[STRUCT_RADAR] < 1 && !AI_BuildOrderBlocked(STRUCT_RADAR)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_RADAR);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome) && Power_Fraction() >= 1) {
 				choiceptr = BuildChoice.Alloc();
@@ -7413,8 +7429,12 @@ int HouseClass::AI_Building(void)
 		//airstrip
 		// Only expand airstrips when the air-wing gate is open. If MiGs already
 		// exist without a strip (e.g. one was destroyed), parity still builds one.
+		// AIBoost rigid build order: airstrip expansion waits for the dock phase and
+		// the rest of the ordered buildout; parity repair (planes without a landing
+		// spot would crash) bypasses the gate.
 		bool stripParityShort = ((int)AQuantity[AIRCRAFT_MIG] > (int)BQuantity[STRUCT_AIRSTRIP]);
-		if (BQuantity[STRUCT_AIRSTRIP] < AIAirstripLimit && (airWingExpand || stripParityShort)) {
+		if (BQuantity[STRUCT_AIRSTRIP] < AIAirstripLimit && (airWingExpand || stripParityShort)
+			&& (!AI_BuildOrderBlocked(STRUCT_AIRSTRIP) || stripParityShort)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_AIRSTRIP);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 				choiceptr = BuildChoice.Alloc();
@@ -7431,9 +7451,14 @@ int HouseClass::AI_Building(void)
 		}
 
 		//helipad allied
+		// AIBoost rigid build order: helipad expansion waits for the dock phase and the
+		// rest of the ordered buildout; parity repair (planes without a landing spot
+		// would crash) bypasses the gate.
+		bool helipadParityShort = ((int)AQuantity[AIRCRAFT_LONGBOW] + (int)AQuantity[AIRCRAFT_TRANSPORT] > (int)BQuantity[STRUCT_HELIPAD]);
 		if (((BQuantity[STRUCT_CAMOPILLBOX] + BQuantity[STRUCT_PILLBOX]) > 0 ||
 			LLMStrategist_WantsAirCombat() || LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop())
-			&& BQuantity[STRUCT_HELIPAD] < AIHelipadAlliedLimit) {
+			&& BQuantity[STRUCT_HELIPAD] < AIHelipadAlliedLimit
+			&& (!AI_BuildOrderBlocked(STRUCT_HELIPAD) || helipadParityShort)) {
 
 			b = &BuildingTypeClass::As_Reference(STRUCT_HELIPAD);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
@@ -7453,9 +7478,11 @@ int HouseClass::AI_Building(void)
 		// Soviet air combat uses the airstrip MiG wing; the helipad is only a single
 		// support pad for the Chinook/Hind (Tanya drop). Cap it at 1 regardless of
 		// IncreaseLimit or LLM air-combat flags.
+		// AIBoost rigid build order: waits for the dock phase; parity repair bypasses.
 		if ((BQuantity[STRUCT_FLAME_TURRET] > 0 || BQuantity[STRUCT_WEAP] > 0 ||
 			LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop())
-			&& BQuantity[STRUCT_HELIPAD] < 1) {
+			&& BQuantity[STRUCT_HELIPAD] < 1
+			&& (!AI_BuildOrderBlocked(STRUCT_HELIPAD) || helipadParityShort)) {
 
 			b = &BuildingTypeClass::As_Reference(STRUCT_HELIPAD);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
@@ -7498,7 +7525,9 @@ int HouseClass::AI_Building(void)
 		}
 
 		//Allied tech center
-		if (BQuantity[STRUCT_ADVANCED_TECH] < (1 * IncreaseLimit)) {
+		// AIBoost rigid build order: tech centre waits for the dock phase and the rest
+		// of the ordered buildout (it is a "radar and air" class building).
+		if (BQuantity[STRUCT_ADVANCED_TECH] < (1 * IncreaseLimit) && !AI_BuildOrderBlocked(STRUCT_ADVANCED_TECH)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_ADVANCED_TECH);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome) && Power_Fraction() >= 1) {
 				choiceptr = BuildChoice.Alloc();
@@ -7509,7 +7538,9 @@ int HouseClass::AI_Building(void)
 		}
 
 		//Soviet tech center
-		if (BQuantity[STRUCT_SOVIET_TECH] < (1 * IncreaseLimit)) {
+		// AIBoost rigid build order: tech centre waits for the dock phase and the rest
+		// of the ordered buildout (it is a "radar and air" class building).
+		if (BQuantity[STRUCT_SOVIET_TECH] < (1 * IncreaseLimit) && !AI_BuildOrderBlocked(STRUCT_SOVIET_TECH)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_SOVIET_TECH);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome) && Power_Fraction() >= 1) {
 				choiceptr = BuildChoice.Alloc();
@@ -7617,8 +7648,12 @@ int HouseClass::AI_Building(void)
 		// urgent" pick and the AI stays a power-plant + turret bot. Here the next
 		// missing unlock is queued at URGENCY_CRITICAL so it is chosen regardless of
 		// the other entries. Chain: radar (dome) -> tech centre -> helipad (air).
+		// AIBoost rigid build order: this CRITICAL queue-jumper only runs once the
+		// whole ordered buildout (power / barracks / refinery / factory / dock /
+		// second refinery / repair bay / second factory) is complete - otherwise it
+		// starves the dock build (SCMK4EA 23.12: 5x AFLD at CRITICAL, dock never).
 		// ---------------------------------------------------------------------------
-		if (!IsHuman) {
+		if (!IsHuman && AI_Build_Order_Phase() >= AI_BUILD_ORDER_DONE) {
 			bool strat_soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
 			bool want_air_combat = false;
 			bool want_transport = false;
@@ -7720,9 +7755,12 @@ int HouseClass::AI_Building(void)
 		//     Queued at URGENCY_CRITICAL once the gate opens.
 		//   * Soviet helipad is capped at 1 (Chinook/Hind support only, never waveSize).
 		// Hind is not counted: single-pad support element under TANYA_DROP only.
+		// AIBoost rigid build order: the whole doctrine (CRITICAL pads) only runs once
+		// the ordered buildout is complete; plane-without-pad parity is still covered
+		// by the stripParityShort / helipadParityShort bypasses in the generic queue.
 		// ---------------------------------------------------------------------------
 		StructType airPadParityShort = STRUCT_NONE; // parity-short pad wins HIGH ties below
-		if (!IsHuman) {
+		if (!IsHuman && AI_Build_Order_Phase() >= AI_BUILD_ORDER_DONE) {
 			bool wing_soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
 			int waveSize = LLMStrategist_StrikeWaveSize(this);
 
@@ -7859,7 +7897,9 @@ int HouseClass::AI_Building(void)
 				// the LLM-demanded dock, a chain plant wins the HIGH tie too - otherwise
 				// it systematically loses to llmPick (TANK_RUSH->WEAP) / the war-factory
 				// priority and the chain never gets built (straight to the MCV fallback).
-				if (!llmPick && LLMDemandsDock && AINavalChainActive && !AINavalChainFailed) {
+				// Only while the dock phase (5) is current: before that the economy
+				// buildings must win the tie (see the chain-queue gate above).
+				if (!llmPick && LLMDemandsDock && AINavalChainActive && !AINavalChainFailed && AI_Build_Order_Phase() == 5) {
 					for (int index = 0; index < BuildChoice.Count(); index++) {
 						StructType st = BuildChoice.Ptr(index)->Structure;
 						if ((st == STRUCT_POWER || st == STRUCT_ADVANCED_POWER) && !Is_Build_Banned(st) && BuildChoice.Ptr(index)->Urgency == best) {
@@ -7975,8 +8015,10 @@ int HouseClass::AI_Unit(void)
 	// but not yet built, don't let unit production drain credits below the dock's cost,
 	// so the construction yard can actually pay for it (TANK_RUSH spam used to drive
 	// credits to 0 and starve the dock build - SCMK4EA 23.12 game). Guarded on having
-	// harvesters so blocking units can never stall income entirely.
-	if (!IsHuman && (AILLMNavyDecision == LLM_NAVY_USE || AILLMNavyDecision == LLM_NAVY_ONLY)) {
+	// harvesters so blocking units can never stall income entirely, and on the naval
+	// expansion not having given up - once the dock is unreachable the reserve would
+	// otherwise block unit production for the rest of the game with nothing to save for.
+	if (!IsHuman && (AILLMNavyDecision == LLM_NAVY_USE || AILLMNavyDecision == LLM_NAVY_ONLY) && !AINavalGiveUp) {
 		bool reserve_soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
 		StructType reserve_dock = reserve_soviet ? STRUCT_SUB_PEN : STRUCT_SHIP_YARD;
 		if (BQuantity[reserve_dock] == 0 && UQuantity[UNIT_HARVESTER] > 0) {
@@ -10447,6 +10489,122 @@ CELL HouseClass::Random_Cell_In_Zone(ZoneType zone) const
 }
 
 /***********************************************************************************************
+ * HouseClass::AI_Build_Order_Phase -- Rigid AI build order phase tracking.                     *
+ *                                                                                             *
+ *    The user-defined strict order: 1 power -> 2 barracks -> 3 refinery -> 4 war factory      *
+ *    -> 5 dock (only while the LLM demands one) -> 6 second refinery -> 7 repair bay (Service *
+ *    Depot; the MCV prerequisite) -> 8 second war factory -> everything else (radar / tech /   *
+ *    air / kennel / superweapons). Returns the first incomplete phase index, or                *
+ *    AI_BUILD_ORDER_DONE when every ordered phase is complete.                                 *
+ *                                                                                             *
+ *    Phases are guarded by the doctrine limits (AIRefineryLimit etc.) and by placement bans,  *
+ *    so a doctrine that never wants a building can never deadlock the order.                   *
+ *=============================================================================================*/
+int HouseClass::AI_Build_Order_Phase(void) const
+{
+	// Deliberate rush doctrines (3 = naval, 4 = air, 5 = infantry) own their own
+	// order; the strict gate reports "everything done" for them.
+	if (AIPersonalStrategyMode == 3 || AIPersonalStrategyMode == 4 || AIPersonalStrategyMode == 5) {
+		return(AI_BUILD_ORDER_DONE);
+	}
+
+	// Soviet factions use the Tent as their barracks; Allies the real Barracks.
+	bool soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
+	int powerHave = (int)BQuantity[STRUCT_POWER] + (int)BQuantity[STRUCT_ADVANCED_POWER];
+	int barrHave = soviet ? (int)BQuantity[STRUCT_TENT] : (int)BQuantity[STRUCT_BARRACKS];
+	int refHave = (int)BQuantity[STRUCT_REFINERY];
+	int facHave = (int)BQuantity[STRUCT_WEAP];
+
+	// Phase 1: at least one power plant exists (advanced counts as normal, see Can_Build).
+	if (powerHave < 1) return(1);
+	// Phase 2: barracks / tent present (only when the doctrine actually wants one).
+	if (AIBarracksLimit > 0 && barrHave < 1) return(2);
+	// Phase 3: first ore refinery present.
+	if (AIRefineryLimit > 0 && refHave < 1) return(3);
+	// Phase 4: war factory (vehicle) present.
+	if (AIWarFactoryLimit > 0 && facHave < 1) return(4);
+	// Phase 5: dock, but only while the LLM actually demands one and the dock is
+	// still reachable (not banned after placement failures, expansion not given up).
+	if (AILLMNavyDecision == LLM_NAVY_USE || AILLMNavyDecision == LLM_NAVY_ONLY) {
+		StructType dockType = soviet ? STRUCT_SUB_PEN : STRUCT_SHIP_YARD;
+		if ((int)BQuantity[dockType] < 1 && !Is_Build_Banned(dockType) && !AINavalGiveUp) {
+			return(5);
+		}
+	}
+	// Phase 6: second ore refinery (only when the doctrine wants more than one).
+	if (AIRefineryLimit > 1 && refHave < 2 && !Is_Build_Banned(STRUCT_REFINERY)) return(6);
+	// Phase 7: repair bay (Service Depot) - prerequisite of the second MCV.
+	if (AIRepairBayLimit > 0 && (int)BQuantity[STRUCT_REPAIR] < 1 && !Is_Build_Banned(STRUCT_REPAIR)) return(7);
+	// Phase 8: a second war factory ("ещё завод") before radar / air infrastructure.
+	if (AIWarFactoryLimit > 1 && facHave < 2 && !Is_Build_Banned(STRUCT_WEAP)) return(8);
+	return(AI_BUILD_ORDER_DONE);
+}
+
+/***********************************************************************************************
+ * HouseClass::AI_BuildOrderBlocked -- Rigid build order gate.                                  *
+ *                                                                                             *
+ *    Returns true when `st` belongs to a later phase than the current one and must therefore   *
+ *    not be queued / tie-break won yet. Special cases:                                          *
+ *      - STRUCT_POWER / STRUCT_ADVANCED_POWER are allowed in every phase (the power plant      *
+ *        chain toward water depends on them).                                                   *
+ *      - STRUCT_STORAGE / STRUCT_MSLO are economy support and never gated (a full silo stalls  *
+ *        the harvesters).                                                                       *
+ *      - The first war factory (or a rebuild after loss) is always allowed; a second factory   *
+ *        waits for phase 8.                                                                     *
+ *      - Special strategy modes (3 = naval rush, 4 = air rush, 5 = infantry rush) bypass the    *
+ *        whole gate; they deliberately skip parts of the order.                                 *
+ *=============================================================================================*/
+bool HouseClass::AI_BuildOrderBlocked(StructType st) const
+{
+	// Deliberate rush modes own the order; do not interfere.
+	if (AIPersonalStrategyMode == 3 || AIPersonalStrategyMode == 4 || AIPersonalStrategyMode == 5) {
+		return(false);
+	}
+
+	// Power plants and ore storage are always allowed (chain + economy).
+	if (st == STRUCT_POWER || st == STRUCT_ADVANCED_POWER) return(false);
+	if (st == STRUCT_STORAGE || st == STRUCT_MSLO) return(false);
+
+	int phase = AI_Build_Order_Phase();
+
+	// War factory: the first one (or a rebuild after loss) is always allowed;
+	// a second factory waits for phase 8 ("ещё завод" before radar / air).
+	if (st == STRUCT_WEAP) {
+		int have = (int)BQuantity[STRUCT_WEAP];
+		if (have < 1) return(false);
+		if (have < AIWarFactoryLimit) return(phase < 8);
+		return(false);
+	}
+
+	// Phase of the candidate structure (AI_BUILD_ORDER_DONE = "everything else").
+	int refHave = (int)BQuantity[STRUCT_REFINERY];
+	int stPhase;
+	switch (st) {
+		case STRUCT_BARRACKS:
+		case STRUCT_TENT:
+			stPhase = ((int)BQuantity[st] < 1) ? 2 : AI_BUILD_ORDER_DONE;
+			break;
+		case STRUCT_REFINERY:
+			stPhase = (refHave < 1) ? 3 : ((refHave < 2) ? 6 : AI_BUILD_ORDER_DONE);
+			break;
+		case STRUCT_SUB_PEN:
+		case STRUCT_SHIP_YARD:
+			stPhase = ((int)BQuantity[st] < 1) ? 5 : AI_BUILD_ORDER_DONE;
+			break;
+		case STRUCT_REPAIR:
+			stPhase = ((int)BQuantity[STRUCT_REPAIR] < 1) ? 7 : AI_BUILD_ORDER_DONE;
+			break;
+		default:
+			// Radar, tech, air pads, kennel, superweapons, walls, ...
+			stPhase = AI_BUILD_ORDER_DONE;
+			break;
+	}
+
+	return(phase < stPhase);
+}
+
+
+/***********************************************************************************************
  * HouseClass::Find_Naval_Dock_Spot -- Is there a legal water-adjacent dock spot in the zones?   *
  *                                                                                             *
  *    Mirrors Find_Cell_In_Zone's per-cell predicate exactly (radar + base zone + the dock's    *
@@ -10681,6 +10839,16 @@ void HouseClass::AI_Naval_Expansion(StructType dockType)
 		return;
 	}
 
+	// The chain (and its timeout) only runs while the rigid build order has reached the
+	// dock phase (5): power / barracks / refinery / factory must be complete first, so
+	// the economy is established and the chain plants cannot starve the refinery. Before
+	// phase 5 the basic buildings win the queue; the dock-spot scan above still keeps
+	// AINavalDockAccessible fresh so an already-accessible dock is built as soon as the
+	// order reaches it (no chain needed).
+	if (AI_Build_Order_Phase() != 5) {
+		return;
+	}
+
 	// --- Chain mode: walk power plants toward the water goal. ---------------------------
 	if (!AINavalChainFailed) {
 		if (!AINavalChainActive) {
@@ -10700,7 +10868,18 @@ void HouseClass::AI_Naval_Expansion(StructType dockType)
 		if (AINavalChainCount < 0) {
 			AINavalChainCount = 0;
 		}
-		if (AINavalChainCount >= AINavalChainMaxPlants || (long)(now - AINavalModeStartMs) > 180000) {
+		// Progress log (throttled): how far the base center still is from the water goal
+		// and how many chain plants have been placed. Shows whether the chain actually
+		// walks toward the water or stalls.
+		if (AINavalChainLogTick == 0 || (long)(now - AINavalChainLogTick) >= 15000) {
+			AINavalChainLogTick = now;
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
+					"house %d: naval chain progress: plants=%d/%d center->goal dist=%d",
+					(int)ID, AINavalChainCount, AINavalChainMaxPlants, (int)Distance(Center, AINavalChainGoal));
+			}
+		}
+		if (AINavalChainCount >= AINavalChainMaxPlants || (long)(now - AINavalModeStartMs) > 420000) {
 			// Chain budget exhausted (or timed out) without reaching water -> MCV fallback.
 			AINavalChainFailed = true;
 			AINavalChainActive = false;
@@ -10716,6 +10895,21 @@ void HouseClass::AI_Naval_Expansion(StructType dockType)
 	}
 
 	// --- MCV mode: route an MCV to the water goal and deploy there. ---------------------
+	// A second MCV is impractical in Red Alert (it needs a war factory + Service Depot,
+	// and the Service Depot is a later build-order phase than the dock), so in practice
+	// the starting MCV is already deployed as the CONST and there is no free MCV to
+	// redeploy. Only engage the fallback when a free (mobile) MCV actually exists;
+	// otherwise the power-plant chain was the only mechanism - give up instead of
+	// burning 300s routing a non-existent MCV.
+	if (UQuantity[UNIT_MCV] == 0) {
+		AINavalGiveUp = true;
+		AINavalMCVDeployMode = false;
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
+				"house %d: naval chain failed and no free MCV to redeploy - naval expansion given up", (int)ID);
+		}
+		return;
+	}
 	AINavalMCVDeployMode = true;
 	if ((long)(now - AINavalModeStartMs) > 300000) {
 		// MCV expansion ran too long without success: stop trying for this game.

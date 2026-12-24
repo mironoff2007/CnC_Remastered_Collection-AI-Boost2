@@ -552,7 +552,8 @@ class HouseClass {
 		int AINavalChainCount = 0;				// power plants placed for the chain
 		int AINavalChainStall = 0;				// consecutive no-progress scan results
 		int AINavalChainAttempts = 0;			// full chain attempts this game (cap 2)
-		int AINavalChainMaxPlants = 5;			// chain length cap
+		int AINavalChainMaxPlants = 10;			// chain length cap (adjacency growth: ~1 footprint per plant)
+		unsigned long AINavalChainLogTick = 0;	// chain progress log throttle (GetTickCount)
 		COORDINATE AINavalChainGoal = 0;		// nearest water coordinate
 		COORDINATE AINavalChainAnchor = 0;		// last chain plant coord (Center at start)
 		bool AINavalChainActive = false;		// chain mode on
@@ -565,6 +566,15 @@ class HouseClass {
 		bool AINavalDockAccessible = false;		// cached: legal water-adjacent dock spot exists
 		int AINavalChainStartPlants = 0;		// power plants at chain activation (delta count)
 		CELL AINavalMCVTargetCell = 0;			// cached CONST-deploy cell near the water goal (MCV mode)
+		// AIBoost rigid build order: 1 power -> 2 barracks -> 3 refinery -> 4 war factory
+		// -> 5 dock (only while the LLM demands one) -> 6 second refinery -> 7 repair bay
+		// (Service Depot, the MCV prerequisite) -> 8 second war factory -> everything else
+		// (radar / tech / air / kennel / superweapons). AI_Build_Order_Phase returns the
+		// first incomplete phase (AI_BUILD_ORDER_DONE = all done); AI_BuildOrderBlocked
+		// tells whether a candidate structure may not be built yet.
+#define		AI_BUILD_ORDER_DONE		9
+		int AI_Build_Order_Phase(void) const;
+		bool AI_BuildOrderBlocked(StructType st) const;
 		CELL Find_Naval_Dock_Spot(StructType dockType);
 		CELL Find_Naval_Chain_Cell(StructType type) const;
 		CELL Find_Naval_MCV_Cell(void) const;
