@@ -200,12 +200,18 @@ void AILoggerClass::Ensure_Sinks(void) {
     if (actionFileHandle_ != INVALID_HANDLE_VALUE || crashFileHandle_ != INVALID_HANDLE_VALUE) {
         return;
     }
-    // At most a few retries: the first attempt happens in Initialize, later ones
-    // cover the case where the process directory was not usable yet.
-    LONG attempts = InterlockedIncrement(&openAttempts_);
-    if (attempts > 3) {
+    // Throttled retries. The old code gave up permanently after 3 attempts: one
+    // early failure (antivirus scanner holding the big action log, directory not
+    // ready yet) silenced this sink for the ENTIRE process, so every later match
+    // lost all diagnostics (24.12: the 15:55 match wrote nothing to
+    // aiboost-action.log while aiboost-llm.log kept working). Retry every 5 s.
+    static unsigned long s_lastOpenTryTick = 0;
+    unsigned long tryNow = GetTickCount();
+    if (s_lastOpenTryTick != 0 && (long)(tryNow - s_lastOpenTryTick) < 5000) {
         return;
     }
+    s_lastOpenTryTick = tryNow;
+    LONG attempts = InterlockedIncrement(&openAttempts_);
 
     bool have_dir = (logPath_[0] != '\0');
     if (have_dir) {
@@ -378,13 +384,15 @@ bool AILoggerClass::ResolvePath(const char* fileName, char* buffer, size_t capac
 void AILoggerClass::WriteEntry(AILogLevel level, AILogModule module, const char* message) {
     if (!initialized_) return;
 
-    // Retry opening the files: Initialize may have run before the game directory
-    // was writable / available. Without this every later log call is dropped.
-    if (actionFileHandle_ == INVALID_HANDLE_VALUE && crashFileHandle_ == INVALID_HANDLE_VALUE) {
+    // Retry opening whichever sink is missing (Ensure_Sinks only touches the
+    // invalid handles). The old "both invalid" condition meant a single failed
+    // open silently killed that sink for the rest of the process: the 24.12
+    // 15:55 match wrote nothing to aiboost-action.log while the match ran.
+    if (actionFileHandle_ == INVALID_HANDLE_VALUE || crashFileHandle_ == INVALID_HANDLE_VALUE) {
         Ensure_Sinks();
-        if (actionFileHandle_ == INVALID_HANDLE_VALUE && crashFileHandle_ == INVALID_HANDLE_VALUE) {
-            return;
-        }
+    }
+    if (actionFileHandle_ == INVALID_HANDLE_VALUE && crashFileHandle_ == INVALID_HANDLE_VALUE) {
+        return;
     }
 
     if (level < level_) return;

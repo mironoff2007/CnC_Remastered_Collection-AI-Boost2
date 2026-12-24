@@ -6324,6 +6324,14 @@ bool HouseClass::AI_Attack(UrgencyType)
 			for (index = 0; index < Aircraft.Count(); index++) {
 				AircraftClass * a = Aircraft.Ptr(index);
 				if (a != NULL && !a->IsInLimbo && a->House == this && a->Strength > 0) {
+					// A loaded Chinook mid-drop must not be parked on guard: the
+					// Tanya drop runs to completion under every directive (see
+					// StratApplyDirective), so guard would cancel the flight to
+					// the LZ and strand the passenger.
+					if (a->Class->Type == AIRCRAFT_TRANSPORT &&
+						(a->Is_Something_Attached() || a->How_Many() > 0)) {
+						continue;
+					}
 					if (a->Mission != MISSION_GUARD_AREA) {
 						a->Assign_Mission(MISSION_GUARD_AREA);
 					}
@@ -7394,8 +7402,14 @@ int HouseClass::AI_Building(void)
 						*choiceptr = BuildChoiceClass((LLMDemandsDock || BQuantity[STRUCT_SHIP_YARD] < prio) ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
 						// AIBoost: remember the dock is queued so the naval chain waits
 						// for it instead of restarting behind it (see AI_Naval_Expansion).
-						AINavalDockQueued = true;
-						AINavalDockQueuedTick = GetTickCount();
+						// The tick is set ONLY on the false->true transition: re-arming
+						// it on every re-queue of a phantom dock (queued, never placed)
+						// kept the 240s stale timer from ever firing and froze the naval
+						// chain / dock build-order phase for the whole match (24.12 15:24).
+						if (!AINavalDockQueued) {
+							AINavalDockQueued = true;
+							AINavalDockQueuedTick = GetTickCount();
+						}
 						if ((int)ID >= 0 && (int)ID < HOUSE_COUNT && !navy_queued_logged[(int)ID]) {
 							navy_queued_logged[(int)ID] = true;
 							char logbuf[256];
@@ -7420,8 +7434,14 @@ int HouseClass::AI_Building(void)
 						*choiceptr = BuildChoiceClass((LLMDemandsDock || BQuantity[STRUCT_SUB_PEN] < prio) ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
 						// AIBoost: remember the dock is queued so the naval chain waits
 						// for it instead of restarting behind it (see AI_Naval_Expansion).
-						AINavalDockQueued = true;
-						AINavalDockQueuedTick = GetTickCount();
+						// The tick is set ONLY on the false->true transition: re-arming
+						// it on every re-queue of a phantom dock (queued, never placed)
+						// kept the 240s stale timer from ever firing and froze the naval
+						// chain / dock build-order phase for the whole match (24.12 15:24).
+						if (!AINavalDockQueued) {
+							AINavalDockQueued = true;
+							AINavalDockQueuedTick = GetTickCount();
+						}
 						if ((int)ID >= 0 && (int)ID < HOUSE_COUNT && !navy_queued_logged[(int)ID]) {
 							navy_queued_logged[(int)ID] = true;
 							char logbuf[256];
@@ -7998,12 +8018,27 @@ int HouseClass::AI_Building(void)
 			}
 			else if (best == URGENCY_HIGH) {
 				bool llmPick = false;
+				// Tanya-drop capability first: a house that fields Tanya but no
+				// helipad must get its Chinook pad before the dock / factory / LLM
+				// ties below - the standing Tanya drop (recall + drop loop) is dead
+				// weight without the pad, and those ties would otherwise starve it
+				// for the whole match (24.12 15:24 game).
+				if (BQuantity[STRUCT_HELIPAD] < 1 && (int)QuantityI(INFANTRY_TANYA) > 0) {
+					for (int index = 0; index < BuildChoice.Count(); index++) {
+						if (BuildChoice.Ptr(index)->Structure == STRUCT_HELIPAD &&
+							!Is_Build_Banned(STRUCT_HELIPAD) && BuildChoice.Ptr(index)->Urgency == best) {
+							bestindex = index;
+							llmPick = true;
+							break;
+						}
+					}
+				}
 				// When the LLM demands a dock (use_navy / only_navy) AND a legal
 				// water-adjacent dock spot exists in the base zones, the dock wins the tie
 				// over everything else - including the LLM macro-strategist's preferred
 				// structure. Previously llmPick (TANK_RUSH->WEAP, DEFEND->FLAME_TURRET)
 				// always won the tie and the dock never got built (SCMK4EA 23.12 game).
-				if (LLMDemandsDock && AINavalDockAccessible) {
+				if (!llmPick && LLMDemandsDock && AINavalDockAccessible) {
 					for (int index = 0; index < BuildChoice.Count(); index++) {
 						StructType st = BuildChoice.Ptr(index)->Structure;
 						if ((st == STRUCT_SHIP_YARD || st == STRUCT_SUB_PEN) && !Is_Build_Banned(st) && BuildChoice.Ptr(index)->Urgency == best) {
@@ -10727,8 +10762,20 @@ int HouseClass::AI_Build_Order_Phase(void) const
 			return(5);
 		}
 	}
-	// Phase 6: second ore refinery (only when the doctrine wants more than one).
-	if (AIRefineryLimit > 1 && refHave < 2 && !Is_Build_Banned(STRUCT_REFINERY)) return(6);
+	// Phase 6: second ore refinery (only when the doctrine wants more than one).
+	if (AIRefineryLimit > 1 && refHave < 2 && !Is_Build_Banned(STRUCT_REFINERY)) return(6);
+	// AIBoost 24.12 (user): the radar -> tech centre -> helipad chain must NOT be
+	// delayed by the repair bay (phase 7, the MCV prerequisite) or the second war
+	// factory (phase 8). The Chinook+Tanya capability is a STANDING mechanic for
+	// every computer house (the standing air chain below runs for all doctrines
+	// except the rush modes 3/5/6), so the priority applies whether or not the LLM
+	// happens to publish TANYA_DROP right now - a TANK_RUSH directive used to send
+	// the AI down phases 7/8 first and the helipad came up far too late (24.12
+	// 18:56 game). FIX / second MCV / expansion still get built, just afterwards,
+	// at normal urgency with surplus credits.
+	if (LLMStrategist_WantsTanyaDrop() ||
+		(AIPersonalStrategyMode != 3 && AIPersonalStrategyMode != 5 && AIPersonalStrategyMode != 6))
+		return(AI_BUILD_ORDER_DONE);
 	// Phase 7: repair bay (Service Depot) - prerequisite of the second MCV.
 	if (AIRepairBayLimit > 0 && (int)BQuantity[STRUCT_REPAIR] < 1 && !Is_Build_Banned(STRUCT_REPAIR)) return(7);
 	// Phase 8: a second war factory ("ещё завод") before radar / air infrastructure.
@@ -10761,6 +10808,15 @@ bool HouseClass::AI_BuildOrderBlocked(StructType st) const
 	// Power plants and ore storage are always allowed (chain + economy).
 	if (st == STRUCT_POWER || st == STRUCT_ADVANCED_POWER) return(false);
 	if (st == STRUCT_STORAGE || st == STRUCT_MSLO) return(false);
+
+	// AIBoost 24.12: the helipad (the standing Chinook/Tanya-drop capability) is
+	// allowed as soon as the war factory exists - it must NOT wait for the dock
+	// phase or the rest of the ordered buildout. The dock phase can stall for an
+	// entire match (phantom "accessible" water spot, frozen naval chain) and the
+	// helipad gate held it hostage: no helipad -> no Chinook -> the Tanya drop
+	// never happened while Tanya fought on the ground all game (24.12 15:24
+	// game). The parity-repair bypass stays as a safety net for lost pads.
+	if (st == STRUCT_HELIPAD && (int)BQuantity[STRUCT_WEAP] >= 1) return(false);
 
 	int phase = AI_Build_Order_Phase();
 
@@ -11037,6 +11093,12 @@ COORDINATE HouseClass::Find_Nearest_Water_Coord(void) const
 }
 
 
+// Consecutive "dock queued but never placed" stale cycles per house (see
+// AI_Naval_Expansion). Cleared by Naval_Chain_Reset and on a fresh chain
+// attempt; two in a row give the naval expansion up for good.
+static int g_NavalDockStaleCount[HOUSE_COUNT] = {0};
+
+
 /***********************************************************************************************
  * HouseClass::Naval_Chain_Reset -- Clear the naval expansion state.                            *
  *                                                                                             *
@@ -11066,6 +11128,7 @@ void HouseClass::Naval_Chain_Reset(char const * reason)
 	AINavalSpotCheckTick = 0;
 	AINavalDockAccessible = false;
 	AINavalGiveUp = false;
+	if ((int)ID >= 0 && (int)ID < HOUSE_COUNT) g_NavalDockStaleCount[(int)ID] = 0;
 }
 
 
@@ -11134,9 +11197,32 @@ void HouseClass::AI_Naval_Expansion(StructType dockType)
 	if (AINavalDockQueued) {
 		if ((long)(now - AINavalDockQueuedTick) > 240000) {
 			AINavalDockQueued = false;
+			// Stale dock queue with BQuantity[dockType] still 0 (the "dock built"
+			// branch above already returned otherwise): the "accessible" water spot
+			// is a phantom - the dock is queued over and over but never placed, it
+			// wins the build tie every tick and starves every other building, and
+			// the re-armed tick kept this stale timer from ever firing (24.12 15:24
+			// game: the phantom Sub Pen froze the naval chain and the helipad - and
+			// with it the whole Tanya drop - for the entire match). Ban the dock
+			// type so it stops winning the tie and closes the dock build-order
+			// phase; two stale cycles in a row give the naval expansion up.
+			int h = (int)ID;
+			if (h < 0 || h >= HOUSE_COUNT) h = 0;
+			g_NavalDockStaleCount[h]++;
+			if (g_NavalDockStaleCount[h] >= 2) {
+				Naval_Chain_Reset("dock spot proven unplaceable twice");
+				AINavalGiveUp = true;
+				if (AILog.IsEnabled()) {
+					AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
+						"house %d: dock queue stale twice with nothing built - naval expansion given up", (int)ID);
+				}
+				return;
+			}
+			AIBuildBanUntilMs[dockType] = now + AIBuildBanMs;
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY,
-					"house %d: dock queue stale (not built in 240s) - naval chain may resume", (int)ID);
+					"house %d: dock queue stale (nothing built in 240s, type %d) - banned for %u ms, chain may resume",
+					(int)ID, (int)dockType, (unsigned)AIBuildBanMs);
 			}
 		} else {
 			return;
@@ -11202,6 +11288,9 @@ void HouseClass::AI_Naval_Expansion(StructType dockType)
 		if (!AINavalChainActive) {
 			AINavalChainActive = true;
 			AINavalChainAttempts++;
+			int h = (int)ID;
+			if (h < 0 || h >= HOUSE_COUNT) h = 0;
+			g_NavalDockStaleCount[h] = 0;   // fresh attempt: stale counter starts over
 			AINavalChainStartSilos = BQuantity[STRUCT_STORAGE];
 			AINavalChainAnchor = Center;
 			AINavalModeStartMs = now;

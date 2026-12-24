@@ -81,6 +81,26 @@ static volatile LONG	g_DirectivePublishedMs = 0;
 // Per-house time (ms) before the next Tanya drop may begin loading again.
 static DWORD			g_TanyaDropReadyMs[HOUSE_COUNT] = {0};
 
+// Tanya-drop recall / diagnostics state (per house).
+// g_TanyaDropIdleSinceMs: when the house's Chinook first became "idle at base"
+// (empty, landed, near the air base). 0 = not idle. Once idle for a long time
+// the drop logic may recall even a Tanya who is engaged in combat, so a prepared
+// Chinook is never left sitting around while Tanys fight elsewhere.
+// g_TanyaDropLoaded: true while any Chinook of this house carries cargo. Used to
+// log the drop lifecycle (LOADED -> COMPLETE / LOST) exactly once.
+// g_TanyaRecallLogMs / g_TanyaDropIdleLogMs: throttles for the recall and the
+// idle/blocked log lines.
+static DWORD			g_TanyaDropIdleSinceMs[HOUSE_COUNT] = {0};
+static bool				g_TanyaDropLoaded[HOUSE_COUNT] = {0};
+static DWORD			g_TanyaRecallLogMs[HOUSE_COUNT] = {0};
+static DWORD			g_TanyaDropIdleLogMs[HOUSE_COUNT] = {0};
+// g_TanyaDropHeightLogMs: throttle for the "Chinook airborne, routing home" log.
+static DWORD			g_TanyaDropHeightLogMs[HOUSE_COUNT] = {0};
+// g_TanyaDropParkLogMs: throttle for the "moving Chinook off the helipad" log.
+static DWORD			g_TanyaDropParkLogMs[HOUSE_COUNT] = {0};
+// g_TanyaDropNoDestLogMs: throttle for the "loaded but no enemy destination" log.
+static DWORD			g_TanyaDropNoDestLogMs[HOUSE_COUNT] = {0};
+
 // Persistent per-house strike wave: once launched, every armed plane of the
 // chosen type is re-tasked onto the SAME target every AI order tick until the
 // target dies or the pack is out of ammo. Keeping this state avoids the old
@@ -157,13 +177,19 @@ static inline HouseClass* StratHouseOf(TechnoClass const* obj)
 
 static void StratLogInfo(const char* fmt, ...)
 {
-	if (!AILog.IsEnabled()) return;
 	char buf[512];
 	va_list args;
 	va_start(args, fmt);
 	_vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, args);
 	va_end(args);
-	AILog.Log(AI_LOG_INFO, AI_MOD_LLM, "%s", buf);
+	if (AILog.IsEnabled()) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_LLM, "%s", buf);
+	}
+	// Mirror into aiboost-llm.log as well: the action log's file sink can die
+	// silently (open failure + the old 3-attempts cap killed it for the whole
+	// process), and the 24.12 15:55 match lost every TanyaDrop diagnostic while
+	// aiboost-llm.log - written by a separate mechanism - kept working.
+	LLMStrategy_Log(buf);
 }
 
 static void StratLogWarn(const char* fmt, ...)
@@ -618,18 +644,145 @@ static void StratRenderRightZoom(uint8_t* rgb, HouseClass* me, HouseClass* enemy
 // Enemy / base queries
 //============================================================================
 
-static HouseClass* StratFindEnemyHouse(HouseClass* house)
+// AIBoost 24.12 (user): "у меня постройки были" - the human base was alive and
+// fully built, yet the strategist's enemy_state read all zeros and the loaded
+// Chinook had no landing zone to fly to (24.12 18:56 game). Root cause: the old
+// selection trusted house->Enemy (only "the last house to damage one of our
+// buildings" - it can keep pointing at a dead/empty house) and otherwise
+// returned the FIRST non-ally house by ID order, which can be an empty/defeated
+// slot while the real enemy with a living base sits at a higher ID. The whole
+// match then ran against a ghost: zeros in the LLM snapshot, no drop target.
+// Fix: tally the living objects of every house once and pick the most present
+// non-ally house - construction yard > any building > any ground unit. The
+// house->Enemy preference is kept, but only while that house still has a base.
+
+// Living-object tally for one house.
+struct StratHousePresence
 {
-	if (house == NULL) return NULL;
-	if (house->Enemy != HOUSE_NONE) {
-		HouseClass* e = HouseClass::As_Pointer(house->Enemy);
-		if (e != NULL && e != house) return e;
+	int			buildings;	// alive buildings
+	bool		conyard;		// alive construction yard
+	int			ground;		// alive vehicles + infantry
+};
+
+static void StratTallyHousePresence(StratHousePresence pres[HOUSE_COUNT])
+{
+	for (int i = 0; i < (int)HOUSE_COUNT; i++) {
+		pres[i].buildings = 0;
+		pres[i].conyard = false;
+		pres[i].ground = 0;
 	}
+	for (int i = 0; i < Buildings.Count(); i++) {
+		BuildingClass* b = Buildings.Ptr(i);
+		if (!StratObjectAlive(b)) continue;
+		HouseClass* ow = StratHouseOf(b);
+		if (ow == NULL) continue;
+		int id = ow->ID;
+		if (id < 0 || id >= (int)HOUSE_COUNT) continue;
+		pres[id].buildings++;
+		if (b->Class->Type == STRUCT_CONST) pres[id].conyard = true;
+	}
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u)) continue;
+		HouseClass* ow = StratHouseOf(u);
+		if (ow == NULL) continue;
+		int id = ow->ID;
+		if (id < 0 || id >= (int)HOUSE_COUNT) continue;
+		pres[id].ground++;
+	}
+	for (int i = 0; i < Infantry.Count(); i++) {
+		InfantryClass* inf = Infantry.Ptr(i);
+		if (!StratObjectAlive(inf)) continue;
+		HouseClass* ow = StratHouseOf(inf);
+		if (ow == NULL) continue;
+		int id = ow->ID;
+		if (id < 0 || id >= (int)HOUSE_COUNT) continue;
+		pres[id].ground++;
+	}
+}
+
+// Presence score: 3 = has a conyard, 2 = has buildings, 1 = has ground forces,
+// 0 = nothing alive.
+static int StratPresenceScore(const StratHousePresence& p)
+{
+	if (p.conyard) return 3;
+	if (p.buildings > 0) return 2;
+	if (p.ground > 0) return 1;
+	return 0;
+}
+
+// Diagnostic record of which house was picked as the enemy and why.
+struct StratEnemyPick
+{
+	int			source;		// 0 = none, 1 = house->Enemy, 2 = best presence, 3 = first non-ally fallback
+	int			enemyId;
+	int			score;
+	int			buildings;
+	bool		conyard;
+};
+
+static void StratFillEnemyPick(StratEnemyPick* pick, const StratHousePresence* pres, HouseClass* h, int source)
+{
+	if (pick == NULL) return;
+	pick->source = source;
+	pick->enemyId = (h != NULL) ? h->ID : -1;
+	pick->score = 0;
+	pick->buildings = 0;
+	pick->conyard = false;
+	if (h == NULL) return;
+	int id = h->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return;
+	pick->score = StratPresenceScore(pres[id]);
+	pick->buildings = pres[id].buildings;
+	pick->conyard = pres[id].conyard;
+}
+
+static HouseClass* StratFindEnemyHouseDetail(HouseClass* house, StratEnemyPick* pick)
+{
+	if (pick != NULL) StratFillEnemyPick(pick, NULL, NULL, 0);
+	if (house == NULL) return NULL;
+
+	StratHousePresence pres[(int)HOUSE_COUNT];
+	StratTallyHousePresence(pres);
+
+	// AIBoost 24.12 (user): the MAIN BUILDING (construction yard) is the primary
+	// criterion - pick the non-ally house that has one and attack it first.
+	// Presence tiers: conyard (3) > any building (2) > ground forces (1) > none (0).
+	// house->Enemy (the game's own "last house to damage us") only BREAKS TIES inside
+	// a tier, so a dead/empty house is never chosen while a living enemy with a base
+	// exists (24.12 18:56 game: enemy_state read all zeros, Chinook got no LZ).
+	HouseClass* best = NULL;
+	int bestScore = -1;
+	bool bestIsEnemy = false;
+	HouseClass* firstNonAlly = NULL;
 	for (int i = 0; i < (int)HOUSE_COUNT; i++) {
 		HouseClass* h = HouseClass::As_Pointer((HousesType)i);
-		if (h != NULL && h != house && !house->Is_Ally(h)) return h;
+		if (h == NULL || h == house || house->Is_Ally(h)) continue;
+		if (firstNonAlly == NULL) firstNonAlly = h;
+		int id = h->ID;
+		int score = (id >= 0 && id < (int)HOUSE_COUNT) ? StratPresenceScore(pres[id]) : 0;
+		bool isEnemy = (house->Enemy != HOUSE_NONE && h->ID == house->Enemy);
+		// Higher tier wins; within the same tier the game's Enemy wins.
+		if (score > bestScore || (score == bestScore && isEnemy && !bestIsEnemy)) {
+			bestScore = score;
+			best = h;
+			bestIsEnemy = isEnemy;
+		}
 	}
-	return NULL;
+
+	// Nobody has anything alive: keep the old "first non-ally" behaviour so the
+	// caller still gets a (possibly empty) house to render / attack.
+	if (best == NULL || bestScore <= 0) {
+		StratFillEnemyPick(pick, pres, firstNonAlly, 3);
+		return firstNonAlly;
+	}
+	StratFillEnemyPick(pick, pres, best, bestIsEnemy ? 1 : 2);
+	return best;
+}
+
+static HouseClass* StratFindEnemyHouse(HouseClass* house)
+{
+	return StratFindEnemyHouseDetail(house, NULL);
 }
 
 static BuildingClass* StratFindBuildingOfType(HouseClass* owner, StructType type)
@@ -1102,8 +1255,15 @@ static bool StratBuildSnapshot(HouseClass* house, GameSnapshot& snap)
 	if (house == NULL) return false;
 	if (Map.MapCellWidth <= 0 || Map.MapCellHeight <= 0) return false;
 
-	HouseClass* enemy = StratFindEnemyHouse(house);
-
+	StratEnemyPick pick;
+	HouseClass* enemy = StratFindEnemyHouseDetail(house, &pick);
+	// AIBoost 24.12: which house the strategist treats as the enemy, and whether
+	// it actually has a base. The 18:56 game showed enemy_state all zeros while
+	// the human base was alive (wrong house picked -> Chinook without an LZ), so
+	// this line makes the next occurrence immediately visible in aiboost-llm.log.
+	StratLogInfo("EnemyPick: house=%d enemy=%d src=%d score=%d buildings=%d conyard=%d enemyField=%d",
+		house->ID, pick.enemyId, pick.source, pick.score, pick.buildings, pick.conyard ? 1 : 0,
+		(int)house->Enemy);
 	int matchId = (int)InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
 	int snapId = (int)InterlockedIncrement(&g_SnapshotCounter);
 
@@ -2027,6 +2187,13 @@ void LLMStrategist_NewMatch(void)
 	for (int i = 0; i < (int)HOUSE_COUNT; i++) {
 		InterlockedExchange(&g_LastOrderFrame[i], -1000000);
 		g_TanyaDropReadyMs[i] = 0;
+		g_TanyaDropIdleSinceMs[i] = 0;
+		g_TanyaDropLoaded[i] = false;
+		g_TanyaRecallLogMs[i] = 0;
+		g_TanyaDropIdleLogMs[i] = 0;
+		g_TanyaDropHeightLogMs[i] = 0;
+		g_TanyaDropParkLogMs[i] = 0;
+		g_TanyaDropNoDestLogMs[i] = 0;
 		g_AirWave[i].active = false;
 		g_AirWave[i].type = AIRCRAFT_NONE;
 		g_AirWave[i].target = TARGET_NONE;
@@ -2299,8 +2466,11 @@ bool LLMStrategist_PrefersStructure(int struct_type)
 				code == LLM_STRAT_PHASE_INFILTRATION || code == LLM_STRAT_HUNT_HARVESTERS);
 		case STRUCT_ADVANCED_TECH:
 		case STRUCT_SOVIET_TECH:
+			// AIBoost 24.12 (user): under TANYA_DROP the tech centre joins the
+			// post-radar chain (radar -> tech centre -> helipad) ahead of the
+			// service depot / second MCV.
 			return (code == LLM_STRAT_CHRONO_FLANK || code == LLM_STRAT_CRUISER_SIEGE ||
-				code == LLM_STRAT_PHASE_INFILTRATION);
+				code == LLM_STRAT_PHASE_INFILTRATION || code == LLM_STRAT_TANYA_DROP);
 		default:
 			return false;
 	}
@@ -2365,10 +2535,25 @@ static void StratOrderUnitAttackTarget(UnitClass* u, TARGET target, bool allowTa
 	u->Assign_Mission(MISSION_ATTACK);
 }
 
+// True while this infantry is walking to / boarding one of OUR transport
+// aircraft (Chinook recall). Combat-assignment paths must never steal her:
+// overwriting MISSION_ENTER silently kills the drop - the passenger either
+// stands next to the Chinook forever or wanders off mid-handshake.
+static bool StratInfantryBoardingTransport(InfantryClass* inf)
+{
+	if (inf == NULL || inf->Mission != MISSION_ENTER) return false;
+	if (inf->ArchiveTarget == TARGET_NONE) return false;
+	TechnoClass* t = As_Techno(inf->ArchiveTarget);
+	if (t == NULL) return false;
+	if (t->What_Am_I() != RTTI_AIRCRAFT) return false;
+	return (StratHouseOf(t) == inf->House);
+}
+
 static void StratOrderInfantryAttackTarget(InfantryClass* inf, TARGET target, bool allowTakeFromTeam)
 {
 	if (inf == NULL || target == TARGET_NONE) return;
 	if (inf->Class->IsDog || inf->Class->Type == INFANTRY_MEDIC || inf->Class->Type == INFANTRY_MECHANIC) return;
+	if (StratInfantryBoardingTransport(inf)) return;	// recalled by a Chinook - leave the ENTER mission alone
 	if (allowTakeFromTeam && inf->Team) {
 		inf->Team->Remove(inf);
 	}
@@ -2583,18 +2768,53 @@ static bool StratIsPassengerInfantry(InfantryClass* inf)
 	return (t == INFANTRY_TANYA || t == INFANTRY_RENOVATOR || t == INFANTRY_SPY || t == INFANTRY_THIEF);
 }
 
+// True while the infantry is actively fighting a target (attack / sabotage).
+// Such a Tanya is left on the ground by the Chinook recall unless the transport
+// has been idle for a long time (Tanya is dual-role: ground fighter AND drop
+// payload). MISSION_ATTACK keeps its target in TarCom, MISSION_SABOTAGE in
+// NavCom - the same fields the dropped-Tanya handling in StratOrderTanyaDrop
+// reads.
+static bool StratInfantryEngaged(InfantryClass* inf)
+{
+	if (inf == NULL) return false;
+	if (inf->Mission == MISSION_ATTACK && inf->TarCom != TARGET_NONE) return true;
+	if (inf->Mission == MISSION_SABOTAGE && inf->NavCom != TARGET_NONE) return true;
+	return false;
+}
+
 static void StratOrderLoadPassenger(InfantryClass* inf, TechnoClass* transport)
 {
 	if (inf == NULL || transport == NULL) return;
 	TARGET tt = transport->As_Target();
 	if (inf->Team) inf->Team->Remove(inf);
-	// Mission_Enter (FootClass::Mission_Enter) looks the transport up in
-	// ArchiveTarget when not in radio contact. The old code only set NavCom,
-	// so the infantry aborted Mission_Enter immediately and never boarded.
 	if (inf->Mission == MISSION_ENTER && inf->ArchiveTarget == tt) return;
-	inf->ArchiveTarget = tt;
-	inf->Assign_Destination(tt);
+
+	// Exact replica of the human "enter transport" order: EVENT.CPP's MegaMission
+	// handler does Assign_Mission(MISSION_ENTER) FIRST, then Assign_Target, then
+	// Assign_Destination(transport). With the mission already ENTER,
+	// InfantryClass::Assign_Destination runs the RADIO_HELLO / RADIO_DOCKING
+	// handshake and deliberately returns WITHOUT setting NavCom ("keep
+	// retransmitted navcom from radio-move-here"), so the transport's
+	// RADIO_NEED_TO_MOVE poll gets RADIO_ROGER and the staging-cell -> tether ->
+	// board sequence can run from any distance.
+	//
+	// The previous version set NavCom = transport directly (Assign_Destination
+	// before Assign_Mission): the passenger then answers RADIO_NEGATIVE to every
+	// RADIO_NEED_TO_MOVE ("already moving"), the transport never issues a staging
+	// cell, and Tanya just stood next to the Chinook on the helipad forever
+	// (24.12 game: "Chinook sits on the helipad, Tanya won't board").
 	inf->Assign_Mission(MISSION_ENTER);
+	inf->Assign_Target(TARGET_NONE);
+	inf->ArchiveTarget = tt;		// Mission_Enter fallback if radio contact drops
+	inf->Assign_Destination(tt);
+	// If the handshake could not establish contact (transport airborne / busy),
+	// Assign_Destination fell through to FootClass::Assign_Destination and set
+	// NavCom = transport - the same RADIO_NEGATIVE dead end. Force NavCom back
+	// to "no instructions": Mission_Enter keeps polling RADIO_DOCKING through
+	// ArchiveTarget and the sequence starts the moment the transport lands.
+	if (!inf->In_Radio_Contact() && inf->NavCom == tt) {
+		inf->Assign_Destination(TARGET_NONE);
+	}
 }
 
 static BuildingClass* StratFindAirBase(HouseClass* house)
@@ -2607,9 +2827,15 @@ static BuildingClass* StratFindAirBase(HouseClass* house)
 // Finds a clear landing cell within a few cells of center (Is_LZ_Clear rejects
 // occupied/blocked cells, which is why handing the building's own cell to
 // Mission_Unload used to fall back to the reinforcement waypoint).
-static CELL StratFindLandingCellNear(CELL center, AircraftClass* a)
+// minRadius skips the inner rings around center: home landings pass 2 so the
+// Chinook never sits ON the helipad footprint (a pad-docked Chinook is tethered
+// and its RADIO_DOCKING handler refuses passengers - see StratOrderTanyaDrop).
+// All home-landing callers must use the SAME minRadius, otherwise the airborne
+// re-route would keep overriding the park destination and the transport would
+// oscillate between pad and park cell forever.
+static CELL StratFindLandingCellNear(CELL center, AircraftClass* a, int minRadius = 1)
 {
-	for (int radius = 1; radius <= 8; radius++) {
+	for (int radius = minRadius; radius <= 8; radius++) {
 		int cx = Cell_X(center);
 		int cy = Cell_Y(center);
 		for (int dy = -radius; dy <= radius; dy++) {
@@ -2643,10 +2869,35 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 			haveDest = true;
 		}
 	}
+	// AIBoost 24.12 (user): the directive's enemy can be a dead/empty house
+	// (24.12 18:56 game: enemy_state all zeros -> haveDest=false -> the loaded
+	// Chinook sat on the field forever, "чинук так и не полетел"). Fall back to
+	// ANY living non-ally house that still has a base.
+	if (!haveDest) {
+		for (int hi = 0; hi < (int)HOUSE_COUNT; hi++) {
+			HouseClass* h = HouseClass::As_Pointer((HousesType)hi);
+			if (h == NULL || h == house || house->Is_Ally(h)) continue;
+			BuildingClass* fb = StratFindTargetBuilding(h, d.air_target_type);
+			if (fb != NULL) {
+				enemy = h;
+				destCell = Coord_Cell(fb->Center_Coord());
+				haveDest = true;
+				break;
+			}
+			int fx = 0, fy = 0;
+			if (StratGetHouseBaseCell(h, fx, fy)) {
+				enemy = h;
+				destCell = XY_Cell(fx, fy);
+				haveDest = true;
+				break;
+			}
+		}
+	}
 
 	BuildingClass* home = StratFindAirBase(house);
 	DWORD now = GetTickCount();
 	bool foundTransport = false;
+	bool anyCargo = false;
 
 	for (int i = 0; i < Aircraft.Count(); i++) {
 		AircraftClass* a = Aircraft.Ptr(i);
@@ -2657,7 +2908,22 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 
 		bool hasCargo = (a->Is_Something_Attached() || a->How_Many() > 0);
 		if (hasCargo) {
-			if (!haveDest) continue;
+			anyCargo = true;
+			g_TanyaDropIdleSinceMs[id] = 0;   // transport is busy, not idle at base
+			if (!g_TanyaDropLoaded[id]) {
+				g_TanyaDropLoaded[id] = true;
+				StratLogInfo("TanyaDrop: house=%d Chinook loaded, flying to LZ", id);
+			}
+			if (!haveDest) {
+				// Every non-ally house is base-less (or the directive enemy is a
+				// ghost): nothing to fly to. Log throttled instead of silently
+				// parking the loaded Chinook forever (24.12 18:56 game).
+				if ((DWORD)(now - g_TanyaDropNoDestLogMs[id]) >= 10000u) {
+					g_TanyaDropNoDestLogMs[id] = now;
+					StratLogInfo("TanyaDrop: house=%d Chinook loaded but NO enemy destination - holding", id);
+				}
+				continue;
+			}
 			CELL lz = StratFindLandingCellNear(destCell, a);
 			TARGET lzTgt = ::As_Target(lz);
 			int dist = StratCoordGridDist(a->Center_Coord(), Cell_Coord(lz));
@@ -2680,9 +2946,10 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 			continue;
 		}
 
-		// Empty transport: return to the air base first. Passengers are only
-		// loaded if they are already near the transport, so the Tanya that was
-		// just dropped at the enemy base stays there and fights.
+		// Empty transport: return to the air base first. The Tanya that was
+		// just dropped at the enemy base stays there and fights (she is only
+		// re-assigned a target below); a new passenger is recalled separately
+		// once the Chinook sits idle at home.
 		if (home != NULL) {
 			CELL homeCell = Coord_Cell(home->Center_Coord());
 			int dHome = StratCoordGridDist(a->Center_Coord(), Cell_Coord(homeCell));
@@ -2697,6 +2964,7 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 						InfantryClass* inf = Infantry.Ptr(ii);
 						if (!StratObjectAlive(inf) || StratHouseOf(inf) != house) continue;
 						if (!inf->Class->IsBomber) continue;
+						if (StratInfantryBoardingTransport(inf)) continue;	// walking to a Chinook - not a drop payload right now
 						if (inf->Mission == MISSION_ATTACK && inf->TarCom == bt) continue;
 						if (inf->Mission == MISSION_SABOTAGE && inf->NavCom == bt) continue;
 						if (StratCoordGridDist(inf->Center_Coord(), Cell_Coord(destCell)) > 16) continue;
@@ -2704,7 +2972,7 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 						inf->Assign_Mission(MISSION_ATTACK);
 					}
 				}
-				CELL homeLz = StratFindLandingCellNear(homeCell, a);
+				CELL homeLz = StratFindLandingCellNear(homeCell, a, 2);
 				TARGET hTgt = ::As_Target(homeLz);
 				if (a->Mission != MISSION_MOVE || a->NavCom != hTgt) {
 					a->Assign_Destination(hTgt);
@@ -2718,28 +2986,131 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 		if (a->Height > 0) {
 			if (home != NULL) {
 				CELL homeCell = Coord_Cell(home->Center_Coord());
-				CELL homeLz = StratFindLandingCellNear(homeCell, a);
+				CELL homeLz = StratFindLandingCellNear(homeCell, a, 2);
 				TARGET hTgt = ::As_Target(homeLz);
 				if (a->Mission != MISSION_MOVE || a->NavCom != hTgt) {
 					a->Assign_Destination(hTgt);
 					a->Assign_Mission(MISSION_MOVE);
 				}
 			}
+			// A Chinook that never seems to "sit" on the pad is usually stuck
+			// airborne here: boarding requires Height == 0 (the transport's
+			// RADIO_DOCKING handler refuses while flying). Log it, throttled.
+			if ((DWORD)(now - g_TanyaDropHeightLogMs[id]) >= 10000u) {
+				g_TanyaDropHeightLogMs[id] = now;
+				StratLogInfo("TanyaDrop: house=%d Chinook airborne (Height=%d, mission=%d, tethered=%d), routing home to land before boarding",
+					id, a->Height, a->Mission, a->IsTethered ? 1 : 0);
+			}
 			continue;
 		}
 
+		// Park OFF the helipad first. A Chinook sitting on the pad is tethered
+		// to it (the pad's Unlimbo sends RADIO_HELLO + RADIO_TETHER, BUILDING.CPP;
+		// a landed aircraft also radios RADIO_TETHER, AIRCRAFT.CPP) and its
+		// RADIO_DOCKING handler refuses to stage passengers while IsTethered
+		// (AIRCRAFT.CPP:3167) - yet it still answers RADIO_ROGER (3205), so a
+		// recalled Tanya polls a tethered Chinook forever and never boards
+		// (24.12 game: "Tanya stands next to the pad-parked Chinook"). Moving
+		// the Chinook to a clear cell nearby fixes both: takeoff breaks the pad
+		// radio contact (AIRCRAFT.CPP:3669 RADIO_OVER_OUT, which also clears the
+		// tether via TECHNO.CPP RADIO_OVER_OUT -> RADIO_UNTETHER), and on open
+		// ground Desired_Load_Dir always finds staging cells. Recall waits until
+		// the Chinook has settled off the pad.
+		if (home != NULL) {
+			CELL homeCell = Coord_Cell(home->Center_Coord());
+			int dHome = StratCoordGridDist(a->Center_Coord(), Cell_Coord(homeCell));
+			// Interfere only while the Chinook still sits on the pad or its
+			// immediate surroundings (pad footprint is at most 3x3 -> Chebyshev
+			// distance <= 1 from the centre cell) or is tethered to anything.
+			// Once it stands clear and untethered, leave it alone - otherwise
+			// the park search would keep chasing fresh clear cells forever.
+			if (dHome <= 1 || a->IsTethered) {
+				// Park at least 2 cells from the pad centre (the pad footprint
+				// itself is a few cells wide). Same scan the home re-route uses,
+				// so destination and re-route always agree.
+				CELL parkCell = StratFindLandingCellNear(homeCell, a, 2);
+				if (parkCell != homeCell && parkCell != Coord_Cell(a->Center_Coord())) {
+					TARGET parkTgt = ::As_Target(parkCell);
+					if (a->Mission != MISSION_MOVE || a->NavCom != parkTgt) {
+						a->Assign_Destination(parkTgt);
+						a->Assign_Mission(MISSION_MOVE);
+					}
+					if ((DWORD)(now - g_TanyaDropParkLogMs[id]) >= 10000u) {
+						g_TanyaDropParkLogMs[id] = now;
+						StratLogInfo("TanyaDrop: house=%d moving Chinook off helipad to park cell (dHome=%d, tethered=%d) - recall waits until it lands clear",
+							id, dHome, a->IsTethered ? 1 : 0);
+					}
+					continue;
+				}
+			}
+		}
+
+		// Boarding / recall: the Chinook actively fetches the nearest available
+		// Tanya. Mission_Enter works from any distance (the infantry walks to
+		// the transport on its own), so the old "only Tanys already within 20
+		// cells board" gate meant a Tanya fighting far from the helipad never
+		// boarded and the Chinook sat idle until the match ended. Tanys
+		// engaged on the ground keep fighting (dual-role: ground attack AND
+		// drop payload) unless this transport has been idle for a long time -
+		// then even they are recalled, so a prepared Chinook is never left
+		// sitting around while Tanys fight elsewhere.
+		if (g_TanyaDropIdleSinceMs[id] == 0) g_TanyaDropIdleSinceMs[id] = now;
+		bool recallEngaged = ((DWORD)(now - g_TanyaDropIdleSinceMs[id]) >= 60000u);
+
+		InfantryClass* best = NULL;
+		int bestDist = 0x7fffffff;
+		bool boardingInProgress = false;
+		int freeCount = 0, engagedCount = 0;
 		for (int ii = 0; ii < Infantry.Count(); ii++) {
 			InfantryClass* inf = Infantry.Ptr(ii);
 			if (!StratObjectAlive(inf) || StratHouseOf(inf) != house) continue;
-			if (!StratIsPassengerInfantry(inf)) continue;
 			// The Chinook drop is for Tanya (bomber infantry), not for random
-			// engineers/spies that happen to stand near the helipad. Distance gate:
-			// only Tanys already around the air base board - those fighting on the
-			// ground stay and fight (Tanya is dual-role: ground attack AND drop).
+			// engineers/spies that happen to stand near the helipad.
 			if (!(inf->Class->IsBomber || inf->Class->Type == INFANTRY_TANYA)) continue;
-			if (StratCoordGridDist(inf->Center_Coord(), a->Center_Coord()) > 20) continue;
-			StratOrderLoadPassenger(inf, a);
+			// Already walking into this Chinook - nothing to do.
+			if (inf->Mission == MISSION_ENTER && inf->ArchiveTarget == a->As_Target()) {
+				boardingInProgress = true;
+				continue;
+			}
+			if (StratInfantryEngaged(inf)) {
+				engagedCount++;
+				if (!recallEngaged) continue;
+			} else {
+				freeCount++;
+			}
+			int dist = StratCoordGridDist(inf->Center_Coord(), a->Center_Coord());
+			if (dist < bestDist) {
+				bestDist = dist;
+				best = inf;
+			}
 		}
+
+		if (boardingInProgress) {
+			g_TanyaDropIdleSinceMs[id] = 0;   // passenger on the way, not idle
+		} else if (best != NULL) {
+			StratOrderLoadPassenger(best, a);
+			if ((DWORD)(now - g_TanyaRecallLogMs[id]) >= 10000u) {
+				g_TanyaRecallLogMs[id] = now;
+				StratLogInfo("TanyaDrop: house=%d recalling Tanya to idle Chinook (dist=%d, free=%d engaged=%d%s)",
+					id, bestDist, freeCount, engagedCount, recallEngaged ? ", engaged recalled: idle > 60s" : "");
+			}
+		} else if ((DWORD)(now - g_TanyaDropIdleLogMs[id]) >= 10000u) {
+			g_TanyaDropIdleLogMs[id] = now;
+			StratLogInfo("TanyaDrop: house=%d Chinook idle at base but no Tanya available (free=%d engaged=%d boarding=%d chinkH=%d chinkMission=%d tethered=%d)",
+				id, freeCount, engagedCount, boardingInProgress ? 1 : 0, a->Height, a->Mission, a->IsTethered ? 1 : 0);
+		}
+	}
+
+	// Drop lifecycle log: the LOADED line above fires once per cycle; close it
+	// out when the hold is empty again - either the passenger was dropped at
+	// the target (transport alive) or the Chinook was shot down with the cargo
+	// aboard (transport gone).
+	if (g_TanyaDropLoaded[id] && !anyCargo) {
+		g_TanyaDropLoaded[id] = false;
+		StratLogInfo(foundTransport
+			? "TanyaDrop: house=%d drop cycle complete (passenger unloaded, Chinook empty again)"
+			: "TanyaDrop: house=%d Chinook LOST with passenger aboard",
+			id);
 	}
 
 	if (!foundTransport && AILog.IsEnabled()) {
@@ -2833,6 +3204,7 @@ static void StratOrderPhaseInfiltration(HouseClass* house, HouseClass* enemy, co
 				InfantryClass* inf = Infantry.Ptr(ii);
 				if (!StratObjectAlive(inf) || StratHouseOf(inf) != house) continue;
 				if (!StratIsPassengerInfantry(inf)) continue;
+				if (StratInfantryBoardingTransport(inf)) continue;	// already recalled by the Chinook drop
 				StratOrderLoadPassenger(inf, u);
 			}
 		}
@@ -2949,14 +3321,14 @@ static void StratApplyDirective(HouseClass* house)
 			StratOrderAirStrike(house, enemy, d);
 			break;
 		case LLM_STRAT_TANYA_DROP:
-			StratOrderTanyaDrop(house, enemy, d);
+			// Handled by the unconditional StratOrderTanyaDrop call below, which
+			// runs under every directive (including this one).
 			break;
 		case LLM_STRAT_DEFEND:
 			StratOrderDefend(house, enemy);
 			break;
 		case LLM_STRAT_PHASE_INFILTRATION:
 			StratOrderPhaseInfiltration(house, enemy, d);
-			StratOrderTanyaDrop(house, enemy, d);
 			break;
 		case LLM_STRAT_CRUISER_SIEGE:
 			StratOrderCruiserSiege(house, enemy, d);
@@ -2973,14 +3345,19 @@ static void StratApplyDirective(HouseClass* house)
 
 	// Combat aircraft always attack the directive's priority target for every
 	// offensive strategy (not only when the LLM set build_air_combat), and are
-	// left alone during DEFEND. The Chinook+Tanya capability is standing for
-	// every computer house, so its drop also runs under any offensive directive -
-	// otherwise a prepared transport would never be used (the macro layer picks
-	// TANK_RUSH/DEFEND far more often than TANYA_DROP).
+	// left alone during DEFEND.
 	if (code != LLM_STRAT_DEFEND) {
 		StratOrderAirStrike(house, enemy, d);
-		StratOrderTanyaDrop(house, enemy, d);
 	}
+
+	// The Chinook+Tanya drop is a self-contained parallel operation: once a
+	// transport and a Tanya exist it runs to completion under EVERY directive -
+	// including DEFEND - so an LLM strategy flip never cancels a prepared drop
+	// (the macro layer picks TANK_RUSH/DEFEND far more often than TANYA_DROP).
+	// Only the death of the Chinook/Tanya or a finished drop cycle ends it; the
+	// next cycle then reloads while the new directive is being executed in
+	// parallel.
+	StratOrderTanyaDrop(house, enemy, d);
 }
 
 void LLMStrategist_HouseTick(HouseClass* house)
