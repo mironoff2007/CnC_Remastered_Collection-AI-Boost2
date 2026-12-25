@@ -116,6 +116,28 @@ static void AILog_Join_Path(char* buffer, size_t capacity, const char* directory
     strcat_s(buffer, capacity, fileName);
 }
 
+// Rotates <path> to <path>.old when it grows past a size limit, so a crash
+// trace survives a restart but the log never grows without bound (the action
+// log reached 48 MB). Threshold: 4 MB for the crash log, 32 MB for the action
+// log. If the move fails (e.g. another process already rotated it) we simply
+// proceed and keep appending to the existing file.
+static void AILog_Rotate_If_Large(const char* path) {
+    if (path == NULL || path[0] == '\0') return;
+
+    ULONGLONG maxBytes = (strstr(path, "crash") != NULL)
+        ? (4ull * 1024 * 1024)
+        : (32ull * 1024 * 1024);
+
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) return;
+    ULONGLONG size = ((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+    if (size <= maxBytes) return;
+
+    char oldPath[MAX_PATH * 2];
+    _snprintf_s(oldPath, sizeof(oldPath), _TRUNCATE, "%s.old", path);
+    MoveFileExA(path, oldPath, MOVEFILE_REPLACE_EXISTING);
+}
+
 // Tries the executable directory first, then the current working directory and
 // finally %APPDATA%\AIBoost. Returns true and fills 'handle' / 'resolvedPath'.
 bool AILoggerClass::OpenSink(const char* fileName, HANDLE& handle, char* resolvedPath, size_t pathCapacity, DWORD lastErrorOut[2]) {
@@ -149,9 +171,19 @@ bool AILoggerClass::OpenSink(const char* fileName, HANDLE& handle, char* resolve
         int wlen = MultiByteToWideChar(CP_UTF8, 0, candidates[i], -1, wpath, ARRAYSIZE(wpath));
         if (wlen <= 0) continue;
 
+        AILog_Rotate_If_Large(candidates[i]);
+
+        // FILE_APPEND_DATA is REQUIRED here: with plain GENERIC_WRITE the file
+        // pointer starts at offset 0 and every WriteFile overwrites the head of
+        // the log, destroying previous sessions (observed 24.12: aiboost-action.log
+        // grew to 48 MB with the old 15:37 session physically at the end, and
+        // aiboost-crash.log was a shuffled mix of 4 sessions with a truncated line).
+        // FILE_APPEND_DATA makes the OS move the pointer to EOF atomically per
+        // WriteFile, so concurrent ClientG/InstanceServerG writers no longer clobber
+        // each other's bytes.
         HANDLE h = CreateFileW(
             wpath,
-            GENERIC_WRITE,
+            GENERIC_WRITE | FILE_APPEND_DATA,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             NULL,
             OPEN_ALWAYS,
@@ -183,9 +215,12 @@ static bool AILog_Open_Absolute(const char* fullPath, HANDLE& handle) {
     int wlen = MultiByteToWideChar(CP_UTF8, 0, fullPath, -1, wpath, ARRAYSIZE(wpath));
     if (wlen <= 0) return false;
 
+    AILog_Rotate_If_Large(fullPath);
+
+    // See OpenSink: FILE_APPEND_DATA prevents overwriting from offset 0.
     HANDLE h = CreateFileW(
         wpath,
-        GENERIC_WRITE,
+        GENERIC_WRITE | FILE_APPEND_DATA,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         NULL,
         OPEN_ALWAYS,
