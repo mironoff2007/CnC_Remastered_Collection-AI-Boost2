@@ -797,6 +797,14 @@ bool RulesClass::General(CCINIClass & ini)
 	if (EngineerInstantCapture) {
 		EngineerDamage = 0;
 		EngineerCaptureLevel = 100;
+	} else {
+		// AIBoost 25.12: EngineerInstantCapture=false must really restore the vanilla
+		// engineer rules. General() runs for RULES.INI/AFTRMATH.INI before AIBOOST.INI
+		// while the compiled default (true) is still in effect, which zeroes
+		// EngineerDamage and sets EngineerCaptureLevel=100 above. Without this else
+		// the flag in AIBOOST.INI would have no effect (capture stays instant).
+		EngineerDamage = (fixed)1 / (fixed)3;
+		EngineerCaptureLevel = ConditionRed;
 	}
 	IsChronoKill = ChronoKillsCargo; //also overwrite with AIBoost settings.
 
