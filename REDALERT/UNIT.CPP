@@ -3301,7 +3301,7 @@ int UnitClass::Mission_Harvest(void)
 				// refinery queue, extra-harvester production (HouseClass::AI_Unit)
 				// and Mission_Guard auto-harvest for the rest of the match: no ore
 				// income, starved build order, dog-kennel build->sell loop.
-				// House->IsTiberiumShort = false;
+				House->IsTiberiumShort = false;
 				IsHarvesting = true;
 				Set_Rate(2);
 				Set_Stage(0);

@@ -6496,8 +6496,16 @@ void BuildingClass::Factory_AI(void)
 								delete (FactoryClass *)Factory;
 								Factory = 0;
 							} else {
-								House->Production_Begun(Factory->Get_Object());
-								Factory->Start();
+								// AIBOOST (25.12): only mark production as begun once the
+								// factory actually started. Start() fails when the house
+								// cannot cover the first production tick; the factory is
+								// then abandoned and the order retried next tick. Flagging
+								// UnitInProduction / BuildUnit for a factory that never
+								// started desyncs the AI queue state (stale "in production"
+								// flags, refund churn) - see 24.12 game logs.
+								if (Factory->Start()) {
+									House->Production_Begun(Factory->Get_Object());
+								}
 							}
 						}
 					}

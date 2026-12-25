@@ -7336,7 +7336,11 @@ int TechnoTypeClass::Time_To_Build(HousesType house) const
 #endif
 	}
 
-	if (!hptr->IsHuman && divisor > 1) {
+	// AIBOOST (25.12): the production-speed hack is campaign-only now. In
+	// skirmish / online the computer builds at exactly the human's speed -
+	// same formula, same factory-count divisor, no hidden multiplier (the
+	// economy-parity change: 25.12).
+	if (Session.Type == GAME_NORMAL && !hptr->IsHuman && divisor > 1) {
 		//Now AI build at the same speed than human. You want more challenge? Put some hack back - Mini Franki
 		float hackpercent;
 		if (Rule.AIProductionAggressiveness == 1) { hackpercent = (float)1; } // No hack like human, not aggressive

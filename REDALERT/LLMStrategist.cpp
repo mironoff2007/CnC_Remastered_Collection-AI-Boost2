@@ -101,6 +101,15 @@ static DWORD			g_TanyaDropParkLogMs[HOUSE_COUNT] = {0};
 // g_TanyaDropNoDestLogMs: throttle for the "loaded but no enemy destination" log.
 static DWORD			g_TanyaDropNoDestLogMs[HOUSE_COUNT] = {0};
 
+// CHRONOSPHERE trap script (per house). When the Chronosphere is charged but
+// the enemy has no MCV on the field and owns a repair depot, the enemy can
+// rebuild an MCV - the trap then waits up to 2x the MCV build time before it
+// settles for an ore truck. g_ChronoTrapWaitActive: a wait window is open.
+// g_ChronoTrapWaitUntilMs: GetTickCount() deadline of the window (DWORD wrap
+// is handled with the (LONG)(now - until) < 0 idiom used elsewhere here).
+static bool				g_ChronoTrapWaitActive[HOUSE_COUNT] = {false};
+static DWORD			g_ChronoTrapWaitUntilMs[HOUSE_COUNT] = {0};
+
 // Persistent per-house strike wave: once launched, every armed plane of the
 // chosen type is re-tasked onto the SAME target every AI order tick until the
 // target dies or the pack is out of ammo. Keeping this state avoids the old
@@ -1353,7 +1362,7 @@ static const char* StratSystemPrompt(void)
 		"The JSON also contains map:{width_cells,height_cells,water_pct} - the real map scale and its water share. Use it with the image to judge the map: a small map has both bases close and reachable on foot; a large map or water-separated bases cannot be reached by ground alone.\n"
 		"You must adapt your macro strategy to this specific game state and map.\n"
 		"STRATEGY OPTIONS:\n"
-		"- TANK_RUSH: mass tanks and assault the enemy construction yard/war factory. The default strong answer on small maps and whenever the economy is weak or credits are low: put every war factory on tanks the moment a factory exists. No tech centre, no helipad, no Chinook, no aircraft needed. Pure tank rush is a complete strategy by itself - do not stack Tanya or air units on top of it unless the economy is strong.\n"
+		"- TANK_RUSH: mass tanks and assault the enemy construction yard/war factory. The default strong answer on small maps and whenever the economy is weak or credits are low: put every war factory on tanks the moment a factory exists. No tech centre, no helipad, no Chinook, no aircraft needed. Pure tank rush is a complete strategy by itself - do not stack Tanya or air units on top of it unless the economy is strong. Note: the tactical layer already sends the tank wave at exposed enemy harvesters (ore trucks in the field) BEFORE buildings, so TANK_RUSH also starves the enemy economy - no need to switch to HUNT_HARVESTERS for that.\n"
 		"- TANYA_GROUND: Tanya fights ON FOOT together with the tank wave (no Chinook, no helipad, no tech centre). Choose ONLY when the economy is reliable (healthy income, credits not starving) and you already have a solid tank force; she leads and finishes the ground push.\n"
 		"- HUNT_HARVESTERS: send mobile ground forces to destroy enemy harvesters, prioritizing harvesters farthest from enemy turrets.\n"
 		"- AIR_STRIKE: build helipad/airfield and combat aircraft, then strike the chosen air_target_type.\n"
@@ -1363,13 +1372,14 @@ static const char* StratSystemPrompt(void)
 		"- CRUISER_SIEGE: build naval shipyard and siege ships to bombard the enemy base.\n"
 		"- SPY_SABOTAGE: infiltrate spies into key enemy buildings (only when enemy dogs are not guarding the base).\n"
 		"- CHRONO_FLANK: build Chrono Tanks and Chronosphere to teleport a strike force into the enemy base from a flank.\n"
+		"- CHRONOSPHERE: ALLIES ONLY. Build the Chronosphere once your tank force can hold the enemy and the economy is not starving your tank production. When the Chronosphere is charged, a game script removes one key enemy unit from the fight: the enemy MCV (or its ore truck when the MCV is missing) is teleported right under your own tanks and shot down. Choose this only as Allies with a strong tank economy; it does not replace your tank army.\n"
 		"You MUST reply with ONE valid JSON object and NOTHING ELSE (no markdown, no explanations, no code fences).\n"
 		"Exact schema:\n"
 		"{\"strategy\":\"TANK_RUSH\",\"air_target_type\":\"CONYARD\",\"attack_side\":\"SOUTH\",\"build_chinook_tanya\":false,\"build_air_combat\":false}\n"
-		"Allowed strategy values: TANK_RUSH, TANYA_GROUND, HUNT_HARVESTERS, AIR_STRIKE, TANYA_DROP, DEFEND, PHASE_INFILTRATION, CRUISER_SIEGE, SPY_SABOTAGE, CHRONO_FLANK.\n"
+		"Allowed strategy values: TANK_RUSH, TANYA_GROUND, HUNT_HARVESTERS, AIR_STRIKE, TANYA_DROP, DEFEND, PHASE_INFILTRATION, CRUISER_SIEGE, SPY_SABOTAGE, CHRONO_FLANK, CHRONOSPHERE.\n"
 		"Allowed air_target_type values: CONYARD, SILOS_REF, POWER, HARVESTERS.\n"
 		"Allowed attack_side values: NORTH, SOUTH, EAST, WEST, NE, NW, SE, SW.\n"
-		"FACTION NOTES: the soviet faction has NO siege cruiser - never choose CRUISER_SIEGE for soviet (prefer AIR_STRIKE, TANK_RUSH, TANYA_GROUND, PHASE_INFILTRATION or CHRONO_FLANK).\n"
+		"FACTION NOTES: the soviet faction has NO siege cruiser - never choose CRUISER_SIEGE for soviet (prefer AIR_STRIKE, TANK_RUSH, TANYA_GROUND, PHASE_INFILTRATION or CHRONO_FLANK). The CHRONOSPHERE trap is ALLIES ONLY - never choose it for soviet.\n"
 		"Both factions can build a radar, then a tech centre, a helipad (Longbow/Hind/Chinook) and an airfield (MiG/Yak); AIR_STRIKE, TANYA_DROP and PHASE_INFILTRATION require those.\n"
 		"NO WASTE RULE: never build a tech centre, helipad or Chinook unless your chosen strategy (or a build flag below) actually requires it. On small maps with a reachable enemy, the tech-centre+helipad+Chinook chain starves the tank production that wins the game.\n"
 		"TARGET PRIORITY: CONYARD (stops enemy production) > SILOS_REF (refinery/silo, cripples economy) > POWER (defenses/radar) > HARVESTERS (economy). If the preferred target is heavily defended (look at pink/purple range circles), choose a softer high-value target instead; the whole army and air force will focus air_target_type.\n"
@@ -1414,6 +1424,7 @@ static int StratCodeFromName(const std::string& raw)
 	if (name == "CRUISER_SIEGE") return LLM_STRAT_CRUISER_SIEGE;
 	if (name == "SPY_SABOTAGE") return LLM_STRAT_SPY_SABOTAGE;
 	if (name == "CHRONO_FLANK") return LLM_STRAT_CHRONO_FLANK;
+	if (name == "CHRONOSPHERE") return LLM_STRAT_CHRONOSPHERE;
 	return LLM_STRAT_NONE;
 }
 
@@ -2227,6 +2238,8 @@ void LLMStrategist_NewMatch(void)
 		g_TanyaDropHeightLogMs[i] = 0;
 		g_TanyaDropParkLogMs[i] = 0;
 		g_TanyaDropNoDestLogMs[i] = 0;
+		g_ChronoTrapWaitActive[i] = false;
+		g_ChronoTrapWaitUntilMs[i] = 0;
 		g_AirWave[i].active = false;
 		g_AirWave[i].type = AIRCRAFT_NONE;
 		g_AirWave[i].target = TARGET_NONE;
@@ -2393,13 +2406,46 @@ bool LLMStrategist_WantsTanyaGround(HouseClass* house)
 }
 
 //----------------------------------------------------------------------------
+// CHRONOSPHERE trap gate (AIBoost 25.12, user): "build the Chronosphere when
+// there are enough tanks to hold the enemy and the economy does not interfere
+// with the tank spam". Allies only - the Chronosphere is an Allied
+// superweapon. Consumed by the directive-preferred structure loop in
+// HouseClass::AI_Building.
+//----------------------------------------------------------------------------
+bool LLMStrategist_WantsChronosphere(HouseClass* house)
+{
+	if (house == NULL || house->IsHuman) return false;
+	if (!LLMStrategist_DirectiveActive()) return false;
+	if (!LLMStrategist_StrategyIs(LLM_STRAT_CHRONOSPHERE)) return false;
+	// Allies only.
+	if (house->ActLike == HOUSE_USSR || house->ActLike == HOUSE_UKRAINE || house->ActLike == HOUSE_BAD) {
+		return false;
+	}
+	// The economy must not interfere with the tank spam: income running,
+	// harvesters alive, ore not exhausted, no brownout.
+	if (!LLMStrategist_EconomyHealthy(house)) return false;
+	// Enough tanks to hold the enemy: a real tank force, at least on par with
+	// the enemy's combat vehicles ("танков достаточно, чтобы сдержать врага").
+	int myTanks = StratCountHouseTanks(house);
+	if (myTanks < 5) return false;
+	if (!LLMStrategist_ArmyAtLeastEnemy(house)) return false;
+	return true;
+}
+
+//----------------------------------------------------------------------------
 // Pure ground strategies: while one is active the standing tech-centre /
 // helipad / Chinook chain must not queue (it starves the tank rush). The
 // chain resumes when the strategist picks an air or drop strategy.
 //----------------------------------------------------------------------------
 bool LLMStrategist_GroundRushActive(void)
 {
-	if (!LLMStrategist_DirectiveActive()) return false;
+	// AIBoost 25.12 (user): the first LLM directive can take minutes to arrive
+	// (217 s in the 25.12 22:33 match). Until then the bot must default to the
+	// ground-rush doctrine - tanks first - instead of building the standing
+	// Chinook/STEK/helipad capability that produced the pointless 25.12 Chinook
+	// Tanya drop on a small land map.
+	if (!Rule.AIUseLLM) return false;
+	if (!LLMStrategist_DirectiveActive()) return true;
 	int code = (int)InterlockedCompareExchange(&g_DirectiveStrategy, 0, 0);
 	return (code == LLM_STRAT_TANK_RUSH || code == LLM_STRAT_TANYA_GROUND || code == LLM_STRAT_HUNT_HARVESTERS);
 }
@@ -2415,6 +2461,12 @@ bool LLMStrategist_AirWingExpansionAllowed(HouseClass* house)
 		house->AIPersonalStrategyMode == 6 || house->AIPersonalStrategyMode == 7) {
 		return false;
 	}
+
+	// AIBoost 25.12 (user): the default doctrine before the first LLM directive is
+	// the tank rush (LLMStrategist_GroundRushActive), and pure ground strategies
+	// never invest in an air wing. Only an explicit air/drop directive (which makes
+	// GroundRushActive false) re-opens the air-wing infrastructure.
+	if (LLMStrategist_GroundRushActive()) return false;
 
 	// Radar tactic plan (one-shot, USSR): a rank-1 MIG_SQUAD wants the airstrip
 	// and the 6-MiG wing even before the full economy gate opens ("быстро 6
@@ -2505,7 +2557,7 @@ bool LLMStrategist_PrefersStructure(int struct_type)
 				code == LLM_STRAT_AIR_STRIKE || code == LLM_STRAT_TANYA_DROP ||
 				code == LLM_STRAT_PHASE_INFILTRATION);
 		case STRUCT_CHRONOSPHERE:
-			return (code == LLM_STRAT_CHRONO_FLANK);
+			return (code == LLM_STRAT_CHRONO_FLANK || code == LLM_STRAT_CHRONOSPHERE);
 		case STRUCT_SHIP_YARD:
 		case STRUCT_SUB_PEN:
 			return (code == LLM_STRAT_CRUISER_SIEGE);
@@ -2535,7 +2587,8 @@ bool LLMStrategist_PrefersStructure(int struct_type)
 			// post-radar chain (radar -> tech centre -> helipad) ahead of the
 			// service depot / second MCV.
 			return (code == LLM_STRAT_CHRONO_FLANK || code == LLM_STRAT_CRUISER_SIEGE ||
-				code == LLM_STRAT_PHASE_INFILTRATION || code == LLM_STRAT_TANYA_DROP);
+				code == LLM_STRAT_PHASE_INFILTRATION || code == LLM_STRAT_TANYA_DROP ||
+				code == LLM_STRAT_CHRONOSPHERE);
 		default:
 			return false;
 	}
@@ -2627,6 +2680,123 @@ static void StratOrderInfantryAttackTarget(InfantryClass* inf, TARGET target, bo
 	inf->Assign_Mission(MISSION_ATTACK);
 }
 
+//----------------------------------------------------------------------------
+// AIBoost 25.12 (user): harvester protection - "часть танков остаётся рядом
+// с НПЗ". A small guard detachment (1 tank per harvester, max 3) stays near
+// our harvesters and shoots any enemy vehicle that comes close. Guard tanks
+// are EXCLUDED from the tank-rush / harvester-hunt waves, so the rush is only
+// weakened while our harvesters live; when the last harvester dies the guards
+// are released and rejoin the wave.
+//----------------------------------------------------------------------------
+static UnitClass* g_HarvGuard[HOUSE_COUNT][3];
+
+static bool StratIsHarvGuard(HouseClass* house, UnitClass* u)
+{
+	if (house == NULL || u == NULL) return false;
+	int id = house->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return false;
+	for (int k = 0; k < 3; k++) {
+		if (g_HarvGuard[id][k] == u) return true;
+	}
+	return false;
+}
+
+static void StratUpdateHarvesterGuards(HouseClass* house)
+{
+	if (house == NULL) return;
+	int id = house->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return;
+
+	// Throttle: once per 90 frames (~1.5 s), same cadence as the directive orders.
+	static long s_LastGuardFrame[HOUSE_COUNT] = {};
+	long frame = Frame;
+	if (s_LastGuardFrame[id] > 0 && (frame - s_LastGuardFrame[id]) < 90) return;
+	s_LastGuardFrame[id] = frame;
+
+	// Our living harvesters.
+	int harvCount = 0;
+	UnitClass* firstHarv = NULL;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (u->Class->Type != UNIT_HARVESTER) continue;
+		harvCount++;
+		if (firstHarv == NULL) firstHarv = u;
+	}
+
+	// No harvesters left: release the guards (they rejoin the rush).
+	if (harvCount == 0) {
+		for (int k = 0; k < 3; k++) g_HarvGuard[id][k] = NULL;
+		return;
+	}
+
+	// Clear dead slots first, then pick guards: free combat vehicles (same
+	// filter as the rush), 1 per harvester, max 3.
+	for (int k = 0; k < 3; k++) {
+		if (g_HarvGuard[id][k] != NULL && !StratObjectAlive(g_HarvGuard[id][k])) {
+			g_HarvGuard[id][k] = NULL;
+		}
+	}
+	int slots = (harvCount < 3) ? harvCount : 3;
+	int picked = 0;
+	for (int i = 0; i < Units.Count() && picked < slots; i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (u->Team) continue;
+		UnitType type = u->Class->Type;
+		if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
+		if (StratIsHarvGuard(house, u)) continue;
+		// Never pull a tank that is already attacking something.
+		if (u->Mission == MISSION_ATTACK) continue;
+		g_HarvGuard[id][picked] = u;
+		picked++;
+	}
+	for (int k = picked; k < 3; k++) g_HarvGuard[id][k] = NULL;
+
+	// Threat: nearest enemy combat vehicle close to any of our harvesters.
+	UnitClass* threat = NULL;
+	int bestDist = 9999;
+	COORDINATE hc = firstHarv->Center_Coord();
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) == house) continue;
+		HouseClass* uh = StratHouseOf(u);
+		if (uh != NULL && house->Is_Ally(uh)) continue;
+		UnitType type = u->Class->Type;
+		if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
+		int d = StratCoordGridDist(u->Center_Coord(), hc);
+		if (d < bestDist) {
+			bestDist = d;
+			threat = u;
+		}
+	}
+	bool underThreat = (threat != NULL && bestDist <= 15);
+
+	// Order the guards: shoot the threat, otherwise post up on the harvester.
+	COORDINATE postCoord = hc;
+	for (int k = 0; k < slots; k++) {
+		UnitClass* g = g_HarvGuard[id][k];
+		if (g == NULL) continue;
+		if (underThreat) {
+			TARGET tt = threat->As_Target();
+			if (g->Mission != MISSION_ATTACK || g->TarCom != tt) {
+				g->Assign_Target(tt);
+				g->Assign_Mission(MISSION_ATTACK);
+			}
+		} else {
+			if (g->Mission != MISSION_MOVE || g->NavCom != ::As_Target(postCoord)) {
+				g->Assign_Destination(::As_Target(postCoord));
+				g->Assign_Mission(MISSION_MOVE);
+			}
+		}
+	}
+}
+
+//----------------------------------------------------------------------------
+// Tank-rush orders. Guard tanks (g_HarvGuard) stay behind to protect our
+// harvesters; the rest of the wave attacks exposed enemy harvesters first
+// (user request) and falls back to the building target.
+//----------------------------------------------------------------------------
 static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
 {
 	int ex = 0, ey = 0;
@@ -2634,6 +2804,23 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 
 	BuildingClass* target = StratFindTargetBuilding(enemy, d.air_target_type);
 	TARGET tgt = (target != NULL) ? target->As_Target() : TARGET_NONE;
+
+	// AIBoost 25.12 (user): "танки должны атаковать ор-траки врага, а не главное
+	// здание" - an exposed enemy harvester (out in the field, away from enemy
+	// buildings) is the preferred target: it starves the enemy economy and is
+	// worth more than chewing a concrete wall. Fall back to the building target
+	// when no enemy harvester is exposed.
+	bool exposedOnly = true;
+	UnitClass* enemyHarv = StratFindAnyHarvester(enemy, &exposedOnly);
+	TARGET rushTgt = (enemyHarv != NULL) ? enemyHarv->As_Target() : tgt;
+	if (enemyHarv != NULL) {
+		static ULONG lastHarvLogMs = 0;
+		ULONG now = GetTickCount();
+		if ((long)(now - lastHarvLogMs) >= 30000L) {
+			lastHarvLogMs = now;
+			StratLogInfo("TankRush: house=%d targeting exposed enemy harvester instead of building", (int)house->ID);
+		}
+	}
 
 	int wx = 0, wy = 0;
 	StratComputeFlankWaypoint(d.attack_side, ex, ey, wx, wy);
@@ -2644,6 +2831,7 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
 		if (u->Team) continue; // only free tanks, keep AI Boost teams intact
+		if (StratIsHarvGuard(house, u)) continue; // AIBoost 25.12: guards stay near our harvesters
 		UnitType type = u->Class->Type;
 		if (type == UNIT_HARVESTER || type == UNIT_MCV || type == UNIT_MINELAYER ||
 			type == UNIT_MRJ || type == UNIT_MGG || type == UNIT_TRUCK) continue;
@@ -2656,12 +2844,33 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 				u->Assign_Destination(waypointTgt);
 				u->Assign_Mission(MISSION_MOVE);
 			}
-		} else if (tgt != TARGET_NONE) {
-			if (u->Mission != MISSION_ATTACK || u->TarCom != tgt) {
-				u->Assign_Target(tgt);
+		} else if (rushTgt != TARGET_NONE) {
+			if (u->Mission != MISSION_ATTACK || u->TarCom != rushTgt) {
+				u->Assign_Target(rushTgt);
 				u->Assign_Mission(MISSION_ATTACK);
 			}
 		}
+	}
+}
+
+//----------------------------------------------------------------------------
+// AIBoost 25.12 (user): "он почему-то дропнул таню, хотя можно было по земле"
+// - walk Tanya to the fight ON FOOT with the tank wave. Same orders as
+// TANYA_GROUND but WITHOUT the directive/economy gate: used as the fallback
+// whenever the Chinook drop is not justified (small land map - see
+// StratTanyaDropJustified), so the existing Tanyas still join the push.
+//----------------------------------------------------------------------------
+static void StratOrderTanyaWalk(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
+{
+	BuildingClass* target = StratFindTargetBuilding(enemy, d.air_target_type);
+	TARGET tgt = (target != NULL) ? target->As_Target() : TARGET_NONE;
+	if (tgt == TARGET_NONE) return;
+
+	for (int i = 0; i < Infantry.Count(); i++) {
+		InfantryClass* inf = Infantry.Ptr(i);
+		if (!StratObjectAlive(inf) || StratHouseOf(inf) != house) continue;
+		if (inf->Class->Type != INFANTRY_TANYA) continue;
+		StratOrderInfantryAttackTarget(inf, tgt, true);
 	}
 }
 
@@ -2676,17 +2885,7 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 static void StratOrderTanyaGround(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
 {
 	if (!LLMStrategist_WantsTanyaGround(house)) return;
-
-	BuildingClass* target = StratFindTargetBuilding(enemy, d.air_target_type);
-	TARGET tgt = (target != NULL) ? target->As_Target() : TARGET_NONE;
-	if (tgt == TARGET_NONE) return;
-
-	for (int i = 0; i < Infantry.Count(); i++) {
-		InfantryClass* inf = Infantry.Ptr(i);
-		if (!StratObjectAlive(inf) || StratHouseOf(inf) != house) continue;
-		if (inf->Class->Type != INFANTRY_TANYA) continue;
-		StratOrderInfantryAttackTarget(inf, tgt, true);
-	}
+	StratOrderTanyaWalk(house, enemy, d);
 }
 
 static void StratOrderHuntHarvesters(HouseClass* house, HouseClass* enemy)
@@ -2698,6 +2897,7 @@ static void StratOrderHuntHarvesters(HouseClass* house, HouseClass* enemy)
 	for (int i = 0; i < Units.Count(); i++) {
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (StratIsHarvGuard(house, u)) continue; // AIBoost 25.12: guards stay near our harvesters
 		UnitType type = u->Class->Type;
 		if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
 		StratOrderUnitAttackTarget(u, ht, true);
@@ -3369,6 +3569,202 @@ static void StratOrderChronoFlank(HouseClass* house, HouseClass* enemy, const St
 	}
 }
 
+//============================================================================
+// CHRONOSPHERE trap script (AIBoost 25.12, user requirement).
+//
+// While the CHRONOSPHERE directive is active and the Chronosphere is charged,
+// one key enemy unit is removed from the fight:
+//   1. Enemy MCV present  -> the MCV is the target.
+//   2. No MCV but the enemy owns a repair depot: it may rebuild an MCV, so
+//      the trap waits up to 2x the MCV build time (g_ChronoTrapWait*) before
+//      it settles for the ore truck.
+//   3. No MCV (no depot, or the wait expired): the same script runs on an ore
+//      truck (harvester).
+// The target is ALWAYS teleported right under our own tanks and the nearby
+// combat vehicles are ordered to shoot it down (no on-the-spot destruction:
+// the engine cannot drown land units through the teleport anyway).
+//============================================================================
+
+static UnitClass* StratFindEnemyMCV(HouseClass* enemy)
+{
+	if (enemy == NULL) return NULL;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != enemy) continue;
+		if (u->Class->Type == UNIT_MCV) return u;
+	}
+	return NULL;
+}
+
+// Our combat vehicle closest to `nearTo` - the anchor for the "drop under our
+// tanks" destination.
+static UnitClass* StratFindNearestOwnCombatVehicle(HouseClass* house, UnitClass* nearTo)
+{
+	if (house == NULL || nearTo == NULL) return NULL;
+	UnitClass* best = NULL;
+	int bestDist = 0x7FFFFFFF;
+	COORDINATE nearCoord = nearTo->Center_Coord();
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (!StratIsCombatVehicle(u->Class->Type)) continue;
+		int d = StratCoordGridDist(u->Center_Coord(), nearCoord);
+		if (d < bestDist) {
+			bestDist = d;
+			best = u;
+		}
+	}
+	return best;
+}
+
+static void StratFireChronoTrap(HouseClass* house, HouseClass* enemy)
+{
+	if (house == NULL || enemy == NULL || house->IsHuman) return;
+	if (!LLMStrategist_StrategyIs(LLM_STRAT_CHRONOSPHERE)) return;
+	// Allies only.
+	if (house->ActLike == HOUSE_USSR || house->ActLike == HOUSE_UKRAINE || house->ActLike == HOUSE_BAD) {
+		return;
+	}
+	// The Chronosphere must exist and be charged.
+	if (!house->SuperWeapon[SPC_CHRONOSPHERE].Is_Present()) return;
+	if (!house->SuperWeapon[SPC_CHRONOSPHERE].Is_Ready()) return;
+
+	int id = house->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return;
+
+	// 1) Enemy MCV first.
+	UnitClass* target = StratFindEnemyMCV(enemy);
+	if (target != NULL) {
+		// An MCV is on the field: any pending "wait for a rebuild" window ends.
+		g_ChronoTrapWaitActive[id] = false;
+		g_ChronoTrapWaitUntilMs[id] = 0;
+	} else {
+		// 2) No MCV: with a repair depot the enemy can rebuild one - wait up to
+		//    2x the MCV build time before settling for the ore truck.
+		if (StratHouseHasBuilding(enemy, STRUCT_REPAIR)) {
+			DWORD now = GetTickCount();
+			if (!g_ChronoTrapWaitActive[id]) {
+				g_ChronoTrapWaitActive[id] = true;
+				int mcvTicks = UnitTypeClass::As_Reference(UNIT_MCV).Time_To_Build(enemy->ActLike);
+				if (mcvTicks <= 0) mcvTicks = 90 * TICKS_PER_SECOND;
+				DWORD waitMs = (DWORD)(((DWORD)mcvTicks * 2 * 1000) / TICKS_PER_SECOND);
+				g_ChronoTrapWaitUntilMs[id] = now + waitMs;
+				StratLogInfo("ChronoTrap: house=%d no enemy MCV but repair depot present - waiting %lu ms (2x MCV build time) for a rebuild",
+					id, (unsigned long)waitMs);
+			}
+			if ((LONG)(now - g_ChronoTrapWaitUntilMs[id]) < 0) {
+				return;	// still inside the wait window: keep the charge
+			}
+			StratLogInfo("ChronoTrap: house=%d rebuild wait expired - falling back to the ore truck", id);
+		}
+		// 3) Ore truck (harvester) as the fallback target.
+		target = StratFindAnyHarvester(enemy);
+	}
+	if (target == NULL) return;
+
+	const char* tname = (target->Class->Type == UNIT_MCV) ? "MCV" : "ore truck";
+
+	// Drop the target right under our own tanks so they can shoot it.
+	CELL destCell = 0;
+	UnitClass* anchor = StratFindNearestOwnCombatVehicle(house, target);
+	if (anchor != NULL) {
+		CELL anchorCell = Coord_Cell(anchor->Center_Coord());
+		// First free cell adjacent to the anchor tank.
+		static const int dxs[8] = { -1, 0, 1, -1, 1, -1, 0, 1 };
+		static const int dys[8] = { -1, -1, -1, 0, 0, 1, 1, 1 };
+		for (int f = 0; f < 8; f++) {
+			int x = Cell_X(anchorCell) + dxs[f];
+			int y = Cell_Y(anchorCell) + dys[f];
+			if (x < Map.MapCellX || y < Map.MapCellY) continue;
+			if (x >= Map.MapCellX + Map.MapCellWidth || y >= Map.MapCellY + Map.MapCellHeight) continue;
+			CELL c = XY_Cell(x, y);
+			if (!Map.In_Radar(c)) continue;
+			if (target->Can_Enter_Cell(c) == MOVE_OK) {
+				destCell = c;
+				break;
+			}
+		}
+		if (destCell == 0) {
+			destCell = Map.Nearby_Location(anchorCell, SPEED_WHEEL, -1, MZONE_NORMAL, false);
+		}
+	}
+	if (destCell == 0) {
+		// No combat vehicle anywhere: drop near our base instead.
+		int bx = 0, by = 0;
+		if (!StratGetHouseBaseCell(house, bx, by)) return;
+		destCell = Map.Nearby_Location(XY_Cell(bx, by), SPEED_WHEEL, -1, MZONE_NORMAL, false);
+	}
+	if (destCell == 0) return;
+
+	// Fire: consume the charge, flash, teleport the target onto the drop cell.
+	house->SuperWeapon[SPC_CHRONOSPHERE].Discharged(false);
+	target->Teleport_To(destCell);
+	Scen.Do_BW_Fade();
+	Sound_Effect(VOC_CHRONO, target->Center_Coord());
+
+	// Order the nearby combat vehicles to shoot the dropped unit down.
+	TARGET tt = target->As_Target();
+	COORDINATE dropCoord = Cell_Coord(destCell);
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (!StratIsCombatVehicle(u->Class->Type)) continue;
+		if (StratCoordGridDist(u->Center_Coord(), dropCoord) > 20) continue;
+		if (u->Team) u->Team->Remove(u);
+		u->Assign_Target(tt);
+		u->Assign_Mission(MISSION_ATTACK);
+	}
+	StratLogInfo("ChronoTrap: house=%d dropped enemy %s under our tanks at cell (%d,%d)",
+		id, tname, Cell_X(destCell), Cell_Y(destCell));
+}
+
+//----------------------------------------------------------------------------
+// AIBoost 25.12 (user): "он почему-то дропнул таню, хотя можно было по земле"
+// - a Chinook drop only pays off when the enemy cannot be reached on foot: a
+// large map or water-separated bases. On a small land map Tanya walks with the
+// tank wave instead (StratOrderTanyaWalk). The map is scanned once per match
+// with a stride-2 pass over the full cell array; cells with LAND_NONE are
+// outside the playable area and are skipped.
+//----------------------------------------------------------------------------
+static bool StratTanyaDropJustified(void)
+{
+	static long cachedMatchId = -1;
+	static bool cached = false;
+	long cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	if (cachedMatchId == cur) return cached;
+
+	bool ok = false;
+	int step = 2;
+	int inMap = 0, water = 0;
+	int minX = MAP_CELL_W, maxX = -1, minY = MAP_CELL_H, maxY = -1;
+	for (int y = 0; y < MAP_CELL_H; y += step) {
+		for (int x = 0; x < MAP_CELL_W; x += step) {
+			LandType land = Map[XY_Cell(x, y)].Land_Type();
+			if (land == LAND_NONE) continue;	// outside the playable map
+			inMap++;
+			if (land == LAND_WATER) water++;
+			if (x < minX) minX = x;
+			if (x > maxX) maxX = x;
+			if (y < minY) minY = y;
+			if (y > maxY) maxY = y;
+		}
+	}
+	if (inMap > 0 && maxX >= minX && maxY >= minY) {
+		long area = (long)inMap * step * step;				// real map cells
+		long w = (long)(maxX - minX + 1) * step;
+		long h = (long)(maxY - minY + 1) * step;
+		int waterPct = water * 100 / inMap;
+		bool waterMap = (waterPct >= 8);					// real water separation
+		bool bigMap = (area >= (96L * 96L));				// long walks justify the Chinook
+		ok = waterMap || bigMap;
+		StratLogInfo("TanyaDrop gate: match=%ld map=%ldx%ld water%%=%d%% drop=%s",
+			(long)cur, w, h, waterPct, ok ? "justified" : "BLOCKED - Tanya walks with the wave");
+	}
+	cached = ok;
+	cachedMatchId = cur;
+	return cached;
+}
+
 static void StratApplyDirective(HouseClass* house)
 {
 	if (house == NULL || house->IsHuman) return;
@@ -3435,6 +3831,11 @@ static void StratApplyDirective(HouseClass* house)
 		case LLM_STRAT_CHRONO_FLANK:
 			StratOrderChronoFlank(house, enemy, d);
 			break;
+		case LLM_STRAT_CHRONOSPHERE:
+			// Trap script: charged Chronosphere removes the enemy MCV (or ore
+			// truck) - teleported under our tanks and shot down.
+			StratFireChronoTrap(house, enemy);
+			break;
 		default:
 			break;
 	}
@@ -3453,7 +3854,14 @@ static void StratApplyDirective(HouseClass* house)
 	// Only the death of the Chinook/Tanya or a finished drop cycle ends it; the
 	// next cycle then reloads while the new directive is being executed in
 	// parallel.
-	StratOrderTanyaDrop(house, enemy, d);
+	// AIBoost 25.12 (user): the drop only runs where it makes sense. On a small
+	// land map (no water, enemy reachable on foot) Tanya walks with the tank
+	// wave instead of being flown by a Chinook - see StratTanyaDropJustified.
+	if (StratTanyaDropJustified()) {
+		StratOrderTanyaDrop(house, enemy, d);
+	} else {
+		StratOrderTanyaWalk(house, enemy, d);
+	}
 }
 
 void LLMStrategist_HouseTick(HouseClass* house)
@@ -3501,6 +3909,10 @@ void LLMStrategist_HouseTick(HouseClass* house)
 			}
 		}
 	}
+
+	// AIBoost 25.12 (user): harvester protection runs on its own cadence and
+	// independently of the LLM directive (also before the first directive).
+	StratUpdateHarvesterGuards(house);
 
 	// Apply the currently published directive to this house's forces.
 	StratApplyDirective(house);

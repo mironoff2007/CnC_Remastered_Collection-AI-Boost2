@@ -319,6 +319,43 @@ DiffType HouseClass::Assign_Handicap(DiffType handicap)
 		BuildSpeedBias = Rule.Diff[handicap].BuildSpeedBias * Rule.GameSpeedBias;
 	}
 
+	/*
+	**	AIBOOST (25.12): Skirmish / online economy parity.
+	**
+	**	Computer houses no longer carry hidden economic advantages in
+	**	skirmish and multiplayer: they pay and build with exactly the same
+	**	cost / build-time multipliers as the human player (including the
+	**	faction bias the human picked - the Soviet 10% cost discount only
+	**	applies when the human plays Soviet too). The only deliberate
+	**	advantage left is on the hardest setting (bot handicap == DIFF_EASY,
+	**	i.e. skirmish "Hard"): a 25% economy boost - pays 25% less and
+	**	builds 25% faster. Combat biases (firepower / armor / ROF / speed)
+	**	stay exactly as assigned above, so difficulty still shapes combat
+	**	strength. Campaign (GAME_NORMAL) keeps the original behaviour.
+	*/
+	if (Session.Type != GAME_NORMAL && !IsHuman) {
+		fixed boost = (handicap == DIFF_EASY) ? fixed(3, 4) : fixed(1);
+		HouseClass const * human = NULL;
+		for (HousesType h = HOUSE_FIRST; h < HOUSE_COUNT; h++) {
+			HouseClass const * hp = HouseClass::As_Pointer(h);
+			if (hp != NULL && hp->IsHuman && !hp->IsDefeated) {
+				human = hp;
+				break;
+			}
+		}
+		if (human != NULL) {
+			CostBias = human->CostBias * boost;
+			BuildSpeedBias = human->BuildSpeedBias * boost;
+		} else {
+			// No human house assigned yet (e.g. the call from HouseClass::Create
+			// during scenario init): fall back to the scenario's player-side
+			// difficulty values so the result is still parity-based. The real
+			// assignment in SCENARIO.CPP / the DLL interface overwrites this.
+			CostBias = Rule.Diff[Scen.Difficulty].CostBias * boost;
+			BuildSpeedBias = Rule.Diff[Scen.Difficulty].BuildSpeedBias * Rule.GameSpeedBias * boost;
+		}
+	}
+
 	return(old);
 }
 
@@ -2933,6 +2970,29 @@ bool HouseClass::Has_Active_Factory_Product(RTTIType type_rtti)
 		}
 	}
 	return(false);
+}
+
+
+/***********************************************************************************************
+ * HouseClass::AI_MainTankType -- The skirmish tank doctrine's main battle tank.                *
+ *                                                                                             *
+ *    Returns the main battle tank the AI_Unit tank doctrine (25.12) would build right now,     *
+ *    or UNIT_NONE when no main battle tank is available at the current faction / tech level.   *
+ *    Faction-dependent via Can_Build; the cheapest / earliest-available candidate wins:        *
+ *    Allied light tank (1TNK), Soviet heavy tank (3TNK), Allied medium tank (2TNK). The        *
+ *    Mammoth (4TNK / UNIT_HTANK) is deliberately NOT a main tank - it is a small standing      *
+ *    quota on top of the doctrine.                                                            *
+ *=============================================================================================*/
+UnitType HouseClass::AI_MainTankType(void) const
+{
+	static UnitType const candidates[] = { UNIT_LTANK, UNIT_MTANK, UNIT_MTANK2 };
+	for (int ci = 0; ci < (int)(sizeof(candidates) / sizeof(candidates[0])); ci++) {
+		UnitTypeClass const * utype = &UnitTypeClass::As_Reference(candidates[ci]);
+		if (Can_Build(utype, ActLike) && utype->Level <= (unsigned)Control.TechLevel) {
+			return(candidates[ci]);
+		}
+	}
+	return(UNIT_NONE);
 }
 
 
@@ -6725,6 +6785,12 @@ bool HouseClass::AI_Raise_Power(UrgencyType urgency) const
 		if (urgency >= _types[i].Urgency) {
 			BuildingClass * b = Find_Building(_types[i].Structure);
 			if (b != NULL) {
+				// AIBoost 25.12 (user): log every AI sale (see AI_Raise_Money).
+				if (AILog.IsEnabled()) {
+					AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+						"AI_Raise_Power: house=%d selling STRUCT=%d (urgency=%d) for power",
+						(int)ID, (int)_types[i].Structure, (int)urgency);
+				}
 				b->Sell_Back(1);
 				return(true);
 			}
@@ -6796,6 +6862,13 @@ bool HouseClass::AI_Raise_Money(UrgencyType urgency) const
 		if (urgency >= _types[i].Urgency) {
 			b = Find_Building(_types[i].Structure);
 			if (b != NULL) {
+				// AIBoost 25.12 (user): log every AI sale - the 25.12 kennel
+				// build->sell->rebuild churn was invisible in the action log.
+				if (AILog.IsEnabled()) {
+					AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+						"AI_Raise_Money: house=%d selling STRUCT=%d (urgency=%d) for cash",
+						(int)ID, (int)_types[i].Structure, (int)urgency);
+				}
 				b->Sell_Back(1);
 				return(true);
 			}
@@ -7041,7 +7114,22 @@ int HouseClass::AI_Building(void)
 
 		//Lets do the build stuff:
 		//Power
-		if (Power <= Drain + AIPowerPlus) {
+		// AIBoost 25.12 (user): stop the power-plant spam. BQuantity counts every power
+		// plant this house has CREATED (mature + rising + still in production), so their
+		// combined full output (POWR=+100, APWR=+200 per rules.ini) is the power the grid
+		// will have once they are all up. A brownout persists for the seconds a plant takes
+		// to rise, and the old condition re-queued a plant every tick during that window -
+		// the 25.12 game stacked 4xAPWR (2000cr) while bankrupt when ONE would have covered
+		// the deficit. Build another plant ONLY if a brownout AND even all created plants
+		// together cannot cover the drain.
+		int AIPotentialPower = (int)BQuantity[STRUCT_POWER] * 100
+			+ (int)BQuantity[STRUCT_ADVANCED_POWER] * 200;
+		if (Power <= Drain + AIPowerPlus && AIPotentialPower < Drain + AIPowerPlus) {
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+					"AI_Building power: house=%d power=%d drain=%d potential=%d powr=%d apwr=%d money=%ld",
+					(int)ID, Power, Drain, AIPotentialPower, (int)BQuantity[STRUCT_POWER], (int)BQuantity[STRUCT_ADVANCED_POWER], (long)money);
+			}
 			// AIBoost 24.12 (user): the SIMPLE power plant is the early-game
 			// backbone (cheap 2x2, 300 -> +100 power). But APWR must not turn
 			// into dead code again (the 24.12 strict-order pass made it a
@@ -7144,6 +7232,17 @@ int HouseClass::AI_Building(void)
 		// if (IsTiberiumShort && BQuantity[STRUCT_REFINERY] > 0 && UQuantity[UNIT_HARVESTER] == 0) {
 			// IsTiberiumShort = false;
 		// }
+		// AIBoost 25.12 (user): the two IsTiberiumShort fixes above were committed
+		// commented-out (e3994b39), so the flag latched on the first failed harvester
+		// scan and NEVER cleared. Latched + credits < 2000 => Check_Raise_Money fires
+		// URGENCY_LOW every tick => AI_Raise_Money sells the KENN (first on the sell
+		// list) => AI_Building sees BQuantity[KENN]==0 and rebuilds it: the 25.12
+		// 20:47 game ran 55x build->sell->rebuild (~2s per cycle) and burned the bot
+		// bankrupt - 2 tanks in 7 minutes. Both resets are re-enabled below / in
+		// UnitClass::AI; the sell paths now log so the churn is verifiable.
+		if (IsTiberiumShort && BQuantity[STRUCT_REFINERY] > 0 && UQuantity[UNIT_HARVESTER] == 0) {
+			IsTiberiumShort = false;
+		}
 
 		//refinery
 		// AIBoost rigid build order: the second refinery (phase 6) waits for the dock
@@ -7552,7 +7651,11 @@ int HouseClass::AI_Building(void)
 		//radar
 		// AIBoost rigid build order: radar (and everything air/tech) waits for the dock
 		// phase and the rest of the ordered buildout (phase 9 = last).
-		if (BQuantity[STRUCT_RADAR] < 1 && !AI_BuildOrderBlocked(STRUCT_RADAR)) {
+		// AIBoost 25.12 (user): under the ground-rush default / pure tank rush the
+		// radar starts the tech-centre/helipad/Chinook chain that starved the tank
+		// spam in the 25.12 22:33 match. Radar waits for an air/tech directive.
+		if (BQuantity[STRUCT_RADAR] < 1 && !AI_BuildOrderBlocked(STRUCT_RADAR)
+			&& !LLMStrategist_GroundRushActive()) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_RADAR);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome) && Power_Fraction() >= 1) {
 				choiceptr = BuildChoice.Alloc();
@@ -7591,8 +7694,12 @@ int HouseClass::AI_Building(void)
 		// rest of the ordered buildout; parity repair (planes without a landing spot
 		// would crash) bypasses the gate.
 		bool helipadParityShort = ((int)AQuantity[AIRCRAFT_LONGBOW] + (int)AQuantity[AIRCRAFT_TRANSPORT] > (int)BQuantity[STRUCT_HELIPAD]);
+		// AIBoost 25.12 (user): no helipad under the ground-rush doctrine - this
+		// gate (a lone pillbox was enough) built the 25.12 22:33 helipad BEFORE
+		// the first LLM directive and started the pointless Chinook chain.
 		if (((BQuantity[STRUCT_CAMOPILLBOX] + BQuantity[STRUCT_PILLBOX]) > 0 ||
 			LLMStrategist_WantsAirCombat() || LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop())
+			&& !LLMStrategist_GroundRushActive()
 			&& BQuantity[STRUCT_HELIPAD] < AIHelipadAlliedLimit
 			&& (!AI_BuildOrderBlocked(STRUCT_HELIPAD) || helipadParityShort)) {
 
@@ -7774,6 +7881,13 @@ int HouseClass::AI_Building(void)
 			for (int pi = 0; pi < (int)(sizeof(LLMPreferredStructures) / sizeof(LLMPreferredStructures[0])); pi++) {
 				StructType st = LLMPreferredStructures[pi];
 				if (!LLMStrategist_PrefersStructure((int)st)) continue;
+				// AIBoost (25.12): the CHRONOSPHERE trap strategy queues its
+				// Chronosphere only while the tank line can hold the enemy and
+				// the economy is not starving the tank spam
+				// (LLMStrategist_WantsChronosphere). CHRONO_FLANK keeps the
+				// old ungated behaviour.
+				if (st == STRUCT_CHRONOSPHERE && LLMStrategist_StrategyIs(LLM_STRAT_CHRONOSPHERE)
+					&& !LLMStrategist_WantsChronosphere(this)) continue;
 				// AIBoost rigid build order: directive-preferred structures must not
 				// jump the ordered phases (this block used to queue a 2nd barracks /
 				// tech / pads / flame turrets at URGENCY_HIGH while refinery / factory
@@ -8301,14 +8415,61 @@ int HouseClass::AI_Unit(void)
 		}
 	}
 
+	// AIBoost 25.12 (user): "Если ore track меньше чем ore factory, можно удалить
+	// ore factory и построить, чтобы не снижать спам танков" - harvester deficit
+	// repair. Every NEW refinery completes with a FREE harvester (Grand_Opening),
+	// so when harvesters < refineries we sell one refinery and let the normal
+	// build order rebuild it (the AI_Building refinery gate re-selects it
+	// automatically once BQuantity drops). The deficit is repaired without
+	// queueing a 1400-credit harvester in the war factory, so the tank spam
+	// never slows down. 90 s cooldown per house. Skirmish only.
+	if (!IsHuman && Session.Type != GAME_NORMAL) {
+		static DWORD s_HarvRepairLastMs[HOUSE_COUNT] = {};
+		DWORD nowMs = GetTickCount();
+		if ((long)(nowMs - s_HarvRepairLastMs[ID]) >= 90000L &&
+			BQuantity[STRUCT_REFINERY] > 0 &&
+			(int)UQuantity[UNIT_HARVESTER] < (int)BQuantity[STRUCT_REFINERY]) {
+			for (int index = 0; index < Buildings.Count(); index++) {
+				BuildingClass* b = Buildings.Ptr(index);
+				if (b == NULL || !(b->House == this) || b->Class->Type != STRUCT_REFINERY) continue;
+				if (b->IsInLimbo || b->IsGoingToBlow || b->Strength <= 0) continue;
+				if (b->Mission == MISSION_DECONSTRUCTION) continue;
+				if (AILog.IsEnabled()) {
+					AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+						"AI_Unit: house=%d harvester deficit (%d HARV < %d PROC) - selling refinery for a free rebuild (Grand_Opening)",
+						(int)ID, (int)UQuantity[UNIT_HARVESTER], (int)BQuantity[STRUCT_REFINERY]);
+				}
+				b->Sell_Back(1);
+				s_HarvRepairLastMs[ID] = nowMs;
+				break;
+			}
+		}
+	}
+
 	// Make extra harvesters
 	if (!IsHuman) {
 		if (IQ >= Rule.IQHarvester && !IsTiberiumShort && BQuantity[STRUCT_REFINERY] > 0) {
-			if ((int)UQuantity[UNIT_HARVESTER] < (int)Rule.AIHarvesterMaxLimit) {
-				if ((int)UQuantity[UNIT_HARVESTER] < (int)(BQuantity[STRUCT_REFINERY] * Rule.AIHarvesterMultiplier) || (int)UQuantity[UNIT_HARVESTER] < 2) {
-					if (UnitTypeClass::As_Reference(UNIT_HARVESTER).Level <= (unsigned)Control.TechLevel) {
-						BuildUnit = UNIT_HARVESTER;
-						return(TICKS_PER_SECOND);
+			// AIBoost 25.12: only queue a harvester while a LIVING war factory can
+			// actually build it (HARV prerequisite: weap+proc). Without this the
+			// gate re-armed BuildUnit=HARVESTER every tick while no producer
+			// existed and the AI_Unit watchdog cleared it again - 1412 clear
+			// cycles in the 25.12 22:33 match.
+			if (Has_Live_Producer(RTTI_UNITTYPE)) {
+				if ((int)UQuantity[UNIT_HARVESTER] < (int)Rule.AIHarvesterMaxLimit) {
+					// AIBoost 25.12 (user): while harvesters < refineries the
+					// deficit is repaired by the sell/rebuild block above (free
+					// harvester from Grand_Opening) - do NOT spend factory time
+					// on it, the tank spam keeps running.
+					bool deficitRepair = (Session.Type != GAME_NORMAL) &&
+						((int)UQuantity[UNIT_HARVESTER] < (int)BQuantity[STRUCT_REFINERY]);
+					int harvQuota = (Session.Type == GAME_NORMAL)
+						? (int)(BQuantity[STRUCT_REFINERY] * Rule.AIHarvesterMultiplier)
+						: (int)BQuantity[STRUCT_REFINERY];
+					if (!deficitRepair && ((int)UQuantity[UNIT_HARVESTER] < harvQuota || (int)UQuantity[UNIT_HARVESTER] < 2)) {
+						if (UnitTypeClass::As_Reference(UNIT_HARVESTER).Level <= (unsigned)Control.TechLevel) {
+							BuildUnit = UNIT_HARVESTER;
+							return(TICKS_PER_SECOND);
+						}
 					}
 				}
 			}
@@ -8425,6 +8586,55 @@ int HouseClass::AI_Unit(void)
 	}
 
 	if (IsBaseBuilding) {
+
+		// AIBOOST (25.12): Deterministic main-battle-tank doctrine for computer
+		// houses in skirmish / online (campaign keeps the weighted pick below).
+		// The 24.12 match showed why: the weighted random pick let support
+		// units and expensive heavy tanks dilute the war-factory queue - 102
+		// infantry starts vs 7 tanks in one game. Now, whenever a living war
+		// factory exists and a main battle tank is available, the queue
+		// deterministically gets that tank. Heavy tanks (Mammoth) are a small
+		// standing quota (max 4) that may only be bought out of a surplus
+		// which still covers the next main tank. While the main tank is not
+		// affordable, the AI holds the queue and saves for it instead of
+		// draining credits on anything else.
+		if (!IsHuman && Session.Type != GAME_NORMAL && AILLMNavyDecision != LLM_NAVY_ONLY
+			&& Has_Live_Producer(RTTI_UNITTYPE)) {
+			UnitType mainTank = AI_MainTankType();
+			if (mainTank != UNIT_NONE) {
+				int mainCost = (int)(UnitTypeClass::As_Reference(mainTank).Cost_Of() * CostBias);
+				UnitType pick = mainTank;
+
+				// Heavy-tank quota: a few Mammoths as punch, never the spam unit.
+				if ((int)UQuantity[UNIT_HTANK] < 4
+					&& Can_Build(&UnitTypeClass::As_Reference(UNIT_HTANK), ActLike)
+					&& UnitTypeClass::As_Reference(UNIT_HTANK).Level <= (unsigned)Control.TechLevel) {
+					int heavyCost = (int)(UnitTypeClass::As_Reference(UNIT_HTANK).Cost_Of() * CostBias);
+					if (Available_Money() >= mainCost + heavyCost) {
+						pick = UNIT_HTANK;
+					}
+				}
+
+				if (Available_Money() < mainCost) {
+					// Not enough credits yet: hold the queue and save for the
+					// tank instead of spending on anything else (the existing
+					// harvesters keep the income flowing).
+					return(TICKS_PER_SECOND);
+				}
+
+				BuildUnit = pick;
+
+				if (AILog.IsEnabled()) {
+					const char* tname = UnitTypeClass::As_Reference(BuildUnit).Name();
+					AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+						"AI_Unit tank doctrine: house=%d, building unit=%d (%s), cur_units=%d, money=%d",
+						(int)ID, (int)BuildUnit, tname ? tname : "???", CurUnits, Available_Money());
+				}
+				return(TICKS_PER_SECOND);
+			}
+			// No main battle tank at this faction / tech level - fall through
+			// to the weighted pick below (support units etc.).
+		}
 
 		int counter[UNIT_COUNT];
 		int total = 0;
@@ -8816,6 +9026,31 @@ int HouseClass::AI_Infantry(void)
 		// return(TICKS_PER_SECOND);
 	// }
 
+	// AIBOOST (25.12): skirmish tank reserve (economy-parity change). The war
+	// factory queue belongs to the tank doctrine (AI_Unit); infantry may only
+	// spend what is left AFTER the next main battle tank is covered, so a
+	// barracks flood can never starve the tank stream again (24.12 match:
+	// 102 infantry starts vs 7 tanks). While a tank is already queued or in
+	// production, infantry needs a clear surplus (2x tank price). Houses
+	// without a war factory yet keep the original behaviour (early defensive
+	// garrison). Campaign (GAME_NORMAL) is untouched.
+	if (!IsHuman && Session.Type != GAME_NORMAL && (int)BQuantity[STRUCT_WEAP] > 0) {
+		UnitType mainTank = AI_MainTankType();
+		if (mainTank != UNIT_NONE) {
+			int tankCost = (int)(UnitTypeClass::As_Reference(mainTank).Cost_Of() * CostBias);
+			int money = Available_Money();
+			if (money <= tankCost) {
+				// Cannot cover the next tank - save for it instead of infantry.
+				return(TICKS_PER_SECOND);
+			}
+			if ((BuildUnit != UNIT_NONE || UnitInProduction) && money <= tankCost * 2) {
+				// A tank is already ordered / building: infantry only out of a
+				// healthy surplus, never on top of the tank order.
+				return(TICKS_PER_SECOND);
+			}
+		}
+	}
+
 	//Primary stuff:
 	if (!InfantryInProduction) {
 		AICurrentSelectedBarrack++;
@@ -8977,6 +9212,15 @@ int HouseClass::AI_Infantry(void)
 						break;
 
 					case INFANTRY_TANYA:
+						// AIBoost 25.12 (user): no standing Tanya under the ground-rush
+						// default / TANK_RUSH - the 25.12 22:33 match queued Tanya right
+						// after the TANK_RUSH directive arrived, and she costs a tank.
+						// TANYA_GROUND keeps her (she walks with the wave); TANYA_DROP
+						// (GroundRushActive false) keeps the drop payload.
+						if (LLMStrategist_GroundRushActive()
+							&& !LLMStrategist_StrategyIs(LLM_STRAT_TANYA_GROUND)) {
+							break;
+						}
 						// Tanya is dual-role: she fights on the ground like normal infantry
 						// AND serves as the Chinook drop payload, so every computer house
 						// keeps a standing supply (not only while an LLM directive asks).
@@ -10883,6 +11127,17 @@ bool HouseClass::AI_BuildOrderBlocked(StructType st) const
 	if (st == STRUCT_WEAP) {
 		int have = (int)BQuantity[STRUCT_WEAP];
 		if (have < 1) return(false);
+		// AIBOOST (25.12): skirmish economy parity - extra war factories are a
+		// luxury. With the ore multiplier and the production hack gone (25.12),
+		// 4-8 factories would drain the credits the tank doctrine needs (the
+		// 24.12 match: 6 WEAP starts vs 7 tanks). Hold every factory beyond
+		// the first until the bot actually fields combat tanks (harvesters
+		// excluded). Campaign keeps the old phase rule below.
+		if (Session.Type != GAME_NORMAL) {
+			int combatTanks = (int)UQuantity[UNIT_LTANK] + (int)UQuantity[UNIT_MTANK]
+							+ (int)UQuantity[UNIT_MTANK2] + (int)UQuantity[UNIT_HTANK];
+			if (combatTanks < 3) return(true);
+		}
 		if (have < AIWarFactoryLimit) return(phase < 8);
 		return(false);
 	}
@@ -11861,6 +12116,14 @@ void HouseClass::AI_CalcDynamics(void)
 					TotalBoost = Rule.AIBoostIQLevel;
 				}
 			}
+		}
+
+		// AIBOOST (25.12): Skirmish / online economy parity - the bot mines ore
+		// at exactly the player's rate. The hidden tiberium multiplier
+		// (AIBoostIQLevel / dynamic boost) stays a campaign-only feature.
+		if (Session.Type != GAME_NORMAL) {
+			TotalBoost = 1;
+			DynamicBoost = 0;
 		}
 
 		//By Bast75 : Added ground war & naval war detection

@@ -540,6 +540,11 @@ class HouseClass {
 		// Used to detect stale Build*/InProduction state after a producer dies.
 		bool Has_Live_Producer(RTTIType rtti);
 		bool Has_Active_Factory_Product(RTTIType rtti);
+		// AIBOOST (25.12): the main battle tank the skirmish tank doctrine
+		// (AI_Unit) would build right now for this house, or UNIT_NONE when no
+		// main battle tank is available at the current faction / tech level.
+		// Shared by the doctrine itself and the AI_Infantry cash reserve.
+		UnitType AI_MainTankType(void) const;
 
 		// --- AIBoost: naval dock access (ore-silo chain + MCV fallback) ----------------
 		// The LLM useNavy decision demands a dock, but a dock needs a water-adjacent

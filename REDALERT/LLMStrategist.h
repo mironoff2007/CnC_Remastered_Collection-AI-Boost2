@@ -38,7 +38,8 @@ struct StrategicDirective {
 	bool valid = false;
 	// Variants of strategy:
 	// "TANK_RUSH", "TANYA_GROUND", "HUNT_HARVESTERS", "AIR_STRIKE", "TANYA_DROP",
-	// "DEFEND", "PHASE_INFILTRATION", "CRUISER_SIEGE", "SPY_SABOTAGE", "CHRONO_FLANK"
+	// "DEFEND", "PHASE_INFILTRATION", "CRUISER_SIEGE", "SPY_SABOTAGE", "CHRONO_FLANK",
+	// "CHRONOSPHERE"
 	std::string strategy = "TANK_RUSH";
 	// Variants of air_target_type: "CONYARD", "SILOS_REF", "POWER", "HARVESTERS"
 	std::string air_target_type = "CONYARD";
@@ -63,6 +64,7 @@ enum LLMStrategyCode {
 	LLM_STRAT_SPY_SABOTAGE = 7,
 	LLM_STRAT_CHRONO_FLANK = 8,
 	LLM_STRAT_TANYA_GROUND = 9,
+	LLM_STRAT_CHRONOSPHERE = 10,
 };
 
 //----------------------------------------------------------------------------
@@ -105,6 +107,12 @@ bool LLMStrategist_WantsSpySabotage(void); // SPY_SABOTAGE and no dogs near enem
 // the economy is reliable (income running) with a real tank force already on
 // the field. Used by AI_Infantry production and by the ground-push orders.
 bool LLMStrategist_WantsTanyaGround(HouseClass* house);
+
+// CHRONOSPHERE trap gate (Allies only): the Chronosphere is queued only while
+// the tank line can hold the enemy (a real tank force, at least on par with
+// the enemy's) and the economy is healthy enough not to starve the tank spam.
+// Consumed by HouseClass::AI_Building's directive-preferred structure loop.
+bool LLMStrategist_WantsChronosphere(HouseClass* house);
 
 // True when the active directive is a pure ground strategy (TANK_RUSH,
 // TANYA_GROUND, HUNT_HARVESTERS). Production gates use it to skip the
