@@ -411,6 +411,18 @@ void SidebarClass::Reload_Sidebar(void)
 		houseloaded = PlayerPtr->ActLike;
 	}
 
+	/*
+	**	ActLike can be a non-country house (HOUSE_NEUTRAL / HOUSE_JP /
+	**	HOUSE_MULTI1..8 -- the MP setup assigns the player's own multi-
+	**	house via HouseClass::Init_Data), but sidebarnames[] only covers
+	**	HOUSE_SPAIN..HOUSE_BAD. An unclamped index reads past the table
+	**	and passes a garbage filename to MFCD::Retrieve (deterministic
+	**	crash on the 2nd match in the same server process, 26.12.2026).
+	*/
+	if (houseloaded < HOUSE_SPAIN || houseloaded > HOUSE_BAD) {
+		houseloaded = HOUSE_SPAIN;
+	}
+
 	/*  Don't have write access to the static char array. ST - 5/20/2019 */
 #if (0)
 	char * sidename = sidebarnames[houseloaded];
@@ -1330,6 +1342,13 @@ void SidebarClass::StripClass::Reload_LogoShapes(void)
 	if(PlayerPtr) {
 		houseloaded = PlayerPtr->ActLike;
 	}
+
+	/*  Clamp like Reload_Sidebar(): stripnames[] only covers HOUSE_SPAIN
+	**	..HOUSE_BAD, but ActLike may be HOUSE_MULTI1..8 (2nd-match crash). */
+	if (houseloaded < HOUSE_SPAIN || houseloaded > HOUSE_BAD) {
+		houseloaded = HOUSE_SPAIN;
+	}
+
 	LogoShapes = (void*)MFCD::Retrieve(stripnames[houseloaded]);
 }
 
