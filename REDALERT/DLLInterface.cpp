@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 #include <set>
+#include <intrin.h>	// _ReturnAddress (CNC_Init caller diagnostics)
 
 #include	"function.h"
 #include "externs.h"
@@ -661,19 +662,52 @@ extern "C" __declspec(dllexport) unsigned int __cdecl CNC_Version(unsigned int v
 extern "C" __declspec(dllexport) void __cdecl CNC_Init(const char *command_line, CNC_Event_Callback_Type event_callback)
 {
 	DLL_Ensure_AILog();
-	
-	AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "CNC_Init START - command_line='%s'", 
+
+	// Diagnostics: the InstanceServerG process stays alive between matches and may
+	// call CNC_Init again for the next instance (observed twice on the second match
+	// launch, with an identical command line). Log the caller and a per-process
+	// counter so the re-init path can be traced in aiboost-action.log.
+	static int s_init_count = 0;
+	s_init_count++;
+
+	AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "CNC_Init START #%d - caller=%p callback=%p command_line='%s'",
+		s_init_count, _ReturnAddress(), (void *)event_callback,
 		command_line ? command_line : "(null)");
-	
+
 	DLLExportClass::Set_Content_Directory(NULL);
-		  
-	DLL_Startup(command_line);
+
+	// The InstanceServerG process stays alive between matches and calls CNC_Init
+	// again for the next instance. EventCallback still holds the pointer from the
+	// previous instance, but that instance is already gone (its per-instance
+	// context is cleared), so any On_* event raised while DLL_Startup runs
+	// (Play_Intro -> Play_Movie -> On_Play_Movie during Init_Game) would call into
+	// the engine with no active instance and crash at InstanceServerG+0x800A4F.
+	// Clear it before startup; the engine supplies a fresh callback right below.
+	DLLExportClass::Set_Event_Callback(NULL);
+
+	// DLL_Startup -> Main_Game -> Init_Game is a one-time initialization
+	// (INIT.CPP: "Only call this ONCE!"). Re-running it for a second match in the
+	// same process re-registers the mixfiles (Init_Secondary_Mixfiles news up MFCDs
+	// over the existing globals), resets the object heaps and recreates the
+	// timer/keyboard/mouse/audio objects, which corrupts the file-system state and
+	// crashes the second Start_Scenario in MixFileClass::Offset on a garbage
+	// filename. Run the full startup only for the first CNC_Init of the process;
+	// later calls only refresh the per-instance state below. The command line is
+	// identical across calls, so nothing instance-specific is lost.
+	static bool s_dll_started = false;
+	if (!s_dll_started) {
+		s_dll_started = true;
+		DLL_Startup(command_line);
+	} else {
+		AILog.Log(AI_LOG_INFO, AI_MOD_DLL,
+			"CNC_Init: DLL already started - skipping one-time DLL_Startup (init #%d)", s_init_count);
+	}
 
 	DLLExportClass::Set_Event_Callback( event_callback );
 
 	DLLExportClass::Init();
-	
-	AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "CNC_Init COMPLETED successfully");
+
+	AILog.Log(AI_LOG_INFO, AI_MOD_DLL, "CNC_Init COMPLETED successfully (init #%d)", s_init_count);
 }
 
 
@@ -2337,6 +2371,16 @@ void DLLExportClass::Shutdown(void)
 **************************************************************************************************/
 void DLLExportClass::Add_Mod_Path(const char *mod_path)
 {
+	// The instance server re-adds the same mod paths every time it (re)initializes
+	// the plugin for a new match. Skip duplicates: ModSearchPaths would otherwise
+	// grow without bound and Set_Content_Directory would strcat an ever longer list
+	// into a fixed _MAX_PATH * 100 buffer without bounds checking.
+	for (int i = 0; i < ModSearchPaths.Count(); i++) {
+		if (_stricmp(ModSearchPaths[i], mod_path) == 0) {
+			return;
+		}
+	}
+
 	char *copy_path = strdup(mod_path);
 	ModSearchPaths.Add(copy_path);
 }
