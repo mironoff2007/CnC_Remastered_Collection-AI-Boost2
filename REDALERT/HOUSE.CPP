@@ -9200,37 +9200,63 @@ int HouseClass::AI_Infantry(void)
 				if ((enemy != NULL && enemy->IQuantity[index] > IQuantity[index]) || Available_Money() > Rule.InfantryReserve || CurInfantry < CurBuildings * Rule.InfantryBaseMult) {
 #endif
 
-					// AIBoost 26.12 (user): ground-rush diet - under TANK_RUSH / the default
-					// rush doctrine every credit belongs to the tank stream (26.12 07:36: 19
-					// infantry + 4 refineries bankrupted 3 idle war factories). Riflemen stay
-					// as a minimal garrison, engineers cap at 2, everything else switches off.
+					// AIBoost 26.12 (user): AIInfantryRush flag (AIBOOST.INI [AIBoost], default OFF).
+					// OFF = garrison maintenance - the barracks keeps only a minimal defensive squad
+					// (up to 5 riflemen + 4 rocket soldiers, replenished from the LIVE counts when
+					// defenders die; at cap the weight is 0, so there is no infinite re-order) and
+					// everything else - grenadiers, flamers, shock troopers, dogs, engineers, medic,
+					// mechanic, thief and the standing spy - is switched off so every credit goes to
+					// the tank stream (26.12 07:36: 19 infantry + 4 refineries bankrupted 3 idle war
+					// factories). Doctrine keeps its payload: TANYA_DROP / PHASE_INFILTRATION
+					// engineers, SPY_SABOTAGE spies, TANYA_GROUND Tanya. ON = full infantry rush -
+					// the original heavy weights. Campaign (GAME_NORMAL) keeps its team path.
+					const bool aibGarrison = !Rule.AIInfantryRush
+						&& Session.Type != GAME_NORMAL;
 					switch (index) {
 					case INFANTRY_E1: //rifle soldier
-						typetrack[count].Value = LLMStrategist_GroundRushActive() ? 1 : 3;
+						// Garrison: maintain up to 5 riflemen (live-count check = loss replenishment,
+						// stops dead at the cap - no infinite re-order).
+						if (aibGarrison) {
+							if ((int)IQuantity[INFANTRY_E1] < 5) {
+								typetrack[count].Value = 2;
+							}
+						} else {
+							typetrack[count].Value = 3;
+						}
 						break;
 
 					case INFANTRY_E2:// grenadier
-						typetrack[count].Value = LLMStrategist_GroundRushActive() ? 0 : 2;
+						// AIBoost 26.12 (user, nuance 1): grenadiers off in garrison mode.
+						typetrack[count].Value = aibGarrison ? 0 : 2;
 						break;
 
 					case INFANTRY_E3:// rocket soldier
-						typetrack[count].Value = LLMStrategist_GroundRushActive() ? 0 : 3;
+						// Garrison: maintain up to 4 rocket soldiers (user: 3-5).
+						if (aibGarrison) {
+							if ((int)IQuantity[INFANTRY_E3] < 4) {
+								typetrack[count].Value = 1;
+							}
+						} else {
+							typetrack[count].Value = 3;
+						}
 						break;
 
 					case INFANTRY_E4:// Flamethrower
-						typetrack[count].Value = LLMStrategist_GroundRushActive() ? 0 : 2;
+						typetrack[count].Value = aibGarrison ? 0 : 2;
 						break;
 
 					case INFANTRY_SHOCK: // added the Shocktrooper by Bast75.
-						typetrack[count].Value = LLMStrategist_GroundRushActive() ? 0 : 2;
+						typetrack[count].Value = aibGarrison ? 0 : 2;
 						break;
 
 					case INFANTRY_RENOVATOR: //engineer
-						// AIBoost 26.12 (user): cap the ground-rush engineer flood at 2 - the
-						// 26.12 07:36 match queued 5 engineers (2500) while the tanks starved.
-						if ((int)IQuantity[INFANTRY_RENOVATOR] < Rule.AIMaxEngineers
-							&& !(LLMStrategist_GroundRushActive()
-								&& (int)IQuantity[INFANTRY_RENOVATOR] >= 2)) {
+						// AIBoost 26.12 (user, nuance 1): engineers LOCKED (0) in garrison mode - the
+						// 26.12 07:36 match queued 5 of them (2500) while the tanks starved.
+						// TANYA_DROP / PHASE_INFILTRATION unlocks them with the original support weight.
+						if (aibGarrison && !LLMStrategist_WantsTanyaDrop()) {
+							break;
+						}
+						if ((int)IQuantity[INFANTRY_RENOVATOR] < Rule.AIMaxEngineers) {
 							typetrack[count].Value = LLMStrategist_WantsTanyaDrop() ? 8 : 1;
 						}
 						break;
@@ -9261,45 +9287,38 @@ int HouseClass::AI_Infantry(void)
 						break;
 
 					case INFANTRY_DOG: // added the Dog by Bast75
-						// AIBoost 26.12 (user): no dog flood under the ground rush.
-						if (!LLMStrategist_GroundRushActive()
-							&& (int)IQuantity[INFANTRY_DOG] < 6) {
+						// AIBoost 26.12 (user, nuance 1): dogs off in garrison mode.
+						if (!aibGarrison && (int)IQuantity[INFANTRY_DOG] < 6) {
 							typetrack[count].Value = 3;
 						}
 						break;
 
 					case INFANTRY_MEDIC: // added the Medic by Bast75.
-						if (!LLMStrategist_GroundRushActive()
-							&& (int)IQuantity[INFANTRY_MEDIC] < 6) {
+						if (!aibGarrison && (int)IQuantity[INFANTRY_MEDIC] < 6) {
 							typetrack[count].Value = 1;
 						}
 						break;
 
 					case INFANTRY_MECHANIC: // added the Mechanic by Bast75.
-						if (!LLMStrategist_GroundRushActive()
-							&& (int)IQuantity[INFANTRY_MECHANIC] < 6) {
+						if (!aibGarrison && (int)IQuantity[INFANTRY_MECHANIC] < 6) {
 							typetrack[count].Value = 1;
 						}
 						break;
 
 					case INFANTRY_THIEF: // added the Thief by Bast75.
-						if (!LLMStrategist_GroundRushActive()
-							&& (int)IQuantity[INFANTRY_THIEF] < 1) {
+						if (!aibGarrison && (int)IQuantity[INFANTRY_THIEF] < 1) {
 							typetrack[count].Value = 1;
 						}
 						break;
 
 					case INFANTRY_SPY: // added the Spy by Bast75. Disabled again, The AI always sees everything, so no spy needed.
-						// AIBoost 26.12 (user): no spies under a pure ground rush - every credit
-						// belongs to the tank stream (SPY sabotage waits for a non-rush directive).
-						if (LLMStrategist_GroundRushActive()) {
-							break;
-						}
+						// AIBoost 26.12 (user): garrison mode drops the standing one-spy trickle;
+						// SPY_SABOTAGE / PHASE_INFILTRATION keeps the real sabotage payload.
 						if (LLMStrategist_WantsSpySabotage() || LLMStrategist_StrategyIs(LLM_STRAT_PHASE_INFILTRATION)) {
 							if ((int)IQuantity[INFANTRY_SPY] < 2) {
 								typetrack[count].Value = 15;
 							}
-						} else if ((int)IQuantity[INFANTRY_SPY] < 1) {
+						} else if (!aibGarrison && (int)IQuantity[INFANTRY_SPY] < 1) {
 							typetrack[count].Value = 1;
 						}
 						break;

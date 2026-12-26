@@ -87,6 +87,10 @@ class RulesClass {
 		int AIDynamicBoostIQMin = 2;
 		//int AIBOostIQLevelMCVFallback = 2;
 		int AIStrategyMode = 0;
+		// AIBoost 26.12 (user): AIInfantryRush - OFF (default) keeps the AI barracks at a
+		// minimal defensive garrison (5 riflemen + 4 rocket soldiers, replenished on loss);
+		// ON = full infantry-rush spam (original heavy weights). Read from AIBOOST.INI.
+		bool AIInfantryRush = false;
 		// LM Studio (LLM) strategy analysis
 		bool AIUseLLM = false;
 		bool AILLMDebug = false;
