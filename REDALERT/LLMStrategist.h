@@ -43,6 +43,11 @@ struct StrategicDirective {
 	std::string strategy = "TANK_RUSH";
 	// Variants of air_target_type: "CONYARD", "SILOS_REF", "POWER", "HARVESTERS"
 	std::string air_target_type = "CONYARD";
+	// AIBoost 26.12 (user): what the ground wave strikes first under
+	// TANK_RUSH / TANYA_GROUND: "HARVESTERS" (starve the economy),
+	// "BUILDINGS" (grind production) or "UNITS" (destroy the enemy army).
+	// The LLM decides; HARVESTERS keeps the previous default behaviour.
+	std::string ground_target = "HARVESTERS";
 	// Variants of attack_side: "NORTH", "SOUTH", "EAST", "WEST", "NE", "NW", "SE", "SW"
 	std::string attack_side = "SOUTH";
 	bool build_chinook_tanya = false;

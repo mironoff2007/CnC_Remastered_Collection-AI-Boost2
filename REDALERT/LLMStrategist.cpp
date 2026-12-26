@@ -1362,7 +1362,7 @@ static const char* StratSystemPrompt(void)
 		"The JSON also contains map:{width_cells,height_cells,water_pct} - the real map scale and its water share. Use it with the image to judge the map: a small map has both bases close and reachable on foot; a large map or water-separated bases cannot be reached by ground alone.\n"
 		"You must adapt your macro strategy to this specific game state and map.\n"
 		"STRATEGY OPTIONS:\n"
-		"- TANK_RUSH: mass tanks and assault the enemy construction yard/war factory. The default strong answer on small maps and whenever the economy is weak or credits are low: put every war factory on tanks the moment a factory exists. No tech centre, no helipad, no Chinook, no aircraft needed. Pure tank rush is a complete strategy by itself - do not stack Tanya or air units on top of it unless the economy is strong. Note: the tactical layer already sends the tank wave at exposed enemy harvesters (ore trucks in the field) BEFORE buildings, so TANK_RUSH also starves the enemy economy - no need to switch to HUNT_HARVESTERS for that.\n"
+		"- TANK_RUSH: mass tanks and assault the enemy construction yard/war factory. The default strong answer on small maps and whenever the economy is weak or credits are low: put every war factory on tanks the moment a factory exists. No tech centre, no helipad, no Chinook, no aircraft needed. Pure tank rush is a complete strategy by itself - do not stack Tanya or air units on top of it unless the economy is strong. Set ground_target to choose what the wave strikes first: HARVESTERS starves the enemy economy, BUILDINGS grinds production down, UNITS destroys the enemy army first. The tactical layer masses the wave at your base (single tanks never trickle in alone) before it strikes.\n"
 		"- TANYA_GROUND: Tanya fights ON FOOT together with the tank wave (no Chinook, no helipad, no tech centre). Choose ONLY when the economy is reliable (healthy income, credits not starving) and you already have a solid tank force; she leads and finishes the ground push.\n"
 		"- HUNT_HARVESTERS: send mobile ground forces to destroy enemy harvesters, prioritizing harvesters farthest from enemy turrets.\n"
 		"- AIR_STRIKE: build helipad/airfield and combat aircraft, then strike the chosen air_target_type.\n"
@@ -1375,9 +1375,11 @@ static const char* StratSystemPrompt(void)
 		"- CHRONOSPHERE: ALLIES ONLY. Build the Chronosphere once your tank force can hold the enemy and the economy is not starving your tank production. When the Chronosphere is charged, a game script removes one key enemy unit from the fight: the enemy MCV (or its ore truck when the MCV is missing) is teleported right under your own tanks and shot down. Choose this only as Allies with a strong tank economy; it does not replace your tank army.\n"
 		"You MUST reply with ONE valid JSON object and NOTHING ELSE (no markdown, no explanations, no code fences).\n"
 		"Exact schema:\n"
-		"{\"strategy\":\"TANK_RUSH\",\"air_target_type\":\"CONYARD\",\"attack_side\":\"SOUTH\",\"build_chinook_tanya\":false,\"build_air_combat\":false}\n"
+		"{\"strategy\":\"TANK_RUSH\",\"air_target_type\":\"CONYARD\",\"ground_target\":\"HARVESTERS\",\"attack_side\":\"SOUTH\",\"build_chinook_tanya\":false,\"build_air_combat\":false}\n"
 		"Allowed strategy values: TANK_RUSH, TANYA_GROUND, HUNT_HARVESTERS, AIR_STRIKE, TANYA_DROP, DEFEND, PHASE_INFILTRATION, CRUISER_SIEGE, SPY_SABOTAGE, CHRONO_FLANK, CHRONOSPHERE.\n"
 		"Allowed air_target_type values: CONYARD, SILOS_REF, POWER, HARVESTERS.\n"
+		"Allowed ground_target values: HARVESTERS, BUILDINGS, UNITS.\n"
+		"ground_target (TANK_RUSH / TANYA_GROUND): what the ground wave attacks first. HARVESTERS = starve the enemy economy (best when enemy_state.harvesters_total is high and the enemy keeps trucks in the field). BUILDINGS = grind down enemy production (safe default). UNITS = destroy the enemy army first (best when enemy_state.tanks clearly exceeds yours). You decide this per map - the tactical layer only executes the choice.\n"
 		"Allowed attack_side values: NORTH, SOUTH, EAST, WEST, NE, NW, SE, SW.\n"
 		"FACTION NOTES: the soviet faction has NO siege cruiser - never choose CRUISER_SIEGE for soviet (prefer AIR_STRIKE, TANK_RUSH, TANYA_GROUND, PHASE_INFILTRATION or CHRONO_FLANK). The CHRONOSPHERE trap is ALLIES ONLY - never choose it for soviet.\n"
 		"Both factions can build a radar, then a tech centre, a helipad (Longbow/Hind/Chinook) and an airfield (MiG/Yak); AIR_STRIKE, TANYA_DROP and PHASE_INFILTRATION require those.\n"
@@ -1515,6 +1517,18 @@ static bool StratParseDirective(const std::string& content, StrategicDirective& 
 
 	std::string side = "SOUTH";
 	std::string rawSide;
+	// AIBoost 26.12 (user): the LLM chooses the ground-wave target.
+	std::string groundTarget = "HARVESTERS";
+	std::string rawGround;
+	if (StratJsonExtractString(json, "ground_target", rawGround)) {
+		std::string up = StratUpper(StratTrim(rawGround));
+		if (up == "HARVESTERS" || up == "BUILDINGS" || up == "UNITS") {
+			groundTarget = up;
+		} else {
+			StratLogWarn("ParseDirective: unknown ground_target '%s', defaulting to HARVESTERS", up.c_str());
+		}
+	}
+
 	if (StratJsonExtractString(json, "attack_side", rawSide)) {
 		std::string up = StratUpper(StratTrim(rawSide));
 		if (up == "NORTH" || up == "SOUTH" || up == "EAST" || up == "WEST" ||
@@ -1530,6 +1544,7 @@ static bool StratParseDirective(const std::string& content, StrategicDirective& 
 
 	d.strategy = StratUpper(StratTrim(stratName));
 	d.air_target_type = targetType;
+	d.ground_target = groundTarget;
 	d.attack_side = side;
 	d.build_chinook_tanya = chinook;
 	d.build_air_combat = airCombat;
@@ -2794,38 +2809,110 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 
 //----------------------------------------------------------------------------
 // Tank-rush orders. Guard tanks (g_HarvGuard) stay behind to protect our
-// harvesters; the rest of the wave attacks exposed enemy harvesters first
-// (user request) and falls back to the building target.
+// harvesters; the rest of the wave strikes the LLM-chosen ground_target once
+// enough tanks are ready.
+// AIBoost 26.12 (user): wave massing + LLM target choice. The wave used to
+// trickle in - each tank attacked the moment it rolled out of the factory and
+// died in detail. Now the free vehicles mass at our base until
+// Rule.AITankWaveMin are ready, then the whole wave leaves for the waypoint.
+// The strike target comes from the directive's ground_target (HARVESTERS /
+// BUILDINGS / UNITS); HARVESTERS keeps the previous exposed-harvester-first
+// behaviour as the default.
 //----------------------------------------------------------------------------
 static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
 {
 	int ex = 0, ey = 0;
 	if (!StratGetHouseBaseCell(enemy, ex, ey)) return;
 
+	// Count the free wave-eligible vehicles (same filter as the dispatch loop).
+	int readyCount = 0;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (u->Team) continue;
+		if (StratIsHarvGuard(house, u)) continue;
+		UnitType type = u->Class->Type;
+		if (type == UNIT_HARVESTER || type == UNIT_MCV || type == UNIT_MINELAYER ||
+			type == UNIT_MRJ || type == UNIT_MGG || type == UNIT_TRUCK) continue;
+		if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
+		readyCount++;
+	}
+
+	// Wave not ready yet: hold the free vehicles at our base so they mass
+	// instead of feeding into the enemy one by one. Units already committed to
+	// an attack keep fighting - no pointless recall mid-duel.
+	int waveMin = (Rule.AITankWaveMin > 1) ? Rule.AITankWaveMin : 1;
+	if (readyCount < waveMin) {
+		int hx = 0, hy = 0;
+		TARGET holdTgt = TARGET_NONE;
+		if (StratGetHouseBaseCell(house, hx, hy)) {
+			holdTgt = ::As_Target(XY_Cell(hx, hy));
+		}
+		for (int i = 0; i < Units.Count(); i++) {
+			UnitClass* u = Units.Ptr(i);
+			if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+			if (u->Team) continue;
+			if (StratIsHarvGuard(house, u)) continue;
+			UnitType type = u->Class->Type;
+			if (type == UNIT_HARVESTER || type == UNIT_MCV || type == UNIT_MINELAYER ||
+				type == UNIT_MRJ || type == UNIT_MGG || type == UNIT_TRUCK) continue;
+			if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
+			if (u->Mission == MISSION_ATTACK) continue;
+			if (holdTgt != TARGET_NONE) {
+				if (u->Mission == MISSION_GUARD_AREA && u->NavCom == holdTgt) continue;
+				u->Assign_Destination(holdTgt);
+			}
+			if (u->Mission != MISSION_GUARD_AREA) {
+				u->Assign_Mission(MISSION_GUARD_AREA);
+			}
+		}
+		static ULONG lastHoldLogMs = 0;
+		ULONG nowMs = GetTickCount();
+		if ((long)(nowMs - lastHoldLogMs) >= 30000L) {
+			lastHoldLogMs = nowMs;
+			StratLogInfo("TankRush: house=%d holding the wave - %d/%d tanks ready", (int)house->ID, readyCount, waveMin);
+		}
+		return;
+	}
+
 	BuildingClass* target = StratFindTargetBuilding(enemy, d.air_target_type);
 	TARGET tgt = (target != NULL) ? target->As_Target() : TARGET_NONE;
-
-	// AIBoost 25.12 (user): "танки должны атаковать ор-траки врага, а не главное
-	// здание" - an exposed enemy harvester (out in the field, away from enemy
-	// buildings) is the preferred target: it starves the enemy economy and is
-	// worth more than chewing a concrete wall. Fall back to the building target
-	// when no enemy harvester is exposed.
-	bool exposedOnly = true;
-	UnitClass* enemyHarv = StratFindAnyHarvester(enemy, &exposedOnly);
-	TARGET rushTgt = (enemyHarv != NULL) ? enemyHarv->As_Target() : tgt;
-	if (enemyHarv != NULL) {
-		static ULONG lastHarvLogMs = 0;
-		ULONG now = GetTickCount();
-		if ((long)(now - lastHarvLogMs) >= 30000L) {
-			lastHarvLogMs = now;
-			StratLogInfo("TankRush: house=%d targeting exposed enemy harvester instead of building", (int)house->ID);
-		}
-	}
 
 	int wx = 0, wy = 0;
 	StratComputeFlankWaypoint(d.attack_side, ex, ey, wx, wy);
 	CELL waypointCell = XY_Cell(wx, wy);
 	TARGET waypointTgt = ::As_Target(waypointCell);
+
+	// AIBoost 26.12 (user): the LLM's ground_target chooses what the wave
+	// strikes first; BUILDINGS (and every fallback) uses the building target.
+	TARGET rushTgt = tgt;
+	if (d.ground_target == "UNITS") {
+		UnitClass* best = NULL;
+		int bestDist = 9999;
+		for (int i = 0; i < Units.Count(); i++) {
+			UnitClass* u = Units.Ptr(i);
+			if (!StratObjectAlive(u) || StratHouseOf(u) != enemy) continue;
+			if (!StratIsCombatVehicle(u->Class->Type)) continue;
+			CELL uc = Coord_Cell(u->Center_Coord());
+			int dd = StratCellGridDist(Cell_X(uc), Cell_Y(uc), wx, wy);
+			if (dd < bestDist) {
+				bestDist = dd;
+				best = u;
+			}
+		}
+		if (best != NULL) rushTgt = best->As_Target();
+	} else if (d.ground_target == "HARVESTERS") {
+		bool exposedOnly = true;
+		UnitClass* enemyHarv = StratFindAnyHarvester(enemy, &exposedOnly);
+		if (enemyHarv != NULL) rushTgt = enemyHarv->As_Target();
+	}
+
+	static ULONG lastTgtLogMs = 0;
+	ULONG nowMs = GetTickCount();
+	if ((long)(nowMs - lastTgtLogMs) >= 30000L) {
+		lastTgtLogMs = nowMs;
+		StratLogInfo("TankRush: house=%d wave away - %d tanks ready, ground_target=%s", (int)house->ID, readyCount, d.ground_target.c_str());
+	}
 
 	for (int i = 0; i < Units.Count(); i++) {
 		UnitClass* u = Units.Ptr(i);

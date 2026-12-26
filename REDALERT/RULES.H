@@ -91,6 +91,10 @@ class RulesClass {
 		// minimal defensive garrison (5 riflemen + 4 rocket soldiers, replenished on loss);
 		// ON = full infantry-rush spam (original heavy weights). Read from AIBOOST.INI.
 		bool AIInfantryRush = false;
+		// AIBoost 26.12 (user): AITankWaveMin - the tank wave only leaves the base
+		// when this many combat vehicles are ready; below that they mass at home
+		// (no more single-tank trickles into the enemy). Default 4.
+		int AITankWaveMin = 4;
 		// LM Studio (LLM) strategy analysis
 		bool AIUseLLM = false;
 		bool AILLMDebug = false;

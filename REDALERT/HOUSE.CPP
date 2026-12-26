@@ -6373,6 +6373,11 @@ bool HouseClass::AI_Attack(UrgencyType)
 			llmCode == LLM_STRAT_TANYA_GROUND));
 	bool llmOwnsInfantry = llmDefend ||
 		(llmActive && llmCode == LLM_STRAT_HUNT_HARVESTERS);
+	// AIBoost 26.12 (user): ground-rush doctrines own the tanks only - vanilla
+	// used to trickle the infantry into the enemy as soon as it was built (26.12:
+	// squads dumped one by one). Hold them as a garrison under every rush state
+	// (incl. the default before the first LLM directive - GroundRushActive).
+	bool aibHoldInfantry = LLMStrategist_GroundRushActive();
 	bool llmChrono = llmActive && llmCode == LLM_STRAT_CHRONO_FLANK;
 	bool llmSpyOp = llmActive && llmCode == LLM_STRAT_SPY_SABOTAGE;
 	long llmPrio = TARGET_NONE;
@@ -6582,6 +6587,15 @@ bool HouseClass::AI_Attack(UrgencyType)
 			// yanked into a ground attack; she resumes fighting after the drop or when
 			// no transport is ready (dual-role: ground attack AND Chinook drop).
 			if (*i == INFANTRY_TANYA && i->Mission == MISSION_ENTER) continue;
+			// AIBoost 26.12 (user): garrison hold - do not send the infantry on a
+			// suicide trickle under the ground rush; guard where they stand and
+			// shoot back. The push is tanks only (StratOrderTankRush masses it).
+			if (aibHoldInfantry) {
+				if (i->Mission != MISSION_GUARD_AREA) {
+					i->Assign_Mission(MISSION_GUARD_AREA);
+				}
+				continue;
+			}
 			i->Scatter(false, true, true);
 			if (*i == INFANTRY_MEDIC || *i == INFANTRY_MECHANIC) {
 				i->Assign_Mission(MISSION_GUARD_AREA);

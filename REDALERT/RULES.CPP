@@ -563,6 +563,7 @@ bool RulesClass::General(CCINIClass & ini)
 		AIMoreStartingUnits = ini.Get_Int(MOREQOL, "AIMoreStartingUnits", 0);
 		AIStrategyMode = ini.Get_Int(MOREQOL, "AIStrategyMode", 1); // default no random strategy (in case .ini file not found or corrupt)
 		AIInfantryRush = ini.Get_Bool(MOREQOL, "AIInfantryRush", false);
+		AITankWaveMin = ini.Get_Int(MOREQOL, "AITankWaveMin", 4);
 		AIUseLLM = ini.Get_Bool(MOREQOL, "AIUseLLM", false);
 		AILLMDebug = ini.Get_Bool(MOREQOL, "AILLMDebug", false);
 		AILLMSendMapImage = ini.Get_Bool(MOREQOL, "AILLMSendMapImage", true);
@@ -587,8 +588,8 @@ bool RulesClass::General(CCINIClass & ini)
 			AILLMModel[0] ? AILLMModel : "(empty)",
 			AILLMApiKey[0] ? 1 : 0);
 		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
-			"RulesClass::General: LLM config -> timeout_ms=%d max_tokens=%d only_navy_min_water=%d%% AIStrategyMode=%d AIInfantryRush=%d (navy analysis is ONE-TIME at map start)",
-			AILLMTimeoutMs, AILLMMaxTokens, AILLMOnlyNavyMinWaterPercent, AIStrategyMode, AIInfantryRush ? 1 : 0);
+			"RulesClass::General: LLM config -> timeout_ms=%d max_tokens=%d only_navy_min_water=%d%% AIStrategyMode=%d AIInfantryRush=%d AITankWaveMin=%d (navy analysis is ONE-TIME at map start)",
+			AILLMTimeoutMs, AILLMMaxTokens, AILLMOnlyNavyMinWaterPercent, AIStrategyMode, AIInfantryRush ? 1 : 0, AITankWaveMin);
 
 		if (!AIUseLLM) {
 			AILog.Log(AI_LOG_WARN, AI_MOD_LLM,
