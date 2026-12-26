@@ -535,6 +535,27 @@ class HouseClass {
 		unsigned long AIBuildBanUntilMs[STRUCT_COUNT];
 		bool Is_Build_Banned(StructType type) const;
 		void Note_Building_Placement_Failed(StructType type);
+		// AIBOOST 26.12: production-failure bans for units and vessels (mirror of
+		// the building placement bans above, K=2 consecutive failures -> 90 s ban).
+		// Failed tank / vessel attempts are aborted instead of retried forever
+		// (26.12 16:10 match: "Detach_All: lost factory mid-production rtti=30"
+		// re-queued instantly, endlessly).
+		int AIBuildFailCountU[UNIT_COUNT];
+		unsigned long AIBuildBanUntilMsU[UNIT_COUNT];
+		int AIBuildFailCountV[VESSEL_COUNT];
+		unsigned long AIBuildBanUntilMsV[VESSEL_COUNT];
+		bool Is_Unit_Build_Banned(UnitType type) const;
+		bool Is_Vessel_Build_Banned(VesselType type) const;
+		void Note_Unit_Production_Failed(UnitType type);
+		void Note_Vessel_Production_Failed(VesselType type);
+		// AIBOOST 26.12: the economy floor. AI_Economy_RefineryFloor() is the
+		// minimum refinery count kept regardless of the LLM strategy
+		// (min(AIRefineryLimit, 1 + war factories)); AI_Economy_HarvesterQuota()
+		// is the harvester count that keeps income ahead of the army
+		// (max(2*PROC, PROC+1, 2), doctrine-capped). Strategy infrastructure
+		// yields to both while they are unmet.
+		int AI_Economy_RefineryFloor(void) const;
+		int AI_Economy_HarvesterQuota(void) const;
 		// Watchdog helpers: true if any live building of this house can produce the
 		// given RTTI, respectively is currently producing an object of that RTTI.
 		// Used to detect stale Build*/InProduction state after a producer dies.
@@ -587,7 +608,12 @@ class HouseClass {
 		// (radar / tech / air / kennel / superweapons). AI_Build_Order_Phase returns the
 		// first incomplete phase (AI_BUILD_ORDER_DONE = all done); AI_BuildOrderBlocked
 		// tells whether a candidate structure may not be built yet.
-#define		AI_BUILD_ORDER_DONE		9
+		// AIBOOST 26.12 (user): skirmish extends the tail into a standing economy
+		// chain so the bot never stalls after the Tanya/heli capability:
+		//   6 second refinery -> 7 THIRD refinery -> 8 repair bay -> (MCV via AI_Unit)
+		//   -> 9 FOURTH refinery -> 10 second war factory -> everything else.
+		// Campaign keeps the classic 7/8 tail; DONE covers both (11).
+#define		AI_BUILD_ORDER_DONE		11
 		int AI_Build_Order_Phase(void) const;
 		bool AI_BuildOrderBlocked(StructType st) const;
 		// AIBoost economy reserve (24.12): cash the computer must keep in hand for

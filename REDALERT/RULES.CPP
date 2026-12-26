@@ -525,10 +525,15 @@ bool RulesClass::General(CCINIClass & ini)
 	// Diagnostic: tell whether the mod's [AIBoost] section was found at all. When it
 	// is missing every AIUseLLM / AILLM* value keeps its compiled default (false),
 	// which silently disables the LM Studio integration.
+	// AIBOOST 26.12: General() runs three times per load (RULES.INI, AFTRMATH.INI,
+	// AIBOOST.INI) and only the last file carries [AIBoost], so a per-file MISSING
+	// is normal noise, not a misconfiguration - log it at INFO with that note.
+	// A genuinely absent mod config is still visible: no "LLM config ->" line ever
+	// follows, and AIUseLLM keeps its false default.
 	bool moreqol_present = ini.Is_Present(MOREQOL);
-	AILog.Log(moreqol_present ? AI_LOG_INFO : AI_LOG_WARN, AI_MOD_RULES,
+	AILog.Log(AI_LOG_INFO, AI_MOD_RULES,
 		"RulesClass::General: [%s] section %s in rules INI",
-		MOREQOL, moreqol_present ? "FOUND" : "MISSING (mod settings will use defaults)");
+		MOREQOL, moreqol_present ? "FOUND" : "MISSING (normal for RULES/AFTRMATH; mod settings come from AIBOOST.INI)");
 
 	if (ini.Is_Present(MOREQOL)) {
 		AIBoostDebug = ini.Get_Bool(MOREQOL, "AIBoostDebug", false);

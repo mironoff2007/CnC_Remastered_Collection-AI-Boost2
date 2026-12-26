@@ -5759,6 +5759,15 @@ void BuildingClass::Detach_All(bool all)
 		// production that will never complete (the flag is only cleared on completion/abort).
 		TechnoClass * prod = Factory->Get_Object();
 		RTTIType prod_rtti = (prod != NULL) ? prod->What_Am_I() : RTTI_NONE;
+		// AIBOOST 26.12: capture the product's TYPE before Abandon() deletes it, so the
+		// production-failure ban counter can be fed (factory lost mid-production = failed
+		// attempt; the 26.12 16:10 match re-queued the same tank endlessly).
+		UnitType prod_unit = UNIT_NONE;
+		VesselType prod_vessel = VESSEL_NONE;
+		if (prod != NULL) {
+			if (prod_rtti == RTTI_UNIT) prod_unit = *(UnitClass *)prod;
+			else if (prod_rtti == RTTI_VESSEL) prod_vessel = *(VesselClass *)prod;
+		}
 		Factory->Abandon();
 		delete (FactoryClass *)Factory;
 		Factory = 0;
@@ -5766,10 +5775,12 @@ void BuildingClass::Detach_All(bool all)
 			switch (prod_rtti) {
 				case RTTI_VESSEL:
 					House->VesselInProduction = false;
+					House->Note_Vessel_Production_Failed(prod_vessel);
 					break;
 
 				case RTTI_UNIT:
 					House->UnitInProduction = false;
+					House->Note_Unit_Production_Failed(prod_unit);
 					break;
 
 				case RTTI_INFANTRY:
@@ -6289,10 +6300,16 @@ void BuildingClass::Factory_AI(void)
 					switch (product->What_Am_I()) {
 						case RTTI_VESSEL:
 							House->VesselInProduction = false;
+							// AIBOOST 26.12: placement abort = failed attempt; feed the
+							// vessel ban counter so a boat that cannot reach water is
+							// banned for a while instead of re-queued forever.
+							House->Note_Vessel_Production_Failed(((VesselClass *)product)->Class->Type);
 							break;
 
 						case RTTI_UNIT:
 							House->UnitInProduction = false;
+							// AIBOOST 26.12: same for units that cannot leave the factory.
+							House->Note_Unit_Production_Failed(((UnitClass *)product)->Class->Type);
 							break;
 
 						case RTTI_INFANTRY:

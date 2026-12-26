@@ -729,6 +729,10 @@ HouseClass::HouseClass(HousesType house) :
 	memset(VQuantity, '\0', sizeof(VQuantity));
 	memset(AIBuildFailCount, '\0', sizeof(AIBuildFailCount));
 	memset(AIBuildBanUntilMs, '\0', sizeof(AIBuildBanUntilMs));
+	memset(AIBuildFailCountU, '\0', sizeof(AIBuildFailCountU));
+	memset(AIBuildBanUntilMsU, '\0', sizeof(AIBuildBanUntilMsU));
+	memset(AIBuildFailCountV, '\0', sizeof(AIBuildFailCountV));
+	memset(AIBuildBanUntilMsV, '\0', sizeof(AIBuildBanUntilMsV));
 	strcpy(IniName, Text_String(TXT_COMPUTER));	// Default computer name.
 	HouseTriggers[house].Clear();
 	memset((void *)&Regions[0], 0x00, sizeof(Regions));
@@ -1510,6 +1514,18 @@ void HouseClass::AI(void)
 			UnitClass * u = Units.Ptr(index);
 			if (u != NULL && !u->IsInLimbo && u->House == this && u->Strength > 0) {
 				if (*u == UNIT_MCV) {
+					// AIBOOST 26.12: BASE RECOVERY - with no con yard the house
+					// cannot build ANYTHING (AI_Building / AI_Unit / build order all
+					// stall); a surviving MCV must redeploy FIRST (Mission_Unload ->
+					// Try_To_Deploy places the new CONST), not hunt. Before this the
+					// computer sent its only MCV on MISSION_HUNT and construction
+					// stayed dead for the rest of the match.
+					if (BQuantity[STRUCT_CONST] == 0) {
+						if (u->Mission != MISSION_UNLOAD) {
+							u->Assign_Mission(MISSION_UNLOAD);
+						}
+						continue;
+					}
 					//Make sure the MCV isn't sleeping
 					if (u->Mission != MISSION_HUNT) {
 						u->Assign_Mission(MISSION_HUNT);
@@ -2908,6 +2924,115 @@ void HouseClass::Note_Building_Placement_Failed(StructType type)
 			AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "%s", logbuf);
 		}
 	}
+}
+
+/*
+**	Production-failure bans for unit / vessel types (AIBOOST 26.12).
+**	Mirror of the building placement-failure ban above, but for the two abort
+**	paths units and vessels have: Exit_Object placement aborts (a tank that
+**	cannot leave the factory, a boat that cannot reach water) and factory
+**	deaths mid-production (BuildingClass::Detach_All). After
+**	AIBuildFailBanThresholdU consecutive failures of the same type, the type
+**	is banned from being queued for AIBuildBanMs - failed attempts are aborted
+**	instead of retried every tick forever (the 26.12 16:10 match logged
+**	"Detach_All: lost factory mid-production rtti=30" and re-queued instantly).
+**	K=2 (stricter than the building K=3): a second failure within the ban
+**	window is already a pattern, not bad luck.
+*/
+#define	AIBuildFailBanThresholdU 2			// consecutive unit/vessel failures before banning a type
+
+bool HouseClass::Is_Unit_Build_Banned(UnitType type) const
+{
+	if ((unsigned)type >= UNIT_COUNT) {
+		return(false);
+	}
+	// Signed difference so the comparison survives GetTickCount() wrap-around.
+	return((long)(GetTickCount() - AIBuildBanUntilMsU[type]) < 0);
+}
+
+bool HouseClass::Is_Vessel_Build_Banned(VesselType type) const
+{
+	if ((unsigned)type >= VESSEL_COUNT) {
+		return(false);
+	}
+	return((long)(GetTickCount() - AIBuildBanUntilMsV[type]) < 0);
+}
+
+void HouseClass::Note_Unit_Production_Failed(UnitType type)
+{
+	if ((unsigned)type >= UNIT_COUNT) {
+		return;
+	}
+	AIBuildFailCountU[type]++;
+	if (AIBuildFailCountU[type] >= AIBuildFailBanThresholdU) {
+		AIBuildFailCountU[type] = 0;
+		AIBuildBanUntilMsU[type] = GetTickCount() + AIBuildBanMs;
+		char logbuf[256];
+		const char* uname = UnitTypeClass::As_Reference(type).Name();
+		sprintf_s(logbuf, sizeof(logbuf), "house %d: unit type %d (%s) production failed %d times in a row - banned for %u ms (factory lost / placement aborted?)",
+			(int)ID, (int)type, uname ? uname : "???", AIBuildFailBanThresholdU, (unsigned)AIBuildBanMs);
+		LLMStrategy_Log(logbuf);
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "%s", logbuf);
+		}
+	}
+}
+
+void HouseClass::Note_Vessel_Production_Failed(VesselType type)
+{
+	if ((unsigned)type >= VESSEL_COUNT) {
+		return;
+	}
+	AIBuildFailCountV[type]++;
+	if (AIBuildFailCountV[type] >= AIBuildFailBanThresholdU) {
+		AIBuildFailCountV[type] = 0;
+		AIBuildBanUntilMsV[type] = GetTickCount() + AIBuildBanMs;
+		char logbuf[256];
+		const char* vname = VesselTypeClass::As_Reference(type).Name();
+		sprintf_s(logbuf, sizeof(logbuf), "house %d: vessel type %d (%s) production failed %d times in a row - banned for %u ms (dock lost / placement aborted?)",
+			(int)ID, (int)type, vname ? vname : "???", AIBuildFailBanThresholdU, (unsigned)AIBuildBanMs);
+		LLMStrategy_Log(logbuf);
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "%s", logbuf);
+		}
+	}
+}
+
+/*
+**	Economy floor helpers (AIBOOST 26.12, user).
+**	The refinery floor scales with the war factories the house has created:
+**	min(AIRefineryLimit, 1 + WEAP). No LLM strategy may push the economy below
+**	it - the 26.12 16:10 match went bankrupt on ONE refinery: 42 Longbows +
+**	40 tanks + 7 helipads vs a single harvester, credits 0 from minute 7 on.
+**	The harvester quota keeps the income running ahead of the army:
+**	max(2*PROC, PROC+1, 2), capped by Rule.AIHarvesterMaxLimit. Campaign keeps
+**	the classic AIHarvesterMultiplier doctrine.
+*/
+int HouseClass::AI_Economy_RefineryFloor(void) const
+{
+	int floor = 1 + (int)BQuantity[STRUCT_WEAP];
+	if (floor > AIRefineryLimit) floor = AIRefineryLimit;
+	if (floor < 1) floor = 1;
+	return(floor);
+}
+
+int HouseClass::AI_Economy_HarvesterQuota(void) const
+{
+	int quota;
+	if (Session.Type == GAME_NORMAL) {
+		// Campaign keeps the classic multiplier doctrine untouched.
+		quota = (int)(BQuantity[STRUCT_REFINERY] * Rule.AIHarvesterMultiplier);
+	} else {
+		// AIBOOST 26.12: max(2*PROC, PROC+1, 2) - income runs ahead of the army
+		// instead of freezing at refineries*1.2 (one harvester fed 40 tanks +
+		// 42 Longbows until credits hit 0 in the 26.12 16:10 match).
+		quota = (int)BQuantity[STRUCT_REFINERY] * 2;
+		if (quota < (int)BQuantity[STRUCT_REFINERY] + 1) quota = (int)BQuantity[STRUCT_REFINERY] + 1;
+		if (quota < 2) quota = 2;
+	}
+	if (quota > (int)Rule.AIHarvesterMaxLimit) quota = (int)Rule.AIHarvesterMaxLimit;
+	if (quota < 0) quota = 0;
+	return(quota);
 }
 
 /*
@@ -7162,18 +7287,25 @@ int HouseClass::AI_Building(void)
 			BuildingTypeClass const * apwr = &BuildingTypeClass::As_Reference(STRUCT_ADVANCED_POWER);
 			bool canAdvanced = Can_Build(apwr, ActLike) && apwr->Cost_Of() < money;
 			bool factoryUp = (int)BQuantity[STRUCT_WEAP] >= 1;
+			// AIBOOST 26.12: a REAL brownout (grid output below drain) must not
+			// wait behind the CRITICAL pad / strategic chain - the 26.12 17:24
+			// match ran 100 power vs 470 drain for minutes (zero APWR built) and
+			// the brownout slowed every factory ("строит заметно медленнее").
+			// True brownout -> CRITICAL; the mild "at the limit" case stays HIGH
+			// so the anti-spam design of the potential-power test is preserved.
+			UrgencyType powerUrgency = (Power < Drain) ? URGENCY_CRITICAL : URGENCY_HIGH;
 
 			if (canAdvanced && factoryUp && Drain != 0) {
 				// After the first war factory + brownout + affordable -> APWR.
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
-					*choiceptr = BuildChoiceClass(URGENCY_HIGH, apwr->Type);
+					*choiceptr = BuildChoiceClass(powerUrgency, apwr->Type);
 				}
 			}
 			else if (canPower) {
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
-					*choiceptr = BuildChoiceClass(URGENCY_HIGH, b->Type);
+					*choiceptr = BuildChoiceClass(powerUrgency, b->Type);
 				}
 			}
 			else if (canAdvanced && ((int)BQuantity[STRUCT_POWER] + (int)BQuantity[STRUCT_ADVANCED_POWER] == 0)) {
@@ -7259,22 +7391,23 @@ int HouseClass::AI_Building(void)
 		}
 
 		//refinery
-		// AIBoost rigid build order: the second refinery (phase 6) waits for the dock
-		// (phase 5); the first one is never gated.
-		// AIBoost 26.12 (user): TANK_RUSH bankrolled 4 refineries (8000 credits) and
-		// went bankrupt - 3 war factories idle with 6 tanks in 6 minutes. Every
-		// completed refinery already delivers a free harvester (Grand_Opening), so a
-		// pure ground rush caps the economy at 2 refineries; outside a rush, never
-		// queue another while harvesters already match the refinery count.
+		// AIBoost 26.12 (user): ECONOMY FLOOR - the refinery count scales with the
+		// war factories (AI_Economy_RefineryFloor = min(AIRefineryLimit, 1 + WEAP))
+		// and is strategy-independent: BELOW the floor the economy always wins (no
+		// TANK_RUSH cap, no harvester-match stop), ABOVE the floor never queue
+		// another while harvesters already match the refinery count. The old rules
+		// (26.12: TANK_RUSH hard cap REFINERY>=2, else stop at >1 when harvesters
+		// match) let the 26.12 16:10 match run ONE refinery for the whole game:
+		// 42 Longbows + 40 tanks + 7 helipads vs a single harvester, credits 0
+		// from minute 7 on - the bot "built nothing" because nothing was affordable.
 		bool aibRefineryOk = BQuantity[STRUCT_REFINERY] < AIRefineryLimit
 			&& !AI_BuildOrderBlocked(STRUCT_REFINERY);
-		if (aibRefineryOk && LLMStrategist_GroundRushActive()
-			&& (int)BQuantity[STRUCT_REFINERY] >= 2) {
-			aibRefineryOk = false;
-		}
-		if (aibRefineryOk && !LLMStrategist_GroundRushActive()
-			&& (int)BQuantity[STRUCT_REFINERY] > 1
-			&& (int)UQuantity[UNIT_HARVESTER] >= (int)BQuantity[STRUCT_REFINERY]) {
+		// AIBOOST 26.12: above the floor, stop only when the harvesters already
+		// cover the quota (2 per refinery) - the old 1:1 parity test froze the
+		// chain at PROC#2 (3 harvesters >= 2 refineries) while the user doctrine
+		// demands PROC#3/#4 regardless.
+		if (aibRefineryOk && (int)BQuantity[STRUCT_REFINERY] >= AI_Economy_RefineryFloor()
+			&& (int)UQuantity[UNIT_HARVESTER] >= 2 * (int)BQuantity[STRUCT_REFINERY]) {
 			aibRefineryOk = false;
 		}
 		if (aibRefineryOk) {
@@ -7307,7 +7440,13 @@ int HouseClass::AI_Building(void)
 					if (AIPersonalStrategyMode > 2 && BQuantity[STRUCT_REPAIR] == 0) {
 						prio = 2; //We rush till we have all factores to rush with (after this the AI builds a Repair Depot)
 					}
-					*choiceptr = BuildChoiceClass(BQuantity[STRUCT_REFINERY] < prio ? URGENCY_HIGH : URGENCY_MEDIUM, b->Type);
+					// AIBOOST 26.12: below the economy floor the refinery is CRITICAL -
+					// it wins the CRITICAL tie-break before silo / war factory / any
+					// strategic target (see the selection block), so income recovers
+					// first no matter what the LLM strategy demands.
+					*choiceptr = BuildChoiceClass(
+						(int)BQuantity[STRUCT_REFINERY] < AI_Economy_RefineryFloor() ? URGENCY_CRITICAL
+						: (BQuantity[STRUCT_REFINERY] < prio ? URGENCY_HIGH : URGENCY_MEDIUM), b->Type);
 				}
 			}
 		}
@@ -7545,10 +7684,14 @@ int HouseClass::AI_Building(void)
 			// would queue an Allied shipyard it can never use (and could stall its
 			// whole construction AI on failed placement).
 			bool soviet_faction = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
+			// AIBOOST 26.12: hard cap - at most 2 docks regardless of the doctrine
+			// limit (the 26.12 15:04 match rebuilt the shipyard 11 times; every
+			// extra dock is credits the economy floor needs).
+			int aibDockCap = (AINavalLimit < 2) ? AINavalLimit : 2;
 			//naval allies (skip while the type is banned after repeated placement failures)
 			// AIBoost rigid build order: while the LLM demands the dock, it is only queued
 			// once phases 1-4 (power / barracks / refinery / factory) are complete.
-			if (!soviet_faction && BQuantity[STRUCT_SHIP_YARD] < AINavalLimit && !Is_Build_Banned(STRUCT_SHIP_YARD) && (!LLMDemandsDock || (AINavalDockAccessible && !AI_BuildOrderBlocked(naval_dock_type)))) {
+			if (!soviet_faction && BQuantity[STRUCT_SHIP_YARD] < aibDockCap && !Is_Build_Banned(STRUCT_SHIP_YARD) && (!LLMDemandsDock || (AINavalDockAccessible && !AI_BuildOrderBlocked(naval_dock_type)))) {
 				b = &BuildingTypeClass::As_Reference(STRUCT_SHIP_YARD);
 				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 					choiceptr = BuildChoice.Alloc();
@@ -7580,7 +7723,7 @@ int HouseClass::AI_Building(void)
 			//naval soviet (skip while the type is banned after repeated placement failures)
 			// AIBoost rigid build order: while the LLM demands the dock, it is only queued
 			// once phases 1-4 (power / barracks / refinery / factory) are complete.
-			if (soviet_faction && BQuantity[STRUCT_SUB_PEN] < AINavalLimit && !Is_Build_Banned(STRUCT_SUB_PEN) && (!LLMDemandsDock || (AINavalDockAccessible && !AI_BuildOrderBlocked(naval_dock_type)))) {
+			if (soviet_faction && BQuantity[STRUCT_SUB_PEN] < aibDockCap && !Is_Build_Banned(STRUCT_SUB_PEN) && (!LLMDemandsDock || (AINavalDockAccessible && !AI_BuildOrderBlocked(naval_dock_type)))) {
 				b = &BuildingTypeClass::As_Reference(STRUCT_SUB_PEN);
 				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 					choiceptr = BuildChoice.Alloc();
@@ -8103,12 +8246,23 @@ int HouseClass::AI_Building(void)
 			int padDemand = (int)AQuantity[AIRCRAFT_LONGBOW] + (int)AQuantity[AIRCRAFT_TRANSPORT];
 
 			// Wing expansion target: pads = StrikeWaveSize() for the faction's combat
-			// wing (Soviet airstrips, Allied helipads), only while the air-wing gate is open.
-			int wingStripTarget = (airWingExpand && wing_soviet) ? waveSize : 0;
-			int wingPadTarget = (airWingExpand && !wing_soviet) ? waveSize : 0;
+			// wing (Soviet airstrips, Allied helipads), only while the air-wing gate
+			// is open AND the economy floor is met. AIBOOST 26.12: wing INFRASTRUCTURE
+			// expansion waits for the refinery floor - the 26.12 16:10 match expanded
+			// to 7 helipads (b14 CRITICAL every 30 s) while running ONE harvester and
+			// zero credits. Parity repair (planes already in the air need landing
+			// spots) stays ungated: that is loss recovery, not growth.
+			bool aibEconFloorMet = ((int)BQuantity[STRUCT_REFINERY] >= AI_Economy_RefineryFloor());
+			int wingStripTarget = (airWingExpand && aibEconFloorMet && wing_soviet) ? waveSize : 0;
+			int wingPadTarget = (airWingExpand && aibEconFloorMet && !wing_soviet) ? waveSize : 0;
 			int stripWant = (stripDemand > wingStripTarget) ? stripDemand : wingStripTarget;
 			int padWant = (padDemand > wingPadTarget) ? padDemand : wingPadTarget;
 			if (wing_soviet && padWant > 1) padWant = 1; // single support helipad only
+			// AIBOOST 26.12: hard cap - pads never exceed the wing size. The parity
+			// demand used to chase the fleet (every dying Longbow re-queued a pad),
+			// the wing is waveSize by rule, so pads cap at waveSize.
+			if (stripWant > waveSize) stripWant = waveSize;
+			if (padWant > waveSize) padWant = waveSize;
 
 			StructType wantPad = STRUCT_NONE;
 			bool parityShort = false;
@@ -8169,11 +8323,39 @@ int HouseClass::AI_Building(void)
 		if (best != URGENCY_NONE) {
 			if (best == URGENCY_CRITICAL) {
 				// Priority among CRITICAL choices:
-				//   1. Silo when tiberium storage is full (right before war factory)
-				//   2. War factory (missing war factory comes right after silo)
-				//   3. Any other critical strategic target (tech-up, pads, ...)
+				//   0. Refinery below the economy floor (AIBOOST 26.12: income first -
+				//      it outranks silo / war factory / every strategic target)
+				//   1. Power plant during a true brownout (AIBOOST 26.12: a grid
+				//      below drain slows every factory)
+				//   2. Silo when tiberium storage is full (right before war factory)
+				//   3. War factory (missing war factory comes right after silo)
+				//   4. Any other critical strategic target (tech-up, pads, ...)
 				int pick = -1;
-				if (Tiberium > (long)(Capacity * 0.99)) {
+				if ((int)BQuantity[STRUCT_REFINERY] < AI_Economy_RefineryFloor()) {
+					for (int index = 0; index < BuildChoice.Count(); index++) {
+						if (BuildChoice.Ptr(index)->Urgency == URGENCY_CRITICAL &&
+							BuildChoice.Ptr(index)->Structure == STRUCT_REFINERY &&
+							!Is_Build_Banned(STRUCT_REFINERY)) {
+							pick = index;
+							break;
+						}
+					}
+				}
+				// AIBOOST 26.12: true brownout power plant right after the refinery
+				// floor - a grid below drain slows EVERY factory, so fixing the grid
+				// outranks silo / war factory / pads (26.12 17:24 match: 100/470).
+				if (pick < 0 && Power < Drain) {
+					for (int index = 0; index < BuildChoice.Count(); index++) {
+						StructType cst = BuildChoice.Ptr(index)->Structure;
+						if (BuildChoice.Ptr(index)->Urgency == URGENCY_CRITICAL &&
+							(cst == STRUCT_POWER || cst == STRUCT_ADVANCED_POWER) &&
+							!Is_Build_Banned(cst)) {
+							pick = index;
+							break;
+						}
+					}
+				}
+				if (pick < 0 && Tiberium > (long)(Capacity * 0.99)) {
 					for (int index = 0; index < BuildChoice.Count(); index++) {
 						if (BuildChoice.Ptr(index)->Urgency == URGENCY_CRITICAL &&
 							BuildChoice.Ptr(index)->Structure == STRUCT_STORAGE &&
@@ -8398,10 +8580,18 @@ int HouseClass::AI_Unit(void)
 	if (CurUnits >= Control.MaxUnit && !IsHuman) return(TICKS_PER_SECOND);
 
 	//AI Max units
+	// AIBOOST 26.12: HARVESTER / MCV exempt from the tank cap - when harvesters
+	// are below quota or the con yard is gone with an MCV in hand, the tank cap
+	// must not freeze economy / base recovery (26.12 16:10 match: credits 0,
+	// CurUnits > AIMaxTanksNr blocked the harvester queue forever).
 	if (!IsHuman && (int)CurUnits > AIMaxTanksNr) {
-		return(TICKS_PER_SECOND);
+		bool econNeeded = (BQuantity[STRUCT_REFINERY] > 0 &&
+			(int)UQuantity[UNIT_HARVESTER] < AI_Economy_HarvesterQuota());
+		bool baseNeeded = (BQuantity[STRUCT_CONST] == 0 && UQuantity[UNIT_MCV] > 0);
+		if (!econNeeded && !baseNeeded) {
+			return(TICKS_PER_SECOND);
+		}
 	}
-	
 	// Log unit production decision
 	if (AILog.IsEnabled()) {
 		AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
@@ -8449,36 +8639,11 @@ int HouseClass::AI_Unit(void)
 		}
 	}
 
-	// AIBoost 25.12 (user): "Если ore track меньше чем ore factory, можно удалить
-	// ore factory и построить, чтобы не снижать спам танков" - harvester deficit
-	// repair. Every NEW refinery completes with a FREE harvester (Grand_Opening),
-	// so when harvesters < refineries we sell one refinery and let the normal
-	// build order rebuild it (the AI_Building refinery gate re-selects it
-	// automatically once BQuantity drops). The deficit is repaired without
-	// queueing a 1400-credit harvester in the war factory, so the tank spam
-	// never slows down. 90 s cooldown per house. Skirmish only.
-	if (!IsHuman && Session.Type != GAME_NORMAL) {
-		static DWORD s_HarvRepairLastMs[HOUSE_COUNT] = {};
-		DWORD nowMs = GetTickCount();
-		if ((long)(nowMs - s_HarvRepairLastMs[ID]) >= 90000L &&
-			BQuantity[STRUCT_REFINERY] > 0 &&
-			(int)UQuantity[UNIT_HARVESTER] < (int)BQuantity[STRUCT_REFINERY]) {
-			for (int index = 0; index < Buildings.Count(); index++) {
-				BuildingClass* b = Buildings.Ptr(index);
-				if (b == NULL || !(b->House == this) || b->Class->Type != STRUCT_REFINERY) continue;
-				if (b->IsInLimbo || b->IsGoingToBlow || b->Strength <= 0) continue;
-				if (b->Mission == MISSION_DECONSTRUCTION) continue;
-				if (AILog.IsEnabled()) {
-					AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
-						"AI_Unit: house=%d harvester deficit (%d HARV < %d PROC) - selling refinery for a free rebuild (Grand_Opening)",
-						(int)ID, (int)UQuantity[UNIT_HARVESTER], (int)BQuantity[STRUCT_REFINERY]);
-				}
-				b->Sell_Back(1);
-				s_HarvRepairLastMs[ID] = nowMs;
-				break;
-			}
-		}
-	}
+	// AIBOOST 26.12 (user): the old "harvester deficit repair" block (sell a
+	// refinery when HARV < PROC and let Grand_Opening hand out a free harvester)
+	// is REMOVED. It traded income buildings for units and fought the economy
+	// floor. The harvester quota below now covers deficits directly: queue a
+	// harvester whenever HARV < quota.
 
 	// Make extra harvesters
 	if (!IsHuman) {
@@ -8489,21 +8654,14 @@ int HouseClass::AI_Unit(void)
 			// existed and the AI_Unit watchdog cleared it again - 1412 clear
 			// cycles in the 25.12 22:33 match.
 			if (Has_Live_Producer(RTTI_UNITTYPE)) {
-				if ((int)UQuantity[UNIT_HARVESTER] < (int)Rule.AIHarvesterMaxLimit) {
-					// AIBoost 25.12 (user): while harvesters < refineries the
-					// deficit is repaired by the sell/rebuild block above (free
-					// harvester from Grand_Opening) - do NOT spend factory time
-					// on it, the tank spam keeps running.
-					bool deficitRepair = (Session.Type != GAME_NORMAL) &&
-						((int)UQuantity[UNIT_HARVESTER] < (int)BQuantity[STRUCT_REFINERY]);
-					int harvQuota = (Session.Type == GAME_NORMAL)
-						? (int)(BQuantity[STRUCT_REFINERY] * Rule.AIHarvesterMultiplier)
-						: (int)BQuantity[STRUCT_REFINERY];
-					if (!deficitRepair && ((int)UQuantity[UNIT_HARVESTER] < harvQuota || (int)UQuantity[UNIT_HARVESTER] < 2)) {
-						if (UnitTypeClass::As_Reference(UNIT_HARVESTER).Level <= (unsigned)Control.TechLevel) {
-							BuildUnit = UNIT_HARVESTER;
-							return(TICKS_PER_SECOND);
-						}
+				// AIBOOST 26.12: quota = AI_Economy_HarvesterQuota() =
+				// max(2*PROC, PROC+1, 2) (skirmish), campaign keeps the classic
+				// AIHarvesterMultiplier doctrine; skirmish capped at AIHarvesterMaxLimit.
+				if ((int)UQuantity[UNIT_HARVESTER] < AI_Economy_HarvesterQuota()
+					&& (Session.Type == GAME_NORMAL || (int)UQuantity[UNIT_HARVESTER] < (int)Rule.AIHarvesterMaxLimit)) {
+					if (UnitTypeClass::As_Reference(UNIT_HARVESTER).Level <= (unsigned)Control.TechLevel) {
+						BuildUnit = UNIT_HARVESTER;
+						return(TICKS_PER_SECOND);
 					}
 				}
 			}
@@ -8522,7 +8680,18 @@ int HouseClass::AI_Unit(void)
 		// limit is deliberately bypassed: this is a one-shot naval expansion
 		// MCV, not general base expansion.
 		bool NavalMCVRequested = (AINavalBuildMCV && UQuantity[UNIT_MCV] == 0 && MCVProductionIsPossible);
-		if (NavalMCVRequested || (MCVProductionIsPossible && NotAtConYardLimit && (Percent_Chance(33) || HaveNoConYardAndNoMCV))) {
+		// AIBOOST 26.12 (user): "потом ремонтный завод, еще mcv" - once the Service
+		// Depot exists and the house still fields exactly ONE base asset (the
+		// starting ConYard), the MCV is queued deterministically (no 33% coin
+		// flip) in skirmish. The 26.12 17:24 match never built an MCV because the
+		// repair bay itself was never queued (phase 7 was rush-mode only) and MCV
+		// production requires it. The ==1 test (instead of the doctrine limit)
+		// guarantees exactly ONE extra MCV: no runaway base expansion, and a lost
+		// MCV is rebuilt.
+		bool aibChainMCV = (Session.Type != GAME_NORMAL) && (int)BQuantity[STRUCT_REPAIR] > 0
+			&& ((UQuantity[UNIT_MCV] + BQuantity[STRUCT_CONST]) == 1)
+			&& NotAtConYardLimit && MCVProductionIsPossible;
+		if (NavalMCVRequested || aibChainMCV || (MCVProductionIsPossible && NotAtConYardLimit && (Percent_Chance(33) || HaveNoConYardAndNoMCV))) {
 			BuildUnit = UNIT_MCV;
 			return(TICKS_PER_SECOND);
 		}
@@ -8635,6 +8804,13 @@ int HouseClass::AI_Unit(void)
 		if (!IsHuman && Session.Type != GAME_NORMAL && AILLMNavyDecision != LLM_NAVY_ONLY
 			&& Has_Live_Producer(RTTI_UNITTYPE)) {
 			UnitType mainTank = AI_MainTankType();
+			// AIBOOST 26.12: if the main tank type is banned after repeated
+			// production failures (factory lost / placement aborted), abort the
+			// attempt instead of retrying forever - fall through to the weighted
+			// pick, which now also skips banned types.
+			if (mainTank != UNIT_NONE && Is_Unit_Build_Banned(mainTank)) {
+				mainTank = UNIT_NONE;
+			}
 			if (mainTank != UNIT_NONE) {
 				int mainCost = (int)(UnitTypeClass::As_Reference(mainTank).Cost_Of() * CostBias);
 				UnitType pick = mainTank;
@@ -8675,7 +8851,10 @@ int HouseClass::AI_Unit(void)
 		UnitType index;
 		for (index = UNIT_FIRST; index < UNIT_COUNT; index++) {
 			UnitTypeClass const * utype = &UnitTypeClass::As_Reference(index);
+			// AIBOOST 26.12: skip unit types banned after repeated production
+			// failures (factory lost / placement aborted) - abort instead of retry.
 			if (Can_Build(utype, ActLike) 
+				&& !Is_Unit_Build_Banned(index)
 				&& utype->Type != UNIT_HARVESTER 
 				&& utype->Type != UNIT_MINELAYER 
 				&& utype->Type != UNIT_MCV 
@@ -8938,29 +9117,31 @@ int HouseClass::AI_Vessel(void)
 		// }
 
 		// LLM macro-strategist: CRUISER_SIEGE prioritizes the heavy siege ship.
+		// AIBOOST 26.12: skip vessel types banned after repeated production
+		// failures (dock lost / placement aborted) - abort instead of retry.
 		if (LLMStrategist_StrategyIs(LLM_STRAT_CRUISER_SIEGE)) {
-			if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_CA), ActLike)) {
+			if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_CA), ActLike) && !Is_Vessel_Build_Banned(VESSEL_CA)) {
 				BuildVessel = VESSEL_CA;
 				return(TICKS_PER_SECOND);
 			}
-			if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_MISSILESUB), ActLike)) {
+			if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_MISSILESUB), ActLike) && !Is_Vessel_Build_Banned(VESSEL_MISSILESUB)) {
 				BuildVessel = VESSEL_MISSILESUB;
 				return(TICKS_PER_SECOND);
 			}
 		}
 
 		//allies, x change of first unit, otherwise x change of second unit, else make the 3rth one.
-		if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_PT), ActLike) && Percent_Chance(Rule.AIAlliesVesselPTPercentage))
+		if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_PT), ActLike) && !Is_Vessel_Build_Banned(VESSEL_PT) && Percent_Chance(Rule.AIAlliesVesselPTPercentage))
 		{
 			BuildVessel = VESSEL_PT;
 			return(TICKS_PER_SECOND);
 		}
-		if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_DD), ActLike) && Percent_Chance(Rule.AIAlliesVesselDDPercentage))
+		if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_DD), ActLike) && !Is_Vessel_Build_Banned(VESSEL_DD) && Percent_Chance(Rule.AIAlliesVesselDDPercentage))
 		{
 			BuildVessel = VESSEL_DD;
 			return(TICKS_PER_SECOND);
 		}
-		if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_CA), ActLike))
+		if (Can_Build(&VesselTypeClass::As_Reference(VESSEL_CA), ActLike) && !Is_Vessel_Build_Banned(VESSEL_CA))
 		{
 			BuildVessel = VESSEL_CA;
 			return(TICKS_PER_SECOND);
@@ -9413,10 +9594,20 @@ int HouseClass::AI_Aircraft(void)
 	if (migPadCap > waveSize) migPadCap = waveSize;
 	int lbPadCap = (int)BQuantity[STRUCT_HELIPAD];
 	if (lbPadCap > waveSize) lbPadCap = waveSize;
+	// AIBOOST 26.12: without a Service Depot planes can never be repaired -
+	// keep the wing limited (2) until the depot exists.
+	int wingRepairCap = (BQuantity[STRUCT_REPAIR] > 0) ? waveSize : 2;
+	if (migPadCap > wingRepairCap) migPadCap = wingRepairCap;
+	if (lbPadCap > wingRepairCap) lbPadCap = wingRepairCap;
 	bool needMig = wing_soviet && BQuantity[STRUCT_AIRSTRIP] > 0 && (int)AQuantity[AIRCRAFT_MIG] < migPadCap;
 	bool needLb = !wing_soviet && BQuantity[STRUCT_HELIPAD] > 0 && (int)AQuantity[AIRCRAFT_LONGBOW] < lbPadCap;
 	bool needHind = LLMStrategist_StrategyIs(LLM_STRAT_TANYA_DROP) && BQuantity[STRUCT_HELIPAD] > 0 && (int)AQuantity[AIRCRAFT_HIND] < 1;
 	bool needWing = needMig || needLb || needHind;
+	// AIBOOST 26.12: economy gate for wing replenishment - the 26.12 16:10 match
+	// rebuilt a Longbow wing with zero credits and ONE harvester (42 Longbows
+	// produced, credits 0 from minute 7 on). A replenishment plane may only be
+	// queued while the house can afford it AND the harvesters meet the quota.
+	bool aibHarvOk = ((int)UQuantity[UNIT_HARVESTER] >= AI_Economy_HarvesterQuota());
 
 	if (!IsHuman && (IQ >= Rule.IQAircraft || llmWantAir || llmWantTransport || needWing)) {
 		// --- Production stall watchdog + no-producer guard --------------------------
@@ -9454,6 +9645,8 @@ int HouseClass::AI_Aircraft(void)
 		if ((!LLMStrategist_GroundRushActive() || llmWantTransport) &&
 			BQuantity[STRUCT_HELIPAD] > 0 &&
 			(int)AQuantity[AIRCRAFT_TRANSPORT] < 1 &&
+			aibHarvOk &&
+			Available_Money() >= (int)AircraftTypeClass::As_Reference(AIRCRAFT_TRANSPORT).Cost_Of() &&
 			Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_TRANSPORT), ActLike) &&
 			AircraftTypeClass::As_Reference(AIRCRAFT_TRANSPORT).Level <= (unsigned)Control.TechLevel) {
 			BuildAircraft = AIRCRAFT_TRANSPORT;
@@ -9466,7 +9659,9 @@ int HouseClass::AI_Aircraft(void)
 		// never outnumber their landing spots.
 		if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW), ActLike) &&
 			AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW).Level <= (unsigned)Control.TechLevel &&
-			BQuantity[STRUCT_HELIPAD] > 0 && needLb) {
+			BQuantity[STRUCT_HELIPAD] > 0 && needLb &&
+			aibHarvOk &&
+			Available_Money() >= (int)AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW).Cost_Of()) {
 			BuildAircraft = AIRCRAFT_LONGBOW;
 			return(TICKS_PER_SECOND);
 		}
@@ -9483,7 +9678,9 @@ int HouseClass::AI_Aircraft(void)
 		// is kept >= waveSize (>= 6 by rule default, "MiGs always six or more").
 		if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_MIG), ActLike) &&
 			AircraftTypeClass::As_Reference(AIRCRAFT_MIG).Level <= (unsigned)Control.TechLevel &&
-			BQuantity[STRUCT_AIRSTRIP] > 0 && needMig) {
+			BQuantity[STRUCT_AIRSTRIP] > 0 && needMig &&
+			aibHarvOk &&
+			Available_Money() >= (int)AircraftTypeClass::As_Reference(AIRCRAFT_MIG).Cost_Of()) {
 			BuildAircraft = AIRCRAFT_MIG;
 			return(TICKS_PER_SECOND);
 		}
@@ -11083,6 +11280,11 @@ CELL HouseClass::Random_Cell_In_Zone(ZoneType zone) const
  *    Depot; the MCV prerequisite) -> 8 second war factory -> everything else (radar / tech /   *
  *    air / kennel / superweapons). Returns the first incomplete phase index, or                *
  *    AI_BUILD_ORDER_DONE when every ordered phase is complete.                                 *
+ *                                                                                               *
+ *    AIBOOST 26.12 (user): skirmish replaces the 7/8 tail with the standing economy chain      *
+ *    7 third refinery -> 8 repair bay -> (MCV via AI_Unit) -> 9 fourth refinery -> 10 second   *
+ *    war factory, so the bot never stalls after the Tanya/heli capability. Campaign keeps      *
+ *    the classic order.                                                                        *
  *                                                                                             *
  *    Phases are guarded by the doctrine limits (AIRefineryLimit etc.) and by placement bans,  *
  *    so a doctrine that never wants a building can never deadlock the order.                   *
@@ -11136,6 +11338,33 @@ int HouseClass::AI_Build_Order_Phase(void) const
 	}
 	// Phase 6: second ore refinery (only when the doctrine wants more than one).
 	if (AIRefineryLimit > 1 && refHave < 2 && !Is_Build_Banned(STRUCT_REFINERY)) return(6);
+
+	// ---------------------------------------------------------------------------
+	// AIBOOST 26.12 (user): the standing skirmish economy chain. The 26.12 17:24
+	// match stalled exactly here: after the Tanya/heli capability (DOME + ATEK +
+	// HPAD chain) the order reported DONE and NOTHING more was ever queued - no
+	// third refinery, no repair bay, no MCV, no second war factory - while the
+	// bot spammed 29 tanks + 32 Longbows into a 100/470 power brownout. The user
+	// doctrine: "сразу должен третий ore factory ставить, потом ремонтный завод,
+	// еще mcv и еще ore factory, и военный завод, может это раздавать хелипадами,
+	// но не стопорить". Helipads may interleave (the strategic-target block runs
+	// at CRITICAL in every phase) but must never interrupt the chain; the pad
+	// EXPANSION doctrine waits for AI_BUILD_ORDER_DONE, so it cannot stall it.
+	// Campaign keeps the classic tail below.
+	// ---------------------------------------------------------------------------
+	if (Session.Type != GAME_NORMAL) {
+		// Phase 7: THIRD ore refinery.
+		if (AIRefineryLimit >= 3 && refHave < 3 && !Is_Build_Banned(STRUCT_REFINERY)) return(7);
+		// Phase 8: repair bay (Service Depot) - the MCV prerequisite (AI_Unit
+		// queues the MCV deterministically once the depot exists).
+		if (AIRepairBayLimit > 0 && (int)BQuantity[STRUCT_REPAIR] < 1 && !Is_Build_Banned(STRUCT_REPAIR)) return(8);
+		// Phase 9: FOURTH ore refinery (after the MCV).
+		if (AIRefineryLimit >= 4 && refHave < 4 && !Is_Build_Banned(STRUCT_REFINERY)) return(9);
+		// Phase 10: second war factory.
+		if (AIWarFactoryLimit > 1 && facHave < 2 && !Is_Build_Banned(STRUCT_WEAP)) return(10);
+		return(AI_BUILD_ORDER_DONE);
+	}
+
 	// AIBoost 24.12 (user): the radar -> tech centre -> helipad chain must NOT be
 	// delayed by the repair bay (phase 7, the MCV prerequisite) or the second war
 	// factory (phase 8). The Chinook+Tanya capability is a STANDING mechanic for
@@ -11209,7 +11438,9 @@ bool HouseClass::AI_BuildOrderBlocked(StructType st) const
 							+ (int)UQuantity[UNIT_MTANK2] + (int)UQuantity[UNIT_HTANK];
 			if (combatTanks < 3) return(true);
 		}
-		if (have < AIWarFactoryLimit) return(phase < 8);
+		// AIBOOST 26.12: the second war factory is phase 10 in the skirmish chain
+		// (7=PROC#3, 8=REPAIR, 9=PROC#4), phase 8 in the classic campaign order.
+		if (have < AIWarFactoryLimit) return(Session.Type != GAME_NORMAL ? (phase < 10) : (phase < 8));
 		return(false);
 	}
 
@@ -11229,8 +11460,17 @@ bool HouseClass::AI_BuildOrderBlocked(StructType st) const
 			break;
 		}
 		case STRUCT_REFINERY:
-			stPhase = (refHave < 1) ? 3 : ((refHave < 2) ? 6 : AI_BUILD_ORDER_DONE);
-			// stPhase = (refHave < 1) ? 3 : ((refHave < 2) ? 7 : AI_BUILD_ORDER_DONE);
+			// AIBOOST 26.12: skirmish follows the standing economy chain
+			// (6=PROC#2, 7=PROC#3, 8=REPAIR, 9=PROC#4); campaign keeps the
+			// classic 6=PROC#2 -> done.
+			if (Session.Type != GAME_NORMAL) {
+				stPhase = (refHave < 1) ? 3
+					: ((refHave < 2) ? 6
+					: ((refHave < 3) ? 7
+					: ((refHave < 4) ? 9 : AI_BUILD_ORDER_DONE)));
+			} else {
+				stPhase = (refHave < 1) ? 3 : ((refHave < 2) ? 6 : AI_BUILD_ORDER_DONE);
+			}
 			break;
 		case STRUCT_SUB_PEN:
 		case STRUCT_SHIP_YARD:
@@ -11238,9 +11478,12 @@ bool HouseClass::AI_BuildOrderBlocked(StructType st) const
 			// stPhase = ((int)BQuantity[st] < 1) ? 6 : AI_BUILD_ORDER_DONE;
 			break;
 		case STRUCT_REPAIR:
-			stPhase = ((int)BQuantity[STRUCT_REPAIR] < 1) ? 7 : AI_BUILD_ORDER_DONE;
-			// stPhase = ((int)BQuantity[STRUCT_REPAIR] < 1) ? 8 : AI_BUILD_ORDER_DONE;
-			// break;
+			// AIBOOST 26.12: the repair bay is phase 8 in the skirmish chain,
+			// phase 7 in the classic campaign order.
+			stPhase = ((int)BQuantity[STRUCT_REPAIR] < 1)
+				? ((Session.Type != GAME_NORMAL) ? 8 : 7)
+				: AI_BUILD_ORDER_DONE;
+			break;
 		// case STRUCT_PILLBOX:
 		// case STRUCT_CAMOPILLBOX:
 		// case STRUCT_FLAME_TURRET:
