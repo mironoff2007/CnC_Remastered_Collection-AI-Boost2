@@ -6,6 +6,21 @@
 // "#pragma pack(push, 8)" - otherwise the field offsets differ from what
 // dbghelp.dll expects and the stack walk returns garbage (or corrupts memory).
 //
+// HARDENING (26.12): after the 2026-12-26 second-instance crash the engine
+// recorded an EIP in its own CrashLog.txt but this reporter wrote NOTHING.
+// The most likely reason is that the fault corrupts the heap (the EIP sat in
+// an inlined strcpy loop fed by a dangling filename), so the old CRT-based
+// report path (fopen_s/fprintf, partly outside any __try) died inside the
+// exception handler before flushing anything. The reporter therefore now:
+//   - writes exclusively through raw Win32 (CreateFileA + WriteFile, no CRT
+//     streams, no heap-allocated buffers),
+//   - wraps the ENTIRE handler body in __try/__except,
+//   - logs a rate-limited first-chance probe for EVERY exception code
+//     (including the ones AI_Is_Fatal_Code filters out, e.g. 0xE06D7363),
+//   - logs the AddVectoredExceptionHandler result + GetLastError at install
+//     time together with a version marker, so the log proves which binary
+//     ran and whether the handler is alive at all.
+//
 
 #include "AIBOOST_CRASH.H"
 
@@ -13,6 +28,9 @@
 #include <tlhelp32.h>
 #include <cstdio>
 #include <cstring>
+#include <cstdarg>
+
+#define AI_CRASH_REPORTER_VERSION	"v2 (26.12 hardened)"
 
 // ---------------------------------------------------------------------------
 // dbghelp structures (standard 8-byte packing)
@@ -110,6 +128,20 @@ static volatile LONG	g_report_count = 0;
 static volatile LONG	g_in_handler = 0;
 static volatile LONG	g_installed = 0;
 
+// First-chance probe: log the FIRST occurrence of every exception code that
+// AI_Is_Fatal_Code filters out (C++ exceptions, debug strings, ...). If the
+// fatal crash never produces a CRASH REPORT but these probe lines appear, the
+// handler is alive and the faulting code is being filtered somewhere else; if
+// even these are missing, the handler was never called / died instantly.
+#define AI_PROBE_MAX_CODES	64
+#define AI_PROBE_MAX_LINES	256
+
+static struct {
+	DWORD			Code;
+	LONG			Seen;
+} g_probe_codes[AI_PROBE_MAX_CODES];
+static volatile LONG g_probe_lines = 0;
+
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
@@ -185,21 +217,51 @@ static void AI_Snapshot_Modules(void)
 	CloseHandle(snapshot);
 }
 
-static FILE* AI_Open_Crash_Log(void)
+// ---------------------------------------------------------------------------
+// Raw Win32 report writer (NO CRT streams, NO heap buffers)
+// ---------------------------------------------------------------------------
+
+static HANDLE AI_Open_Crash_Log_Raw(void)
 {
-	// Prefer the path prepared by AIBoostCrash_Install (the logger's directory),
-	// fall back to the current directory.
+	// GENERIC_WRITE | FILE_APPEND_DATA + OPEN_ALWAYS: concurrent writers
+	// (client + instance server) interleave at the end instead of tearing
+	// each other's content. Share R|W so a second opener never fails.
 	if (g_crash_path[0] != '\0') {
-		FILE* f = NULL;
-		if (fopen_s(&f, g_crash_path, "ab") == 0 && f != NULL) {
-			return f;
-		}
+		HANDLE h = CreateFileA(g_crash_path,
+			GENERIC_WRITE | FILE_APPEND_DATA,
+			FILE_SHARE_READ | FILE_SHARE_WRITE,
+			NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+		if (h != INVALID_HANDLE_VALUE) return h;
 	}
-	FILE* f = NULL;
-	if (fopen_s(&f, "aiboost-crash.log", "ab") == 0 && f != NULL) {
-		return f;
-	}
-	return NULL;
+	return CreateFileA("aiboost-crash.log",
+		GENERIC_WRITE | FILE_APPEND_DATA,
+		FILE_SHARE_READ | FILE_SHARE_WRITE,
+		NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+// Formats into a stack buffer and writes it with a single WriteFile call.
+// _vsnprintf_s does not allocate for narrow formats, so this stays usable
+// even with a corrupted heap (and the caller is inside __try anyway).
+static void AI_Report_Write(HANDLE h, const char* fmt, ...)
+{
+	if (h == NULL || h == INVALID_HANDLE_VALUE || fmt == NULL) return;
+
+	char buffer[2048];
+	va_list args;
+	va_start(args, fmt);
+	int len = _vsnprintf_s(buffer, sizeof(buffer), _TRUNCATE, fmt, args);
+	va_end(args);
+
+	if (len <= 0) return;
+	if (len >= (int)sizeof(buffer)) len = (int)sizeof(buffer) - 1;
+
+	DWORD written = 0;
+	WriteFile(h, buffer, (DWORD)len, &written, NULL);
+}
+
+static void AI_Report_Close(HANDLE h)
+{
+	if (h != NULL && h != INVALID_HANDLE_VALUE) CloseHandle(h);
 }
 
 // ---------------------------------------------------------------------------
@@ -220,6 +282,8 @@ static const char* AI_Exception_Name(DWORD code)
 		case EXCEPTION_IN_PAGE_ERROR:			return "IN_PAGE_ERROR";
 		case 0xC0000409L:						return "STACK_BUFFER_OVERRUN";
 		case 0xC0000374L:						return "HEAP_CORRUPTION";
+		case 0xE06D7363L:						return "CPP_EXCEPTION";
+		case 0x40010006L:						return "DBGUI_OUTPUT_DEBUG_STRING";
 		default:								return "UNKNOWN";
 	}
 }
@@ -239,14 +303,46 @@ static bool AI_Is_Fatal_Code(DWORD code)
 	}
 }
 
-static void AI_Write_Symbolized_Stack(FILE* f, PCONTEXT ctx)
+// Logs the first occurrence of a filtered (non-fatal) exception code.
+static void AI_Probe_Non_Fatal(DWORD code, PEXCEPTION_POINTERS pointers)
+{
+	if (InterlockedIncrement(&g_probe_lines) > AI_PROBE_MAX_LINES) return;
+
+	for (int i = 0; i < AI_PROBE_MAX_CODES; i++) {
+		if (g_probe_codes[i].Code == code) {
+			InterlockedDecrement(&g_probe_lines);
+			return;					// already probed this code
+		}
+		if (g_probe_codes[i].Code == 0 &&
+			InterlockedCompareExchange(&g_probe_codes[i].Seen, 1, 0) == 0) {
+			g_probe_codes[i].Code = code;
+
+			SYSTEMTIME st;
+			GetLocalTime(&st);
+			HANDLE h = AI_Open_Crash_Log_Raw();
+			if (h != INVALID_HANDLE_VALUE) {
+				AI_Report_Write(h,
+					"[%04d-%02d-%02d %02d:%02d:%02d.%03d] [T%05lu] PROBE code=0x%08lX (%s) addr=0x%08lX (filtered as non-fatal; handler alive)\n",
+					st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+					(unsigned long)GetCurrentThreadId(), (unsigned long)code, AI_Exception_Name(code),
+					(unsigned long)(uintptr_t)(pointers != NULL && pointers->ExceptionRecord != NULL ?
+						pointers->ExceptionRecord->ExceptionAddress : 0));
+				AI_Report_Close(h);
+			}
+			return;
+		}
+	}
+	InterlockedDecrement(&g_probe_lines);	// table full
+}
+
+static void AI_Write_Symbolized_Stack(HANDLE h, PCONTEXT ctx)
 {
 	HANDLE process = GetCurrentProcess();
 	HANDLE thread = GetCurrentThread();
 
 	HMODULE dbghelp = LoadLibraryA("dbghelp.dll");
 	if (dbghelp == NULL) {
-		fprintf(f, "  (dbghelp.dll not available - raw stack only)\n");
+		AI_Report_Write(h, "  (dbghelp.dll not available - raw stack only)\n");
 		return;
 	}
 
@@ -262,7 +358,7 @@ static void AI_Write_Symbolized_Stack(FILE* f, PCONTEXT ctx)
 
 	if (SymInitialize_ == NULL || SymLoadModuleEx_ == NULL || SymFromAddr_ == NULL ||
 		StackWalk64_ == NULL || SymFunctionTableAccess64_ == NULL || SymGetModuleBase64_ == NULL) {
-		fprintf(f, "  (dbghelp exports missing - raw stack only)\n");
+		AI_Report_Write(h, "  (dbghelp exports missing - raw stack only)\n");
 		return;
 	}
 
@@ -271,7 +367,7 @@ static void AI_Write_Symbolized_Stack(FILE* f, PCONTEXT ctx)
 	}
 
 	if (!SymInitialize_(process, g_log_directory, FALSE)) {
-		fprintf(f, "  (SymInitialize failed, error %lu - raw stack only)\n", GetLastError());
+		AI_Report_Write(h, "  (SymInitialize failed, error %lu - raw stack only)\n", GetLastError());
 		return;
 	}
 
@@ -324,10 +420,10 @@ static void AI_Write_Symbolized_Stack(FILE* f, PCONTEXT ctx)
 					_snprintf_s(location, sizeof(location), _TRUNCATE, " %s:%lu", file, (unsigned long)line.LineNumber);
 				}
 			}
-			fprintf(f, "  #%02d %-40s %s+0x%IX%s\n", depth, address, symbol.Name,
+			AI_Report_Write(h, "  #%02d %-40s %s+0x%IX%s\n", depth, address, symbol.Name,
 				(INT_PTR)displacement, location);
 		} else {
-			fprintf(f, "  #%02d %-40s\n", depth, address);
+			AI_Report_Write(h, "  #%02d %-40s\n", depth, address);
 		}
 	}
 
@@ -336,9 +432,9 @@ static void AI_Write_Symbolized_Stack(FILE* f, PCONTEXT ctx)
 	}
 }
 
-static void AI_Write_Raw_Stack(FILE* f, PCONTEXT ctx)
+static void AI_Write_Raw_Stack(HANDLE h, PCONTEXT ctx)
 {
-	fprintf(f, "--- raw stack (Esp=0x%08lX) ---\n", (unsigned long)ctx->Esp);
+	AI_Report_Write(h, "--- raw stack (Esp=0x%08lX) ---\n", (unsigned long)ctx->Esp);
 
 	const DWORD* stack = (const DWORD*)(uintptr_t)ctx->Esp;
 	int dumped = 0;
@@ -355,24 +451,28 @@ static void AI_Write_Raw_Stack(FILE* f, PCONTEXT ctx)
 
 		char address[128];
 		AI_Format_Address(address, sizeof(address), (DWORD64)value);
-		fprintf(f, "  [esp+0x%03X] 0x%08lX  %s\n", i * 4, (unsigned long)value, address);
+		AI_Report_Write(h, "  [esp+0x%03X] 0x%08lX  %s\n", i * 4, (unsigned long)value, address);
 		dumped++;
 		if (dumped >= 40) break;
 	}
 
 	if (dumped == 0) {
-		fprintf(f, "  (no code pointers found on the stack)\n");
+		AI_Report_Write(h, "  (no code pointers found on the stack)\n");
 	}
 }
 
-static LONG WINAPI AIBoostCrash_Handler(EXCEPTION_POINTERS* pointers)
+static LONG AI_Handler_Core(EXCEPTION_POINTERS* pointers)
 {
 	if (pointers == NULL || pointers->ExceptionRecord == NULL || pointers->ContextRecord == NULL) {
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
 
 	DWORD code = pointers->ExceptionRecord->ExceptionCode;
+
+	// First-chance probe for the codes we deliberately ignore: proves the
+	// handler is installed and running even when no fatal fault follows.
 	if (!AI_Is_Fatal_Code(code)) {
+		AI_Probe_Non_Fatal(code, pointers);
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
 
@@ -387,8 +487,8 @@ static LONG WINAPI AIBoostCrash_Handler(EXCEPTION_POINTERS* pointers)
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
 
-	FILE* f = AI_Open_Crash_Log();
-	if (f == NULL) {
+	HANDLE h = AI_Open_Crash_Log_Raw();
+	if (h == INVALID_HANDLE_VALUE) {
 		InterlockedExchange(&g_in_handler, 0);
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
@@ -398,19 +498,20 @@ static LONG WINAPI AIBoostCrash_Handler(EXCEPTION_POINTERS* pointers)
 	SYSTEMTIME st;
 	GetLocalTime(&st);
 
-	fprintf(f, "\n================ AIBoost CRASH REPORT ================\n");
-	fprintf(f, "report      : #%ld (first-chance handler; the process may still continue)\n",
+	AI_Report_Write(h, "\n================ AIBoost CRASH REPORT ================\n");
+	AI_Report_Write(h, "report      : #%ld (first-chance handler; the process may still continue)\n",
 		(long)g_report_count);
-	fprintf(f, "time        : %04d-%02d-%02d %02d:%02d:%02d.%03d\n",
+	AI_Report_Write(h, "reporter    : %s\n", AI_CRASH_REPORTER_VERSION);
+	AI_Report_Write(h, "time        : %04d-%02d-%02d %02d:%02d:%02d.%03d\n",
 		st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-	fprintf(f, "pid / tid   : %lu / %lu\n",
+	AI_Report_Write(h, "pid / tid   : %lu / %lu\n",
 		(unsigned long)GetCurrentProcessId(), (unsigned long)GetCurrentThreadId());
-	fprintf(f, "code        : 0x%08lX (%s)\n", (unsigned long)code, AI_Exception_Name(code));
-	fprintf(f, "flags       : 0x%08lX\n", (unsigned long)pointers->ExceptionRecord->ExceptionFlags);
+	AI_Report_Write(h, "code        : 0x%08lX (%s)\n", (unsigned long)code, AI_Exception_Name(code));
+	AI_Report_Write(h, "flags       : 0x%08lX\n", (unsigned long)pointers->ExceptionRecord->ExceptionFlags);
 
 	char address[160];
 	AI_Format_Address(address, sizeof(address), (DWORD64)(uintptr_t)pointers->ExceptionRecord->ExceptionAddress);
-	fprintf(f, "fault addr  : 0x%08lX  %s\n",
+	AI_Report_Write(h, "fault addr  : 0x%08lX  %s\n",
 		(unsigned long)(uintptr_t)pointers->ExceptionRecord->ExceptionAddress, address);
 
 	if (pointers->ExceptionRecord->NumberParameters >= 2 &&
@@ -419,43 +520,57 @@ static LONG WINAPI AIBoostCrash_Handler(EXCEPTION_POINTERS* pointers)
 		DWORD64 target = (DWORD64)pointers->ExceptionRecord->ExceptionInformation[1];
 		char target_text[160];
 		AI_Format_Address(target_text, sizeof(target_text), target);
-		fprintf(f, "access      : %s of 0x%08lX%08lX  %s\n",
+		AI_Report_Write(h, "access      : %s of 0x%08lX%08lX  %s\n",
 			operation == 0 ? "READ" : (operation == 1 ? "WRITE" : "EXECUTE"),
 			(DWORD)(target >> 32), (DWORD)(target & 0xFFFFFFFF), target_text);
 	}
 
-	fprintf(f, "registers   : EAX=%08lX EBX=%08lX ECX=%08lX EDX=%08lX\n",
+	AI_Report_Write(h, "registers   : EAX=%08lX EBX=%08lX ECX=%08lX EDX=%08lX\n",
 		(unsigned long)ctx->Eax, (unsigned long)ctx->Ebx, (unsigned long)ctx->Ecx, (unsigned long)ctx->Edx);
-	fprintf(f, "              ESI=%08lX EDI=%08lX EBP=%08lX ESP=%08lX EIP=%08lX\n",
+	AI_Report_Write(h, "              ESI=%08lX EDI=%08lX EBP=%08lX ESP=%08lX EIP=%08lX\n",
 		(unsigned long)ctx->Esi, (unsigned long)ctx->Edi, (unsigned long)ctx->Ebp,
 		(unsigned long)ctx->Esp, (unsigned long)ctx->Eip);
 
-	fprintf(f, "--- call stack ---\n");
+	AI_Report_Write(h, "--- call stack ---\n");
 	__try {
-		AI_Write_Symbolized_Stack(f, ctx);
+		AI_Write_Symbolized_Stack(h, ctx);
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
-		fprintf(f, "  (symbolized stack walk failed)\n");
+		AI_Report_Write(h, "  (symbolized stack walk failed)\n");
 	}
 
 	__try {
-		AI_Write_Raw_Stack(f, ctx);
+		AI_Write_Raw_Stack(h, ctx);
 	} __except (EXCEPTION_EXECUTE_HANDLER) {
-		fprintf(f, "  (raw stack dump failed)\n");
+		AI_Report_Write(h, "  (raw stack dump failed)\n");
 	}
 
-	fprintf(f, "--- modules ---\n");
+	AI_Report_Write(h, "--- modules ---\n");
 	for (int i = 0; i < g_module_count; i++) {
-		fprintf(f, "  0x%08lX%08lX  %-24s %s\n",
+		AI_Report_Write(h, "  0x%08lX%08lX  %-24s %s\n",
 			(DWORD)(g_modules[i].Base >> 32), (DWORD)(g_modules[i].Base & 0xFFFFFFFF),
 			g_modules[i].Name, g_modules[i].Path);
 	}
-	fprintf(f, "================ END CRASH REPORT ================\n");
+	AI_Report_Write(h, "================ END CRASH REPORT ================\n");
 
-	fflush(f);
-	fclose(f);
+	AI_Report_Close(h);
 
 	InterlockedExchange(&g_in_handler, 0);
 	return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static LONG WINAPI AIBoostCrash_Handler(EXCEPTION_POINTERS* pointers)
+{
+	// The ENTIRE handler body runs under __try: with a heap corrupted by the
+	// fault itself (the 26.12 crash sat in an inlined strcpy fed by a dangling
+	// filename), any part of the report - even the header - can fault. Without
+	// this guard the handler died silently and no report reached disk.
+	__try {
+		return AI_Handler_Core(pointers);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		// Make sure a fault mid-report does not wedge the re-entrancy guard.
+		InterlockedExchange(&g_in_handler, 0);
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -479,22 +594,40 @@ void AIBoostCrash_Install(const char* logDirectory)
 	AI_Snapshot_Modules();
 
 	g_veh_handle = AddVectoredExceptionHandler(1 /* first */, AIBoostCrash_Handler);
+	DWORD veh_error = GetLastError();
+
+	// Prove the install actually happened: handle + GetLastError + version
+	// marker land in the crash log at startup (heap is still healthy here,
+	// but the raw writer keeps the code path identical to the handler's).
+	{
+		HANDLE h = AI_Open_Crash_Log_Raw();
+		if (h != INVALID_HANDLE_VALUE) {
+			SYSTEMTIME st;
+			GetLocalTime(&st);
+			AI_Report_Write(h,
+				"[%04d-%02d-%02d %02d:%02d:%02d.%03d] [T%05lu] install: AIBoost crash reporter %s - VEH handle=%p, GetLastError=%lu, modules=%d, path=%s\n",
+				st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+				(unsigned long)GetCurrentThreadId(), AI_CRASH_REPORTER_VERSION,
+				g_veh_handle, (unsigned long)veh_error, g_module_count,
+				g_crash_path[0] != '\0' ? g_crash_path : "(current dir)");
+			AI_Report_Close(h);
+		}
+	}
 }
 
 void AIBoostCrash_Checkpoint(const char* text)
 {
 	if (text == NULL) return;
 
-	FILE* f = AI_Open_Crash_Log();
-	if (f == NULL) return;
+	HANDLE h = AI_Open_Crash_Log_Raw();
+	if (h == INVALID_HANDLE_VALUE) return;
 
 	SYSTEMTIME st;
 	GetLocalTime(&st);
 
-	fprintf(f, "[%04d-%02d-%02d %02d:%02d:%02d.%03d] [T%05lu] checkpoint: %s\n",
+	AI_Report_Write(h, "[%04d-%02d-%02d %02d:%02d:%02d.%03d] [T%05lu] checkpoint: %s\n",
 		st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
 		(unsigned long)GetCurrentThreadId(), text);
 
-	fflush(f);
-	fclose(f);
+	AI_Report_Close(h);
 }

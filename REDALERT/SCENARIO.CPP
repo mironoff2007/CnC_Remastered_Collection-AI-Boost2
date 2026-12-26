@@ -60,6 +60,7 @@
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #include	"function.h"
+#include	"AIBOOST_CRASH.H"
 #ifdef WIN32
 #include "tcpip.h"
 #include "ccdde.h"
@@ -2047,12 +2048,28 @@ void ScenarioClass::Set_Scenario_Name(char const * name)
  * HISTORY:                                                                                    *
  *   10/07/1992 JLB : Created.  V.Grippi added CS check 2/5/97                                                               *
  *=============================================================================================*/
+// AIBoost 26.12: checkpoints into aiboost-crash.log around the scenario
+// object-load sequence. The second-instance crash lands right after
+// HouseClass::Read_INI while the engine loads SOB files, so every step here
+// marks how far the load progressed when the fault hits.
+static void AI_Scen_Checkpoint(const char* step, const char* file = NULL)
+{
+	if (file == NULL) {
+		AIBoostCrash_Checkpoint(step);
+		return;
+	}
+	char buf[256];
+	sprintf(buf, "%s: %s", step, file);
+	AIBoostCrash_Checkpoint(buf);
+}
+
 bool Read_Scenario_INI(char * fname, bool )
 {
 //	char fname[_MAX_FNAME+_MAX_EXT];			// full INI filename
 
 
 	ScenarioInit++;
+	AI_Scen_Checkpoint("Read_Scenario_INI enter", fname);
 
 	Clear_Scenario();
 #ifdef OBSOLETE
@@ -2374,6 +2391,7 @@ bool Read_Scenario_INI(char * fname, bool )
 	*/
 	HouseClass::Read_INI(ini);
 	Call_Back();
+	AI_Scen_Checkpoint("after HouseClass::Read_INI");
 
 	/*
 	**	Read in the team-type data. The team types must be created before any
@@ -2381,6 +2399,7 @@ bool Read_Scenario_INI(char * fname, bool )
 	*/
 	TeamTypeClass::Read_INI(ini);
 	Call_Back();
+	AI_Scen_Checkpoint("after TeamTypeClass::Read_INI");
 
 	/*
 	**	Read in the trigger data. The triggers must be created before any other
@@ -2388,6 +2407,7 @@ bool Read_Scenario_INI(char * fname, bool )
 	*/
 	TriggerTypeClass::Read_INI(ini);
 	Call_Back();
+	AI_Scen_Checkpoint("after TriggerTypeClass::Read_INI");
 
 
 	/*
@@ -2396,6 +2416,7 @@ bool Read_Scenario_INI(char * fname, bool )
 	*/
 	Map.Read_INI(ini);
 	Call_Back();
+	AI_Scen_Checkpoint("after Map.Read_INI");
 
 	/*
 	**	Assign PlayerPtr by reading the player's house from the INI;
@@ -2419,6 +2440,7 @@ bool Read_Scenario_INI(char * fname, bool )
 	}
 	PlayerPtr->IsHuman = true;
 	PlayerPtr->IsPlayerControl = true;
+	AI_Scen_Checkpoint("after Assign_Houses");
 
 //	if (NewINIFormat < 2 || !ini.Is_Present("MapPack")) {
 //		Map.Read_Binary(root, &ScenarioCRC);
@@ -2430,23 +2452,28 @@ bool Read_Scenario_INI(char * fname, bool )
 	*/
 	TerrainClass::Read_INI(ini);
 	Call_Back();
+	AI_Scen_Checkpoint("after TerrainClass::Read_INI");
 	/*
 	**	Read in and place the units (all sides).
 	*/
 	UnitClass::Read_INI(ini);
 	Call_Back();
+	AI_Scen_Checkpoint("after UnitClass::Read_INI");
 
 	AircraftClass::Read_INI(ini);
 	Call_Back();
+	AI_Scen_Checkpoint("after AircraftClass::Read_INI");
 
 	VesselClass::Read_INI(ini);
 	Call_Back();
+	AI_Scen_Checkpoint("after VesselClass::Read_INI");
 
 	/*
 	**	Read in and place the infantry units (all sides).
 	*/
 	InfantryClass::Read_INI(ini);
 	Call_Back();
+	AI_Scen_Checkpoint("after InfantryClass::Read_INI");
 
 
 
@@ -2455,24 +2482,28 @@ bool Read_Scenario_INI(char * fname, bool )
 	*/
 	BuildingClass::Read_INI(ini);
 	Call_Back();
+	AI_Scen_Checkpoint("after BuildingClass::Read_INI");
 
 	/*
 	**	Read in the AI's base information.
 	*/
 	Base.Read_INI(ini);
 	Call_Back();
+	AI_Scen_Checkpoint("after Base.Read_INI");
 
       	/*
 	**	Read in any normal overlay objects.
 	*/
 	OverlayClass::Read_INI(ini);
 	Call_Back();
+	AI_Scen_Checkpoint("after OverlayClass::Read_INI");
 
 	/*
 	**	Read in any smudge overlays.
 	*/
 	SmudgeClass::Read_INI(ini);
 	Call_Back();
+	AI_Scen_Checkpoint("after SmudgeClass::Read_INI");
 
 	/*	Moved above ini.Get_TextBlock(...) so Xlat mission.ini could be loaded
 	**	If the briefing text could not be found in the INI file, then search
