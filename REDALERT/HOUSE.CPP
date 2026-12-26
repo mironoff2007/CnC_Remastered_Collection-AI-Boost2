@@ -7727,8 +7727,12 @@ int HouseClass::AI_Building(void)
 		// AIBoost 25.12 (user): no helipad under the ground-rush doctrine - this
 		// gate (a lone pillbox was enough) built the 25.12 22:33 helipad BEFORE
 		// the first LLM directive and started the pointless Chinook chain.
+		// AIBoost 26.12 (user): island maps are the exception - bases separated by
+		// water need the Chinook capability even while the directive reads
+		// TANK_RUSH (the ground wave cannot cross, so the drop is the win path).
 		if (((BQuantity[STRUCT_CAMOPILLBOX] + BQuantity[STRUCT_PILLBOX]) > 0 ||
-			LLMStrategist_WantsAirCombat() || LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop())
+			LLMStrategist_WantsAirCombat() || LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop() ||
+			LLMStrategist_BasesWaterSeparated(this))
 			&& !LLMStrategist_GroundRushActive()
 			&& BQuantity[STRUCT_HELIPAD] < AIHelipadAlliedLimit
 			&& (!AI_BuildOrderBlocked(STRUCT_HELIPAD) || helipadParityShort)) {

@@ -125,7 +125,17 @@ bool LLMStrategist_WantsChronosphere(HouseClass* house);
 // that chain starves the tank production that wins ground rushes (AIBoost
 // 24.12 user feedback). The chain resumes when the strategist picks an air or
 // drop strategy (e.g. TANYA_DROP on a water-separated or large map).
+// AIBoost 26.12 (user): island maps override the ground-rush doctrine - when
+// the two bases sit on separate land masses the ground wave can never reach
+// the enemy, so this returns false and the air / navy chains open even while
+// the directive still reads TANK_RUSH (tanks keep being built for defence).
 bool LLMStrategist_GroundRushActive(void);
+
+// Island-map detection ("они по сути разделены на островах"): a land BFS from
+// our base to the enemy base. True when NO passable land path exists, i.e. the
+// bases are water-separated and the match must be played through the air and
+// the sea. Cached per match; false until both bases are placed.
+bool LLMStrategist_BasesWaterSeparated(HouseClass* house);
 
 //----------------------------------------------------------------------------
 // Air-wing pad doctrine gates (consumed by HouseClass::AI_Building).

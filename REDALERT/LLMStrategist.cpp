@@ -934,6 +934,94 @@ static bool StratGetHouseBaseCell(HouseClass* h, int& wx, int& wy)
 	return false;
 }
 
+//----------------------------------------------------------------------------
+// AIBoost 26.12 (user): island-map detection ("игрок отделен от бота водой -
+// надо играть через флот, воздух; они по сути разделены на островах").
+// Breadth-first search over passable land cells from our base to the enemy
+// base. When NO land path exists the two bases sit on separate land masses
+// and a ground wave can NEVER reach the enemy - tanks alone cannot win such
+// a match. Water definition matches the map-stats scan (LAND_WATER +
+// LAND_RIVER); rock and walls also block ground movement. The scan is
+// O(mapW*mapH) and runs once per match (result cached).
+//----------------------------------------------------------------------------
+static bool StratLandPathExists(int sx, int sy, int tx, int ty)
+{
+	long mapW = (Map.MapCellWidth > 0) ? (long)Map.MapCellWidth : 0L;
+	long mapH = (Map.MapCellHeight > 0) ? (long)Map.MapCellHeight : 0L;
+	if (mapW <= 0 || mapH <= 0) return false;
+	int ox = (int)Map.MapCellX;
+	int oy = (int)Map.MapCellY;
+
+	auto passable = [&](int x, int y) -> bool {
+		if (x < ox || y < oy || x >= ox + (int)mapW || y >= oy + (int)mapH) return false;
+		LandType land = Map[XY_Cell(x, y)].Land_Type();
+		return land != LAND_WATER && land != LAND_RIVER &&
+			land != LAND_ROCK && land != LAND_WALL && land != LAND_NONE;
+	};
+
+	int sxr = sx - ox, syr = sy - oy;
+	int txr = tx - ox, tyr = ty - oy;
+	if (sxr < 0 || syr < 0 || txr < 0 || tyr < 0 ||
+		sxr >= (int)mapW || syr >= (int)mapH || txr >= (int)mapW || tyr >= (int)mapH) {
+		return false;
+	}
+
+	std::vector<char> visited((size_t)mapW * (size_t)mapH, 0);
+	std::vector<int> queue;
+	queue.reserve((size_t)mapW * (size_t)mapH / 4 + 16);
+	int startIdx = syr * (int)mapW + sxr;
+	visited[startIdx] = 1;
+	queue.push_back(startIdx);
+	static const int dx[4] = { 1, -1, 0, 0 };
+	static const int dy[4] = { 0, 0, 1, -1 };
+	for (size_t head = 0; head < queue.size(); head++) {
+		int cur = queue[head];
+		int cx = cur % (int)mapW;
+		int cy = cur / (int)mapW;
+		if (cx == txr && cy == tyr) return true;
+		for (int k = 0; k < 4; k++) {
+			int nx = cx + dx[k];
+			int ny = cy + dy[k];
+			if (nx < 0 || ny < 0 || nx >= (int)mapW || ny >= (int)mapH) continue;
+			if (!passable(ox + nx, oy + ny)) continue;
+			int idx = ny * (int)mapW + nx;
+			if (visited[idx]) continue;
+			visited[idx] = 1;
+			queue.push_back(idx);
+		}
+	}
+	return false;
+}
+
+static long g_SeparatedMatchId = -1;
+static bool g_SeparatedCached = false;
+
+bool LLMStrategist_BasesWaterSeparated(HouseClass* house)
+{
+	if (house == NULL || house->IsHuman || !Rule.AIUseLLM) return false;
+	long cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	if (g_SeparatedMatchId == cur) return g_SeparatedCached;
+
+	int mx = 0, my = 0, ex = 0, ey = 0;
+	HouseClass* enemy = StratFindEnemyHouse(house);
+	if (!StratGetHouseBaseCell(house, mx, my) || enemy == NULL ||
+		!StratGetHouseBaseCell(enemy, ex, ey)) {
+		// Bases not placed yet - retry next tick, do NOT cache the guess.
+		return false;
+	}
+
+	bool separated = !StratLandPathExists(mx, my, ex, ey);
+	g_SeparatedCached = separated;
+	g_SeparatedMatchId = cur;
+	if (AILog.IsEnabled()) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+			"Island gate: house=%d my_base=(%d,%d) enemy_base=(%d,%d) land_path=%s -> bases_water_separated=%d",
+			house->ID, mx, my, ex, ey, separated ? "BLOCKED by water" : "exists",
+			separated ? 1 : 0);
+	}
+	return separated;
+}
+
 // Zoom center prefers enemy conyard, then mass center of enemy buildings,
 // then any enemy object, then map center.
 static bool StratGetEnemyZoomCenter(HouseClass* enemy, int& wx, int& wy)
@@ -1233,7 +1321,11 @@ static std::string StratBuildStateJson(HouseClass* my, HouseClass* enemy, const 
 	s += "\"map\":{";
 	StratJsonInt(s, "width_cells", mapW, true);
 	StratJsonInt(s, "height_cells", mapH, true);
-	StratJsonInt(s, "water_pct", (long)waterPct, false);
+	StratJsonInt(s, "water_pct", (long)waterPct, true);
+	// AIBoost 26.12 (user): hard fact for the strategist - the two bases sit on
+	// separate land masses (islands). When true a ground wave can never reach
+	// the enemy and the match must be played through the air and the sea.
+	StratJsonBool(s, "bases_water_separated", LLMStrategist_BasesWaterSeparated(my), false);
 	s += "},";
 	s += "\"my_state\":{";
 	StratJsonInt(s, "credits", (long)my->Credits, true);
@@ -1359,20 +1451,21 @@ static const char* StratSystemPrompt(void)
 		"  Enemy buildings: red = construction yard, orange = refinery/storage, light blue = power plants, magenta = war factory/barracks/airfield/helipad, gray = other.\n"
 		"  Enemy dogs = orange 4x4, enemy rocket infantry = red, enemy vehicles = red, enemy harvesters = yellow, our units = green.\n"
 		"  Range circles: pink = enemy ground defenses (Tesla/turret/pillbox/flame turret), purple = enemy anti-air (SAM/AA gun/rocket infantry).\n"
-		"The JSON also contains map:{width_cells,height_cells,water_pct} - the real map scale and its water share. Use it with the image to judge the map: a small map has both bases close and reachable on foot; a large map or water-separated bases cannot be reached by ground alone.\n"
+		"The JSON also contains map:{width_cells,height_cells,water_pct,bases_water_separated}. bases_water_separated=true is a HARD FACT: the two bases sit on separate land masses (islands) and NO land path between them exists - ground units (tanks, foot Tanya, harvester hunts) physically cannot reach the enemy. Use water_pct with the image to judge the map: a small map has both bases close and reachable on foot; a large map or water-separated bases cannot be reached by ground alone.\n"
 		"You must adapt your macro strategy to this specific game state and map.\n"
 		"STRATEGY OPTIONS:\n"
-		"- TANK_RUSH: mass tanks and assault the enemy construction yard/war factory. The default strong answer on small maps and whenever the economy is weak or credits are low: put every war factory on tanks the moment a factory exists. No tech centre, no helipad, no Chinook, no aircraft needed. Pure tank rush is a complete strategy by itself - do not stack Tanya or air units on top of it unless the economy is strong. Set ground_target to choose what the wave strikes first: HARVESTERS starves the enemy economy, BUILDINGS grinds production down, UNITS destroys the enemy army first. The tactical layer masses the wave at your base (single tanks never trickle in alone) before it strikes.\n"
+		"- TANK_RUSH: mass tanks and assault the enemy construction yard/war factory. The default strong answer on small maps and whenever the economy is weak or credits are low: put every war factory on tanks the moment a factory exists. No tech centre, no helipad, no Chinook, no aircraft needed. Pure tank rush is a complete strategy by itself - do not stack Tanya or air units on top of it unless the economy is strong. Set ground_target to choose what the wave strikes first: HARVESTERS starves the enemy economy, BUILDINGS grinds production down, UNITS destroys the enemy army first. The tactical layer masses the wave at your base (single tanks never trickle in alone) before it strikes. NEVER choose TANK_RUSH when bases_water_separated=true - the wave would pile up on the water and never fire a shot.\n"
 		"- TANYA_GROUND: Tanya fights ON FOOT together with the tank wave (no Chinook, no helipad, no tech centre). Choose ONLY when the economy is reliable (healthy income, credits not starving) and you already have a solid tank force; she leads and finishes the ground push.\n"
 		"- HUNT_HARVESTERS: send mobile ground forces to destroy enemy harvesters, prioritizing harvesters farthest from enemy turrets.\n"
 		"- AIR_STRIKE: build helipad/airfield and combat aircraft, then strike the chosen air_target_type.\n"
-		"- TANYA_DROP: build a Chinook transport and Tanya/engineers, drop them behind enemy lines. EXPENSIVE and SLOW (tech centre + helipad + Chinook + Tanya). Choose ONLY when ground cannot reach or cannot win: (a) the map is large (map.width_cells/height_cells big) or your base is separated from the enemy by water/long distance, or (b) the enemy fields a large tank force (enemy_state.tanks high) that a ground push cannot break - bypass it by air. NEVER on small maps or against a weak enemy army: there TANK_RUSH or TANYA_GROUND win instead.\n"
+		"- TANYA_DROP: build a Chinook transport and Tanya/engineers, drop them behind enemy lines. EXPENSIVE and SLOW (tech centre + helipad + Chinook + Tanya). Choose ONLY when ground cannot reach or cannot win: (a) bases_water_separated=true - the bases are islands and this is THE map type for this tactic, or the map is large (map.width_cells/height_cells big) or your base is separated from the enemy by water/long distance, or (b) the enemy fields a large tank force (enemy_state.tanks high) that a ground push cannot break - bypass it by air. NEVER on small land-connected maps or against a weak enemy army with a land path: there TANK_RUSH or TANYA_GROUND win instead.\n"
 		"- DEFEND: turtle with defenses and keep mobile forces near our base.\n"
 		"- PHASE_INFILTRATION: use phase transport/APC to infiltrate Tanya, spies or engineers into the enemy base.\n"
 		"- CRUISER_SIEGE: build naval shipyard and siege ships to bombard the enemy base.\n"
 		"- SPY_SABOTAGE: infiltrate spies into key enemy buildings (only when enemy dogs are not guarding the base).\n"
 		"- CHRONO_FLANK: build Chrono Tanks and Chronosphere to teleport a strike force into the enemy base from a flank.\n"
 		"- CHRONOSPHERE: ALLIES ONLY. Build the Chronosphere once your tank force can hold the enemy and the economy is not starving your tank production. When the Chronosphere is charged, a game script removes one key enemy unit from the fight: the enemy MCV (or its ore truck when the MCV is missing) is teleported right under your own tanks and shot down. Choose this only as Allies with a strong tank economy; it does not replace your tank army.\n"
+		"ISLAND RULE (bases_water_separated=true): the two bases are on separate islands - a ground assault is impossible. TANK_RUSH / TANYA_GROUND / HUNT_HARVESTERS cannot reach the enemy and must NOT be your winning plan. Play through the sea and the sky: AIR_STRIKE (MiG/Longbow wing) and/or TANYA_DROP (Chinook + Tanya behind enemy lines); Allies may add CRUISER_SIEGE. Tanks keep being built for base defence either way, but the decisive arm is air/navy - set build_air_combat=true and/or build_chinook_tanya=true, and keep the air/drop plan for several turns while the tech centre / helipad / airstrip grow (they need minutes).\n"
 		"You MUST reply with ONE valid JSON object and NOTHING ELSE (no markdown, no explanations, no code fences).\n"
 		"Exact schema:\n"
 		"{\"strategy\":\"TANK_RUSH\",\"air_target_type\":\"CONYARD\",\"ground_target\":\"HARVESTERS\",\"attack_side\":\"SOUTH\",\"build_chinook_tanya\":false,\"build_air_combat\":false}\n"
@@ -1388,7 +1481,7 @@ static const char* StratSystemPrompt(void)
 		"STRATEGY PERSISTENCE: your directive is applied for at least 90 seconds before a different strategy can replace it. Choose ONE plan and keep it; do not flip strategies every turn. AIR_STRIKE and TANYA_DROP need minutes to build the aircraft/helipad, Chinook and Tanya, so keep them for several turns. TANK_RUSH and TANYA_GROUND pay off immediately - prefer them when in doubt.\n"
 		"Vary your strategy over time: if my_state already has many tanks/navy/air relative to the enemy, pick a different strategy that exploits the enemy's weakness shown in the state and image.\n"
 		"build_chinook_tanya: true ONLY together with TANYA_DROP (Chinook + Tanya/engineer production). Never set it for TANK_RUSH or TANYA_GROUND.\n"
-		"build_air_combat: true when combat aircraft (Longbow/Hind/MiG/Yak) should be prioritized (required for AIR_STRIKE, useful alongside ground pushes).\n"
+		"build_air_combat: true when combat aircraft (Longbow/Hind/MiG/Yak) should be prioritized (required for AIR_STRIKE, useful alongside ground pushes). On an island map (bases_water_separated=true) set it true together with AIR_STRIKE or TANYA_DROP - the air wing is the winning arm there.\n"
 		"Always answer with the JSON object only.";
 }
 
@@ -1566,11 +1659,11 @@ static LONG StratComputeFlags(const StrategicDirective& d, int code)
 	return flags;
 }
 
-static void StratPublishDirective(const StrategicDirective& d)
+static bool StratPublishDirective(const StrategicDirective& d)
 {
 	LONG curMatch = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
 	if ((LONG)(uint32_t)(d.match_id & 0xFFFFFFFFULL) != curMatch) {
-		return;
+		return false;
 	}
 
 	int code = StratCodeFromName(d.strategy);
@@ -1592,7 +1685,7 @@ static void StratPublishDirective(const StrategicDirective& d)
 			StratLogInfo("strategy flip suppressed: code %d -> %d ('%s') after %lu ms (hold %lu ms)",
 				curCode, code, d.strategy.c_str(), (unsigned long)(now - started),
 				(unsigned long)STRAT_MIN_HOLD_MS);
-			return;
+			return false;
 		}
 	}
 
@@ -1612,6 +1705,7 @@ static void StratPublishDirective(const StrategicDirective& d)
 		InterlockedExchange(&g_DirectivePublishedMs, (LONG)now);
 	}
 	InterlockedExchange(&g_DirectiveValid, 1);
+	return true;
 }
 
 //============================================================================
@@ -1730,13 +1824,23 @@ static void StratProcessSnapshot(GameSnapshot& snap)
 		StratLogInfo("strategy worker: directive discarded, match changed during request");
 		return;
 	}
-	StratPublishDirective(d);
+	bool published = StratPublishDirective(d);
 	InterlockedExchange(&g_RetryNotBeforeTick, 0);
 
-	StratLogInfo("strategy worker: directive published match=%u strategy=%s air_target=%s side=%s chinook=%d air_combat=%d (http %lu ms, png %zu bytes)",
-		(unsigned)(uint32_t)d.match_id, d.strategy.c_str(), d.air_target_type.c_str(), d.attack_side.c_str(),
-		d.build_chinook_tanya ? 1 : 0, d.build_air_combat ? 1 : 0,
-		(unsigned long)elapsed, png.size());
+	// AIBoost 26.12: log the REAL outcome. StratPublishDirective may refuse the
+	// directive (strategy hold / stale match) - the old unconditional line made
+	// a suppressed TANYA_DROP look published in aiboost-action.log.
+	if (published) {
+		StratLogInfo("strategy worker: directive published match=%u strategy=%s air_target=%s side=%s chinook=%d air_combat=%d (http %lu ms, png %zu bytes)",
+			(unsigned)(uint32_t)d.match_id, d.strategy.c_str(), d.air_target_type.c_str(), d.attack_side.c_str(),
+			d.build_chinook_tanya ? 1 : 0, d.build_air_combat ? 1 : 0,
+			(unsigned long)elapsed, png.size());
+	} else {
+		StratLogInfo("strategy worker: directive NOT applied (hold/stale) match=%u strategy=%s chinook=%d air_combat=%d (http %lu ms, png %zu bytes)",
+			(unsigned)(uint32_t)d.match_id, d.strategy.c_str(),
+			d.build_chinook_tanya ? 1 : 0, d.build_air_combat ? 1 : 0,
+			(unsigned long)elapsed, png.size());
+	}
 }
 
 static unsigned __stdcall StratWorkerThreadProc(void* param)
@@ -2461,6 +2565,17 @@ bool LLMStrategist_GroundRushActive(void)
 	// Tanya drop on a small land map.
 	if (!Rule.AIUseLLM) return false;
 	if (!LLMStrategist_DirectiveActive()) return true;
+	// AIBoost 26.12 (user): island maps override the ground-rush doctrine. When
+	// the bases sit on separate land masses the ground wave can never reach the
+	// enemy, so the "don't invest in air while rushing" rule must NOT block the
+	// radar / helipad / airstrip / Chinook / MiG chains - the match is played
+	// through the air and the sea. Tanks keep being built for defence; only the
+	// air-navy infrastructure gates open. Resolve the active AI house for the
+	// island scan.
+	HouseClass* actHouse = NULL;
+	LONG aid = InterlockedCompareExchange(&g_ActiveHouseId, 0, 0);
+	if (aid >= 0 && aid < (int)HOUSE_COUNT) actHouse = Houses.Ptr(aid);
+	if (actHouse != NULL && LLMStrategist_BasesWaterSeparated(actHouse)) return false;
 	int code = (int)InterlockedCompareExchange(&g_DirectiveStrategy, 0, 0);
 	return (code == LLM_STRAT_TANK_RUSH || code == LLM_STRAT_TANYA_GROUND || code == LLM_STRAT_HUNT_HARVESTERS);
 }
@@ -2482,6 +2597,14 @@ bool LLMStrategist_AirWingExpansionAllowed(HouseClass* house)
 	// never invest in an air wing. Only an explicit air/drop directive (which makes
 	// GroundRushActive false) re-opens the air-wing infrastructure.
 	if (LLMStrategist_GroundRushActive()) return false;
+
+	// AIBoost 26.12 (user): island maps and explicit air directives open the
+	// airstrip WITHOUT the economy gates below - on an island the air wing is the
+	// winning arm (tanks cannot reach the enemy), so holding the strip behind the
+	// "2 refineries / 2 factories / 10 tanks" tank-rush protection would starve
+	// the only viable strategy. The gates below stay for land-connected maps.
+	if (LLMStrategist_BasesWaterSeparated(house) ||
+		LLMStrategist_StrategyIs(LLM_STRAT_AIR_STRIKE)) return true;
 
 	// Radar tactic plan (one-shot, USSR): a rank-1 MIG_SQUAD wants the airstrip
 	// and the 6-MiG wing even before the full economy gate opens ("быстро 6
@@ -3813,7 +3936,7 @@ static void StratFireChronoTrap(HouseClass* house, HouseClass* enemy)
 // with a stride-2 pass over the full cell array; cells with LAND_NONE are
 // outside the playable area and are skipped.
 //----------------------------------------------------------------------------
-static bool StratTanyaDropJustified(void)
+static bool StratTanyaDropJustified(HouseClass* house)
 {
 	static long cachedMatchId = -1;
 	static bool cached = false;
@@ -3843,7 +3966,11 @@ static bool StratTanyaDropJustified(void)
 		int waterPct = water * 100 / inMap;
 		bool waterMap = (waterPct >= 8);					// real water separation
 		bool bigMap = (area >= (96L * 96L));				// long walks justify the Chinook
-		ok = waterMap || bigMap;
+		// AIBoost 26.12 (user): bases on separate land masses ("острова") is the
+		// strongest justification - a small island map with 3% water still needs
+		// the Chinook, because the tank wave physically cannot cross.
+		bool separated = LLMStrategist_BasesWaterSeparated(house);
+		ok = waterMap || bigMap || separated;
 		StratLogInfo("TanyaDrop gate: match=%ld map=%ldx%ld water%%=%d%% drop=%s",
 			(long)cur, w, h, waterPct, ok ? "justified" : "BLOCKED - Tanya walks with the wave");
 	}
@@ -3944,7 +4071,7 @@ static void StratApplyDirective(HouseClass* house)
 	// AIBoost 25.12 (user): the drop only runs where it makes sense. On a small
 	// land map (no water, enemy reachable on foot) Tanya walks with the tank
 	// wave instead of being flown by a Chinook - see StratTanyaDropJustified.
-	if (StratTanyaDropJustified()) {
+	if (StratTanyaDropJustified(house)) {
 		StratOrderTanyaDrop(house, enemy, d);
 	} else {
 		StratOrderTanyaWalk(house, enemy, d);
