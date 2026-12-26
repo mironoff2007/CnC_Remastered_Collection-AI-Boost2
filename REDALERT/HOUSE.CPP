@@ -8972,6 +8972,31 @@ int HouseClass::AI_Vessel(void)
 
 	if ((int)(BQuantity[STRUCT_SHIP_YARD] + BQuantity[STRUCT_SUB_PEN]) == 0) return(TICKS_PER_SECOND);
 
+	// AIBoost 26.12 (SPEC 2026-12-26-water-transport-landing): forced LST
+	// production for the amphibious op. On water-separated (island) maps the
+	// ground wave can NEVER reach the enemy, so the transport must be built
+	// regardless of naval-war detection, the AIMaxNavalNr ini cap or the 90%
+	// skip below. Capped at 2 live LSTs; the engine MaxVessel cap and the
+	// production-ban watchdog (Is_Vessel_Build_Banned, checked inside
+	// LLMStrategist_AmphibOpArmed) still apply.
+	if (!IsHuman && LLMStrategist_AmphibOpArmed(this)) {
+		int lstCount = 0;
+		for (int vi = 0; vi < Vessels.Count(); vi++) {
+			VesselClass* v = Vessels.Ptr(vi);
+			if (v != NULL && v->Is_Recruitable(this) && *v == VESSEL_TRANSPORT) lstCount++;
+		}
+		if (lstCount < 2 && (int)CurVessels < Control.MaxVessel &&
+			Can_Build(&VesselTypeClass::As_Reference(VESSEL_TRANSPORT), ActLike) &&
+			VesselTypeClass::As_Reference(VESSEL_TRANSPORT).Cost_Of() <= Available_Money()) {
+			BuildVessel = VESSEL_TRANSPORT;
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+					"AmphibOp: house=%d force-building LST (live LSTs=%d)", (int)ID, lstCount);
+			}
+			return(TICKS_PER_SECOND);
+		}
+	}
+
 	// Check if nr of Vessels isn't above game limit
 	if (CurVessels >= Control.MaxVessel && !IsHuman) {
 		return(TICKS_PER_SECOND);

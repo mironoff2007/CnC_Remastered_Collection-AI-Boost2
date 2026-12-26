@@ -137,6 +137,15 @@ bool LLMStrategist_GroundRushActive(void);
 // the sea. Cached per match; false until both bases are placed.
 bool LLMStrategist_BasesWaterSeparated(HouseClass* house);
 
+// Water-transport landing gate (island maps, SPEC 2026-12-26-water-transport-
+// landing): true when this house should force-build LST transports for the
+// amphibious operation - bases water-separated, LLM layer on, a living naval
+// dock exists, the LST is buildable and not on the production-failure ban
+// list, and fewer than 2 landing craft are alive (the op reuses them cycle
+// after cycle). Consumed by HouseClass::AI_Vessel ahead of the naval-war
+// counters and the 90% skip.
+bool LLMStrategist_AmphibOpArmed(HouseClass* house);
+
 //----------------------------------------------------------------------------
 // Air-wing pad doctrine gates (consumed by HouseClass::AI_Building).
 //----------------------------------------------------------------------------

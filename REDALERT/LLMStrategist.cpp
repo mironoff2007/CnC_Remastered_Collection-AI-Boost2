@@ -101,6 +101,40 @@ static DWORD			g_TanyaDropParkLogMs[HOUSE_COUNT] = {0};
 // g_TanyaDropNoDestLogMs: throttle for the "loaded but no enemy destination" log.
 static DWORD			g_TanyaDropNoDestLogMs[HOUSE_COUNT] = {0};
 
+// Amphibious landing operation (per house; island maps - SPEC
+// 2026-12-26-water-transport-landing). When the two bases are water-separated
+// the AI force-builds LSTs (HouseClass::AI_Vessel gate below) and ferries combat
+// vehicles across the water: load at the home shore, transit, unload on the enemy
+// bank, then send the discharged tanks at the player base. The op is derived
+// statelessly from the LST's condition each order tick; the cached cells and
+// timers below only keep the destination stable and provide stuck diagnostics.
+// homeMoore: water cell next to our dock that a tank can board from (the LST must
+//   be adjacent to tank-passable land or VesselClass::Desired_Load_Dir finds no
+//   staging cell and every passenger answers RADIO_NEGATIVE - VESSEL.CPP:1595).
+// landing:   water cell next to the enemy bank the tanks are unloaded onto.
+// deferMs:   when LST production was deferred (0 = not deferred); the AI_Vessel
+//            gate checks this and skips forcing LST while the timer runs, so the
+//            dock can build harvesters / destroyers / other naval units instead.
+// hadLst:    true once the op ever had a live LST. Distinguishes "game just
+//            started, first LST still under construction" (defer must NOT fire -
+//            the force-build gate has to run) from "all LSTs lost" (defer).
+struct StratAmphibOpState {
+	TARGET trackedLst;        // LST this op is currently running (TARGET_NONE = none)
+	TARGET homeMoore;         // home mooring cell (TARGET_NONE = not picked yet)
+	TARGET landing;           // enemy-bank discharge cell (TARGET_NONE = not picked yet)
+	DWORD lastLogMs;          // throttle for the waiting / stuck diagnostic logs
+	DWORD loadSinceMs;        // when the current no-progress loading window started
+	DWORD loadAttempts;       // consecutive stuck loading windows (R3.2 diagnostics)
+	DWORD transitSinceMs;     // when the current transit started (0 = not transiting)
+	DWORD deferMs;            // LST production defer window (0 = not deferred)
+	int lastCargo;            // last observed How_Many() (progress detection)
+	bool hadLst;              // the op ever had a live LST (see deferMs above)
+	StratAmphibOpState() : trackedLst(TARGET_NONE), homeMoore(TARGET_NONE),
+		landing(TARGET_NONE), lastLogMs(0), loadSinceMs(0), loadAttempts(0),
+		transitSinceMs(0), deferMs(0), lastCargo(0), hadLst(false) {}
+};
+static StratAmphibOpState g_AmphibOp[HOUSE_COUNT];
+
 // CHRONOSPHERE trap script (per house). When the Chronosphere is charged but
 // the enemy has no MCV on the field and owns a repair depot, the enemy can
 // rebuild an MCV - the trap then waits up to 2x the MCV build time before it
@@ -2362,6 +2396,7 @@ void LLMStrategist_NewMatch(void)
 		g_AirWave[i].active = false;
 		g_AirWave[i].type = AIRCRAFT_NONE;
 		g_AirWave[i].target = TARGET_NONE;
+		g_AmphibOp[i] = StratAmphibOpState();
 	}
 	{
 		std::lock_guard<std::mutex> lock(g_MailboxMutex);
@@ -2958,6 +2993,7 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 		if (type == UNIT_HARVESTER || type == UNIT_MCV || type == UNIT_MINELAYER ||
 			type == UNIT_MRJ || type == UNIT_MGG || type == UNIT_TRUCK) continue;
 		if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
+		if (u->Mission == MISSION_ENTER) continue;	// boarding an LST (amphib op)
 		readyCount++;
 	}
 
@@ -2980,6 +3016,7 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 			if (type == UNIT_HARVESTER || type == UNIT_MCV || type == UNIT_MINELAYER ||
 				type == UNIT_MRJ || type == UNIT_MGG || type == UNIT_TRUCK) continue;
 			if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
+			if (u->Mission == MISSION_ENTER) continue;	// boarding an LST (amphib op)
 			if (u->Mission == MISSION_ATTACK) continue;
 			if (holdTgt != TARGET_NONE) {
 				if (u->Mission == MISSION_GUARD_AREA && u->NavCom == holdTgt) continue;
@@ -3041,6 +3078,7 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
 		if (u->Team) continue; // only free tanks, keep AI Boost teams intact
+		if (u->Mission == MISSION_ENTER) continue; // boarding an LST (amphib op) - leave it alone
 		if (StratIsHarvGuard(house, u)) continue; // AIBoost 25.12: guards stay near our harvesters
 		UnitType type = u->Class->Type;
 		if (type == UNIT_HARVESTER || type == UNIT_MCV || type == UNIT_MINELAYER ||
@@ -3281,39 +3319,477 @@ static bool StratInfantryEngaged(InfantryClass* inf)
 	return false;
 }
 
-static void StratOrderLoadPassenger(InfantryClass* inf, TechnoClass* transport)
+// AIBoost 26.12 (SPEC 2026-12-26-water-transport-landing): generalized from
+// InfantryClass* to FootClass* so the SAME order sequence boards infantry (Tanya
+// -> Chinook) AND combat vehicles (tank -> LST). InfantryClass and UnitClass both
+// derive from FootClass, so the existing Chinook callers keep compiling unchanged
+// and the infantry path stays byte-for-byte 1:1.
+static void StratOrderLoadPassenger(FootClass* pax, TechnoClass* transport)
 {
-	if (inf == NULL || transport == NULL) return;
+	if (pax == NULL || transport == NULL) return;
 	TARGET tt = transport->As_Target();
-	if (inf->Team) inf->Team->Remove(inf);
-	if (inf->Mission == MISSION_ENTER && inf->ArchiveTarget == tt) return;
+	if (pax->Team) pax->Team->Remove(pax);
+	if (pax->Mission == MISSION_ENTER && pax->ArchiveTarget == tt) return;
 
 	// Exact replica of the human "enter transport" order: EVENT.CPP's MegaMission
 	// handler does Assign_Mission(MISSION_ENTER) FIRST, then Assign_Target, then
-	// Assign_Destination(transport). With the mission already ENTER,
-	// InfantryClass::Assign_Destination runs the RADIO_HELLO / RADIO_DOCKING
-	// handshake and deliberately returns WITHOUT setting NavCom ("keep
-	// retransmitted navcom from radio-move-here"), so the transport's
-	// RADIO_NEED_TO_MOVE poll gets RADIO_ROGER and the staging-cell -> tether ->
-	// board sequence can run from any distance.
+	// Assign_Destination(transport). With the mission already ENTER, the passenger's
+	// Assign_Destination (InfantryClass for Tanya, UnitClass for a tank - UNIT.CPP:
+	// 5358-5417) runs the RADIO_HELLO / RADIO_DOCKING handshake and deliberately
+	// returns WITHOUT setting NavCom ("keep retransmitted navcom from radio-move-
+	// here"), so the transport's RADIO_NEED_TO_MOVE poll gets RADIO_ROGER and the
+	// staging-cell -> tether -> board sequence can run from any distance.
 	//
 	// The previous version set NavCom = transport directly (Assign_Destination
 	// before Assign_Mission): the passenger then answers RADIO_NEGATIVE to every
 	// RADIO_NEED_TO_MOVE ("already moving"), the transport never issues a staging
 	// cell, and Tanya just stood next to the Chinook on the helipad forever
 	// (24.12 game: "Chinook sits on the helipad, Tanya won't board").
-	inf->Assign_Mission(MISSION_ENTER);
-	inf->Assign_Target(TARGET_NONE);
-	inf->ArchiveTarget = tt;		// Mission_Enter fallback if radio contact drops
-	inf->Assign_Destination(tt);
-	// If the handshake could not establish contact (transport airborne / busy),
-	// Assign_Destination fell through to FootClass::Assign_Destination and set
-	// NavCom = transport - the same RADIO_NEGATIVE dead end. Force NavCom back
-	// to "no instructions": Mission_Enter keeps polling RADIO_DOCKING through
-	// ArchiveTarget and the sequence starts the moment the transport lands.
-	if (!inf->In_Radio_Contact() && inf->NavCom == tt) {
-		inf->Assign_Destination(TARGET_NONE);
+	pax->Assign_Mission(MISSION_ENTER);
+	pax->Assign_Target(TARGET_NONE);
+	pax->ArchiveTarget = tt;		// Mission_Enter fallback if radio contact drops
+	pax->Assign_Destination(tt);
+	// If the handshake could not establish contact (transport airborne / busy /
+	// not yet at shore), Assign_Destination fell through to FootClass::Assign_
+	// Destination and set NavCom = transport - the same RADIO_NEGATIVE dead end.
+	// Force NavCom back to "no instructions": Mission_Enter keeps polling
+	// RADIO_DOCKING through ArchiveTarget and the sequence starts the moment the
+	// transport is ready.
+	if (!pax->In_Radio_Contact() && pax->NavCom == tt) {
+		pax->Assign_Destination(TARGET_NONE);
 	}
+}
+
+//----------------------------------------------------------------------------
+// AIBoost 26.12 - amphibious landing op helpers (island maps, SPEC
+// 2026-12-26-water-transport-landing). The LST boards / unloads across the
+// cells ADJACENT to it, so every mooring and discharge spot must be a water
+// cell touching land a tank can stand on. The tests below approximate the
+// engine's own checks (VesselClass::Desired_Load_Dir -> passenger
+// Can_Enter_Cell, VESSEL.CPP:1718) without needing a passenger object.
+//----------------------------------------------------------------------------
+
+// True when a combat vehicle could stand on cell (x,y): passable land (not
+// water / river / rock / wall) and no building footprint on it.
+static bool StratAmphibCellTankStandable(int x, int y)
+{
+	if (!StratCellInBounds(x, y)) return false;
+	CellClass& c = Map[XY_Cell(x, y)];
+	LandType land = c.Land_Type();
+	if (land == LAND_WATER || land == LAND_RIVER || land == LAND_ROCK ||
+		land == LAND_WALL || land == LAND_NONE) return false;
+	if (c.Flag.Occupy.Building) return false;
+	return true;
+}
+
+// Nearest water cell within maxRadius of (cx,cy) that touches at least one
+// tank-standable land cell. The LST parks ON the water cell and boards /
+// discharges across the adjacent land. Ring-iterates outward so the closest
+// shore wins. Returns 0 when nothing suitable is in range.
+static CELL StratFindAmphibShoreCell(int cx, int cy, int maxRadius)
+{
+	if (!StratCellInBounds(cx, cy)) return 0;
+	static const int dx[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+	static const int dy[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+	for (int radius = 1; radius <= maxRadius; radius++) {
+		for (int oy = -radius; oy <= radius; oy++) {
+			for (int ox = -radius; ox <= radius; ox++) {
+				if (ox != -radius && ox != radius && oy != -radius && oy != radius) continue;
+				int x = cx + ox;
+				int y = cy + oy;
+				if (!StratCellInBounds(x, y)) continue;
+				if (Map[XY_Cell(x, y)].Land_Type() != LAND_WATER) continue;
+				bool hasStand = false;
+				for (int k = 0; k < 8; k++) {
+					if (StratAmphibCellTankStandable(x + dx[k], y + dy[k])) { hasStand = true; break; }
+				}
+				if (hasStand) return XY_Cell(x, y);
+			}
+		}
+	}
+	return 0;
+}
+
+// True when the LST's cell touches at least one tank-standable land cell - i.e.
+// tanks can actually walk aboard. Without this VesselClass::Desired_Load_Dir
+// finds no staging cell (cell == 0) and every boarding passenger is told to bug
+// off (VESSEL.CPP:1595-1596), so the LST must be moored against the shore first.
+static bool StratAmphibLstAtShore(VesselClass* lst)
+{
+	if (lst == NULL) return false;
+	CELL c0 = Coord_Cell(lst->Center_Coord());
+	int cx = Cell_X(c0);
+	int cy = Cell_Y(c0);
+	static const int dx[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+	static const int dy[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+	for (int k = 0; k < 8; k++) {
+		if (StratAmphibCellTankStandable(cx + dx[k], cy + dy[k])) return true;
+	}
+	return false;
+}
+
+// Orders the nearest idle combat vehicles to board the LST, up to the number of
+// slots still free AFTER accounting for tanks already walking aboard (the engine
+// only accepts Max_Passengers, so over-ordering would just waste RADIO_NEGATIVE
+// churn). Infantry is NEVER ordered aboard (user decision 26.12: "Пехоту не надо
+// сажать в этом смысла нет") - only StratIsCombatVehicle units. Harvesters guards,
+// units already attached as a passenger elsewhere, units already boarding this LST
+// and units actively fighting a target are skipped. Nearest-first keeps the short
+// walks first so the craft fills quickly.
+static void StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlots)
+{
+	if (lst == NULL || freeSlots <= 0) return;
+	TARGET lstTgt = lst->As_Target();
+	CELL lc = Coord_Cell(lst->Center_Coord());
+
+	// Tanks already en route to board THIS LST (Mission ENTER, ArchiveTarget = it).
+	int enRoute = 0;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (u->Mission == MISSION_ENTER && u->ArchiveTarget == lstTgt) enRoute++;
+	}
+	int toOrder = freeSlots - enRoute;
+	if (toOrder <= 0) return;
+
+	struct Cand { int dist; UnitClass* u; };
+	std::vector<Cand> cands;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (!StratIsCombatVehicle(u->Class->Type)) continue;
+		if (StratIsHarvGuard(house, u)) continue;
+		if (u->Is_Something_Attached()) continue;                          // passenger elsewhere
+		if (u->Mission == MISSION_ENTER && u->ArchiveTarget == lstTgt) continue; // already boarding
+		if (u->Mission == MISSION_ATTACK && Target_Legal(u->TarCom)) continue;   // actively fighting (R3)
+		CELL uc = Coord_Cell(u->Center_Coord());
+		Cand c;
+		c.dist = StratCellGridDist(Cell_X(uc), Cell_Y(uc), Cell_X(lc), Cell_Y(lc));
+		c.u = u;
+		cands.push_back(c);
+	}
+	if (cands.empty()) return;
+	// Manual insertion sort by distance. std::sort's internal swap() call is an
+	// ambiguous overload in this translation unit (ADL picks up a game-wide
+	// swap), so we sort by hand; Cand is a POD, copy assignment is trivial.
+	for (size_t a = 1; a < cands.size(); a++) {
+		Cand key = cands[a];
+		size_t b = a;
+		while (b > 0 && cands[b - 1].dist > key.dist) {
+			cands[b] = cands[b - 1];
+			b--;
+		}
+		cands[b] = key;
+	}
+	int ordered = 0;
+	for (size_t k = 0; k < cands.size() && ordered < toOrder; k++) {
+		StratOrderLoadPassenger(cands[k].u, lst);
+		ordered++;
+	}
+}
+
+// After the LST has emptied onto the enemy bank, point the discharged tanks at
+// the player base (SPEC R4.2): every own combat vehicle near the discharge point
+// that is not already attacking gets an attack order on the enemy conyard (or the
+// enemy base cell as fallback). Idempotent - committed tanks are skipped, so the
+// repeated order ticks do not churn them.
+static void StratAmphibOrderDischargedToAttack(HouseClass* house, HouseClass* enemy, CELL lstCell)
+{
+	TARGET atkTgt = TARGET_NONE;
+	BuildingClass* tb = StratFindTargetBuilding(enemy, "CONYARD");
+	if (tb != NULL) {
+		atkTgt = tb->As_Target();
+	} else {
+		int ex = 0, ey = 0;
+		if (StratGetHouseBaseCell(enemy, ex, ey)) atkTgt = ::As_Target(XY_Cell(ex, ey));
+	}
+	if (atkTgt == TARGET_NONE) return;
+
+	int cx = Cell_X(lstCell);
+	int cy = Cell_Y(lstCell);
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (!StratIsCombatVehicle(u->Class->Type)) continue;
+		if (u->Is_Something_Attached()) continue;
+		CELL uc = Coord_Cell(u->Center_Coord());
+		if (StratCellGridDist(Cell_X(uc), Cell_Y(uc), cx, cy) > 8) continue;  // only nearby tanks
+		if (u->Mission == MISSION_ATTACK && Target_Legal(u->TarCom)) continue; // already committed
+		u->Assign_Target(atkTgt);
+		u->Assign_Mission(MISSION_ATTACK);
+	}
+}
+
+// Main amphib-op state machine, run as a parallel operation from
+// StratApplyDirective on water-separated (island) maps. The op derives its
+// phase from the LST's own condition every order tick, so a destroyed or
+// stolen LST simply falls through to picking a fresh one:
+//   MOORING  - LST has no cargo: sail it to the cached home mooring cell next
+//              to our dock (a water cell touching tank-standable land, else
+//              Desired_Load_Dir finds no staging cell) and keep re-issuing the
+//              board orders for the nearest free combat vehicles.
+//   TRANSIT  - LST carries >= 1 cargo: pick (once) the enemy-bank discharge
+//              cell and sail there. Re-destining a LOADED LST is safe only
+//              while it carries no passengers waiting to board (VESSEL.CPP
+//              :2001-2008 sends RADIO_OVER_OUT and closes the door), which is
+//              exactly why the board orders stop the moment How_Many() >= 1.
+//   UNLOAD   - LST at the landing cell: MISSION_UNLOAD. The vanilla engine
+//              owns the whole door / staging / re-attach state machine
+//              (VesselClass::Mission_Unload, VESSEL.CPP:1832). When the craft
+//              is empty again the discharged tanks get an attack order on the
+//              enemy base and the op releases the LST for the next cycle.
+static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
+{
+	if (house == NULL || enemy == NULL) return;
+	if (!Rule.AIUseLLM) return;
+	if (!LLMStrategist_BasesWaterSeparated(house)) return;
+
+	StratAmphibOpState& st = g_AmphibOp[house->ID];
+
+	// Our dock - the LST moors next to it and (indirectly) the force-build gate
+	// in HouseClass::AI_Vessel needs it to exist.
+	BuildingClass* dock = StratFindBuildingOfType(house, STRUCT_SHIP_YARD);
+	if (dock == NULL) return;
+	CELL dc = Coord_Cell(dock->Center_Coord());
+
+	// Pick / validate the tracked LST: our own living transport, not in limbo.
+	VesselClass* lst = NULL;
+	if (st.trackedLst != TARGET_NONE) {
+		lst = As_Vessel(st.trackedLst);
+		if (lst == NULL || !StratObjectAlive(lst) || StratHouseOf(lst) != house ||
+			*lst != VESSEL_TRANSPORT || lst->IsInLimbo) {
+			lst = NULL;
+		}
+	}
+	if (lst == NULL) {
+		for (int i = 0; i < Vessels.Count(); i++) {
+			VesselClass* v = Vessels.Ptr(i);
+			if (!StratObjectAlive(v) || StratHouseOf(v) != house) continue;
+			if (*v != VESSEL_TRANSPORT || v->IsInLimbo) continue;
+			lst = v;
+			break;
+		}
+		st.trackedLst = (lst != NULL) ? lst->As_Target() : TARGET_NONE;
+		st.homeMoore = TARGET_NONE;
+		st.landing = TARGET_NONE;
+		st.loadSinceMs = 0;
+		st.loadAttempts = 0;
+		st.transitSinceMs = 0;
+		st.lastCargo = -1;
+		if (lst == NULL) {
+			// No live LST. Two distinct situations:
+			//  - The op NEVER had one (fresh match: the first LST is exactly
+			//    what the force-build gate in HouseClass::AI_Vessel is queuing)
+			//    -> do NOT defer, or the transport would never get built at all.
+			//  - The op HAD an LST and lost it (player killed it, etc.) -> open
+			//    the defer window so the dock spends 3 minutes on other naval
+			//    production instead of spamming transports (user 26.12:
+			//    "он должен отложить это и поставить обогатитель и другие вещи").
+			if (st.hadLst && st.deferMs == 0) {
+				st.deferMs = GetTickCount();
+				StratLogInfo("AmphibOp: house=%d lost its LST - deferring LST production 3 min so the dock builds other naval", (int)house->ID);
+			}
+			return;
+		}
+		// A live LST exists: remember it and cancel any defer so the force-build
+		// gate can keep replenishing while the op runs.
+		st.hadLst = true;
+		st.deferMs = 0;
+	}
+
+	TARGET lstTgt = lst->As_Target();
+	CELL lc = Coord_Cell(lst->Center_Coord());
+	int lx = Cell_X(lc);
+	int ly = Cell_Y(lc);
+	int cargo = lst->How_Many();
+	int maxP = lst->Class->Max_Passengers();
+
+	// Home mooring cell: the nearest water cell touching tank-standable land,
+	// searched around the DOCK (the LST is built there, so mooring beside it
+	// keeps the whole operation local). Re-picked whenever the cached cell went
+	// bad (e.g. a building appeared on the adjacent land).
+	if (!Target_Legal(st.homeMoore)) {
+		CELL m = StratFindAmphibShoreCell(Cell_X(dc), Cell_Y(dc), 10);
+		if (m) st.homeMoore = ::As_Target(m);
+	}
+	if (!Target_Legal(st.homeMoore)) return;	// no usable shore near the dock yet
+
+	TARGET homeTgt = st.homeMoore;
+	int homeDist = StratCellGridDist(lx, ly, Cell_X(As_Cell(homeTgt)), Cell_Y(As_Cell(homeTgt)));
+	bool atHome = (homeDist <= 1);
+	bool atShore = StratAmphibLstAtShore(lst);
+
+	if (cargo <= 0) {
+		// ---- MOORING + LOADING ------------------------------------------------
+		// Sail home whenever the craft is not moored against OUR shore. This also
+		// brings a discharged LST back from the enemy bank: after the unload cycle
+		// it is released (trackedLst cleared) and sits empty on the far side.
+		if (!atHome || !atShore) {
+			if (lst->NavCom != homeTgt) {
+				lst->Assign_Destination(homeTgt);
+				lst->Assign_Mission(MISSION_MOVE);
+			}
+			st.loadSinceMs = 0;
+			st.lastCargo = cargo;
+			return;
+		}
+		// Moored against our shore: keep re-issuing board orders (a passenger that
+		// answered RADIO_NEGATIVE at some point does Enter_Idle_Mode - FOOT.CPP:
+		// 1827-1830 - and only a fresh order revives it).
+		int freeSlots = maxP - cargo;
+		if (freeSlots > 0) {
+			StratAmphibLoadLST(house, lst, freeSlots);
+			// R3.2 diagnostic: nothing boarded for 30 s while the craft sits moored
+			// with free capacity.
+			DWORD now = GetTickCount();
+			if (cargo != st.lastCargo) {
+				st.lastLogMs = 0;					// progress - reset the window
+			} else if (st.lastLogMs == 0) {
+				st.lastLogMs = now;
+			} else if ((LONG)(now - st.lastLogMs) >= 30000) {
+				st.loadAttempts++;
+				st.lastLogMs = 0;
+				StratLogInfo("AmphibOp: house=%d LST(%d,%d) cargo=0 stuck loading (attempt %ld)",
+					house->ID, lx, ly, (long)st.loadAttempts);
+			}
+		}
+		st.lastCargo = cargo;
+		return;
+	}
+
+	// ---- LOADED: finish loading, then TRANSIT + UNLOAD --------------------------
+	st.lastCargo = cargo;
+	st.lastLogMs = 0;
+
+	// Finish loading BEFORE re-destining: VesselClass::Assign_Destination sends
+	// RADIO_MOVE_HERE + RADIO_OVER_OUT to whoever is in radio contact and closes
+	// the door (VESSEL.CPP:2001-2008), which would strand tanks still walking
+	// aboard. Hold at the home shore until every ordered boarder has either
+	// attached or given up - or the 25 s freeze window expires (sail partial).
+	if (cargo < maxP) {
+		bool boardersEnRoute = false;
+		for (int i = 0; i < Units.Count(); i++) {
+			UnitClass* u = Units.Ptr(i);
+			if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+			if (u->Mission == MISSION_ENTER && u->ArchiveTarget == lstTgt) { boardersEnRoute = true; break; }
+		}
+		if (boardersEnRoute) {
+			DWORD now = GetTickCount();
+			if (st.loadSinceMs == 0) {
+				st.loadSinceMs = now;					// freeze window opens
+			} else if ((LONG)(now - st.loadSinceMs) < 25000) {
+				return;									// hold at the home shore
+			}
+			st.loadAttempts++;
+			st.loadSinceMs = 0;
+			StratLogInfo("AmphibOp: house=%d LST(%d,%d) cargo=%d/%d sailing with partial load",
+				house->ID, lx, ly, cargo, maxP);
+		}
+	}
+	st.loadSinceMs = 0;
+
+	// Pick (once) the enemy-bank discharge cell: a water cell touching standable
+	// land near the enemy base, so Mission_Unload's Desired_Load_Dir finds cells.
+	// Radius 15 (was 10) - the enemy base might not have a perfect shore cell
+	// right next to it, and the LST can sail a bit closer before unloading.
+	if (!Target_Legal(st.landing)) {
+		int ex = 0, ey = 0;
+		if (StratGetHouseBaseCell(enemy, ex, ey)) {
+			CELL m = StratFindAmphibShoreCell(ex, ey, 15);
+			if (m) {
+				st.landing = ::As_Target(m);
+				StratLogInfo("AmphibOp: house=%d found landing cell (%d,%d) near enemy base",
+					house->ID, Cell_X(As_Cell(st.landing)), Cell_Y(As_Cell(st.landing)));
+			}
+		}
+		if (!Target_Legal(st.landing)) {
+			// No enemy-bank shore found yet: hold position, retry next tick.
+			if (lst->Mission != MISSION_GUARD) lst->Assign_Mission(MISSION_GUARD);
+			return;
+		}
+		st.transitSinceMs = GetTickCount();
+	}
+
+	TARGET landTgt = st.landing;
+	int landDist = StratCellGridDist(lx, ly, Cell_X(As_Cell(landTgt)), Cell_Y(As_Cell(landTgt)));
+	bool landShore = StratAmphibLstAtShore(lst);
+	if (landDist > 1 || !landShore) {
+		// Sail to the landing cell. Re-destine only while NOT already unloading -
+		// interrupting an open-door unload would close the door on the cargo.
+		if (lst->Mission != MISSION_UNLOAD && lst->NavCom != landTgt) {
+			lst->Assign_Destination(landTgt);
+			lst->Assign_Mission(MISSION_MOVE);
+		}
+	} else {
+		// At the enemy bank, moored against standable land: unload. The vanilla
+		// engine owns the door / staging / re-attach state machine (VesselClass::
+		// Mission_Unload, VESSEL.CPP:1832).
+		if (lst->Mission != MISSION_UNLOAD) {
+			lst->Assign_Mission(MISSION_UNLOAD);
+			StratLogInfo("AmphibOp: house=%d LST(%d,%d) at landing cell (%d,%d), ordering UNLOAD (cargo=%d)",
+				house->ID, lx, ly, Cell_X(As_Cell(landTgt)), Cell_Y(As_Cell(landTgt)), cargo);
+		} else {
+			// Already in MISSION_UNLOAD. Diagnostic: if cargo > 0 but the LST is
+			// stuck in UNLOAD for > 20 s, the engine's Desired_Load_Dir is probably
+			// returning cell=0 (no suitable adjacent land cell for the tanks to
+			// disembark onto). Log once per 20 s window.
+			if (cargo > 0 && st.loadSinceMs == 0) {
+				st.loadSinceMs = GetTickCount();	// start the unload-stuck window
+			} else if (cargo > 0 && st.loadSinceMs != 0) {
+				DWORD now = GetTickCount();
+				if ((LONG)(now - st.loadSinceMs) >= 20000) {
+					StratLogInfo("AmphibOp: house=%d LST(%d,%d) UNLOAD stuck (cargo=%d, 20s elapsed) - no suitable adjacent cell?",
+						house->ID, lx, ly, cargo);
+					st.loadSinceMs = 0;
+				}
+			}
+		}
+		if (cargo <= 0) {
+			// Craft emptied: send the discharged tanks at the player base, then
+			// release the LST so the next cycle can reuse it (it sails home empty
+			// on the next tick through the mooring branch above).
+			StratAmphibOrderDischargedToAttack(house, enemy, As_Cell(landTgt));
+			st.trackedLst = TARGET_NONE;
+			st.homeMoore = TARGET_NONE;
+			st.landing = TARGET_NONE;
+			st.loadSinceMs = 0;
+			st.lastCargo = 0;
+			StratLogInfo("AmphibOp: house=%d LST discharged, releasing for next cycle", (int)house->ID);
+		}
+	}
+}
+
+//----------------------------------------------------------------------------
+// Gate for HouseClass::AI_Vessel (HOUSE.CPP): true while this AI house should
+// keep forcing LST production for the amphib op - water-separated bases, a
+// live shipyard and the LST build not banned by the production watchdog.
+// The defer window (all LSTs lost -> build other naval units for 3 min first)
+// is decided in StratOrderAmphibOp via g_AmphibOp[].deferMs; this gate only
+// reads it. It must NOT inspect the live-LST count itself: at game start the
+// count is zero by definition (the first LST is exactly what we want queued),
+// and deferring there would mean the op NEVER builds a transport at all.
+//----------------------------------------------------------------------------
+bool LLMStrategist_AmphibOpArmed(HouseClass* house)
+{
+	if (house == NULL || house->IsHuman) return false;
+	if (!Rule.AIUseLLM) return false;
+	if (!LLMStrategist_BasesWaterSeparated(house)) return false;
+	if (StratFindBuildingOfType(house, STRUCT_SHIP_YARD) == NULL) return false;
+	if (house->Is_Vessel_Build_Banned(VESSEL_TRANSPORT)) return false;
+
+	// Defer window active: the op lost its LSTs and the dock should spend the
+	// next 3 minutes on other naval production instead of more transports.
+	StratAmphibOpState& st = g_AmphibOp[house->ID];
+	if (st.deferMs != 0) {
+		DWORD now = GetTickCount();
+		if ((LONG)(now - st.deferMs) < 180000) {
+			return false;
+		}
+		// Defer window expired - clear it and allow LST production again.
+		st.deferMs = 0;
+	}
+
+	return true;
 }
 
 static BuildingClass* StratFindAirBase(HouseClass* house)
@@ -4076,6 +4552,13 @@ static void StratApplyDirective(HouseClass* house)
 	} else {
 		StratOrderTanyaWalk(house, enemy, d);
 	}
+
+	// AIBoost 26.12 (SPEC 2026-12-26-water-transport-landing): the amphibious
+	// landing op is a second self-contained parallel operation. On water-
+	// separated (island) maps it force-builds LSTs (HouseClass::AI_Vessel) and
+	// ferries combat vehicles across the water under EVERY directive; on normal
+	// maps LLMStrategist_BasesWaterSeparated() inside makes it a no-op.
+	StratOrderAmphibOp(house, enemy);
 }
 
 void LLMStrategist_HouseTick(HouseClass* house)

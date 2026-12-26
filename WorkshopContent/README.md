@@ -95,6 +95,7 @@ To do / wishes:
 - AI Minelayer control in Skirmish
 - In skirmish and not in FFA-games, the AI should be enabled to ally or declare war to change his friends and enemies
 - The AI should know how to send a MCV (Or other unit) into a transport and send it over water to a better location
+  - [Implemented 26.12] Amphibious landing: on water-separated (island) maps the AI force-builds LSTs, loads combat vehicles (tanks / APCs / artillery), ferries them across the water, unloads them near the player base and sends the discharged tanks at it. Infantry only crosses when already nested inside an APC. MCV-expansion ferrying is still a wish. Spec: `.opencode/specs/2026-12-26-water-transport-landing.md`.
 - Like in RA2 Yuri's Revenge: Units should be able to scan the area and attack a specified object while avoiding all other dangers. (Attack object from other side by driving around units and defenses)
 
 Known issues:
