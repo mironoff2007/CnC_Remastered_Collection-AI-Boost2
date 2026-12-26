@@ -7247,7 +7247,23 @@ int HouseClass::AI_Building(void)
 		//refinery
 		// AIBoost rigid build order: the second refinery (phase 6) waits for the dock
 		// (phase 5); the first one is never gated.
-		if (BQuantity[STRUCT_REFINERY] < AIRefineryLimit && !AI_BuildOrderBlocked(STRUCT_REFINERY)) {
+		// AIBoost 26.12 (user): TANK_RUSH bankrolled 4 refineries (8000 credits) and
+		// went bankrupt - 3 war factories idle with 6 tanks in 6 minutes. Every
+		// completed refinery already delivers a free harvester (Grand_Opening), so a
+		// pure ground rush caps the economy at 2 refineries; outside a rush, never
+		// queue another while harvesters already match the refinery count.
+		bool aibRefineryOk = BQuantity[STRUCT_REFINERY] < AIRefineryLimit
+			&& !AI_BuildOrderBlocked(STRUCT_REFINERY);
+		if (aibRefineryOk && LLMStrategist_GroundRushActive()
+			&& (int)BQuantity[STRUCT_REFINERY] >= 2) {
+			aibRefineryOk = false;
+		}
+		if (aibRefineryOk && !LLMStrategist_GroundRushActive()
+			&& (int)BQuantity[STRUCT_REFINERY] > 1
+			&& (int)UQuantity[UNIT_HARVESTER] >= (int)BQuantity[STRUCT_REFINERY]) {
+			aibRefineryOk = false;
+		}
+		if (aibRefineryOk) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_REFINERY);
 			if (Can_Build(b, ActLike) && (money > b->Cost_Of() || hasincome) && !IsTiberiumShort) {
 				choiceptr = BuildChoice.Alloc();
@@ -9184,29 +9200,37 @@ int HouseClass::AI_Infantry(void)
 				if ((enemy != NULL && enemy->IQuantity[index] > IQuantity[index]) || Available_Money() > Rule.InfantryReserve || CurInfantry < CurBuildings * Rule.InfantryBaseMult) {
 #endif
 
+					// AIBoost 26.12 (user): ground-rush diet - under TANK_RUSH / the default
+					// rush doctrine every credit belongs to the tank stream (26.12 07:36: 19
+					// infantry + 4 refineries bankrupted 3 idle war factories). Riflemen stay
+					// as a minimal garrison, engineers cap at 2, everything else switches off.
 					switch (index) {
 					case INFANTRY_E1: //rifle soldier
-						typetrack[count].Value = 3;
+						typetrack[count].Value = LLMStrategist_GroundRushActive() ? 1 : 3;
 						break;
 
 					case INFANTRY_E2:// grenadier
-						typetrack[count].Value = 2;
+						typetrack[count].Value = LLMStrategist_GroundRushActive() ? 0 : 2;
 						break;
 
 					case INFANTRY_E3:// rocket soldier
-						typetrack[count].Value = 3;
+						typetrack[count].Value = LLMStrategist_GroundRushActive() ? 0 : 3;
 						break;
 
 					case INFANTRY_E4:// Flamethrower
-						typetrack[count].Value = 2;
+						typetrack[count].Value = LLMStrategist_GroundRushActive() ? 0 : 2;
 						break;
 
 					case INFANTRY_SHOCK: // added the Shocktrooper by Bast75.
-						typetrack[count].Value = 2;
+						typetrack[count].Value = LLMStrategist_GroundRushActive() ? 0 : 2;
 						break;
 
 					case INFANTRY_RENOVATOR: //engineer
-						if ((int)IQuantity[INFANTRY_RENOVATOR] < Rule.AIMaxEngineers) {
+						// AIBoost 26.12 (user): cap the ground-rush engineer flood at 2 - the
+						// 26.12 07:36 match queued 5 engineers (2500) while the tanks starved.
+						if ((int)IQuantity[INFANTRY_RENOVATOR] < Rule.AIMaxEngineers
+							&& !(LLMStrategist_GroundRushActive()
+								&& (int)IQuantity[INFANTRY_RENOVATOR] >= 2)) {
 							typetrack[count].Value = LLMStrategist_WantsTanyaDrop() ? 8 : 1;
 						}
 						break;
@@ -9237,30 +9261,40 @@ int HouseClass::AI_Infantry(void)
 						break;
 
 					case INFANTRY_DOG: // added the Dog by Bast75
-						if ((int)IQuantity[INFANTRY_DOG] < 6) {
+						// AIBoost 26.12 (user): no dog flood under the ground rush.
+						if (!LLMStrategist_GroundRushActive()
+							&& (int)IQuantity[INFANTRY_DOG] < 6) {
 							typetrack[count].Value = 3;
 						}
 						break;
 
 					case INFANTRY_MEDIC: // added the Medic by Bast75.
-						if ((int)IQuantity[INFANTRY_MEDIC] < 6) {
+						if (!LLMStrategist_GroundRushActive()
+							&& (int)IQuantity[INFANTRY_MEDIC] < 6) {
 							typetrack[count].Value = 1;
 						}
 						break;
 
 					case INFANTRY_MECHANIC: // added the Mechanic by Bast75.
-						if ((int)IQuantity[INFANTRY_MECHANIC] < 6) {
+						if (!LLMStrategist_GroundRushActive()
+							&& (int)IQuantity[INFANTRY_MECHANIC] < 6) {
 							typetrack[count].Value = 1;
 						}
 						break;
 
 					case INFANTRY_THIEF: // added the Thief by Bast75.
-						if ((int)IQuantity[INFANTRY_THIEF] < 1) {
+						if (!LLMStrategist_GroundRushActive()
+							&& (int)IQuantity[INFANTRY_THIEF] < 1) {
 							typetrack[count].Value = 1;
 						}
 						break;
 
 					case INFANTRY_SPY: // added the Spy by Bast75. Disabled again, The AI always sees everything, so no spy needed.
+						// AIBoost 26.12 (user): no spies under a pure ground rush - every credit
+						// belongs to the tank stream (SPY sabotage waits for a non-rush directive).
+						if (LLMStrategist_GroundRushActive()) {
+							break;
+						}
 						if (LLMStrategist_WantsSpySabotage() || LLMStrategist_StrategyIs(LLM_STRAT_PHASE_INFILTRATION)) {
 							if ((int)IQuantity[INFANTRY_SPY] < 2) {
 								typetrack[count].Value = 15;
