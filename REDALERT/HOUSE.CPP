@@ -154,6 +154,16 @@
 // Log AI tick for houses
 static int g_house_ai_log_counter = 0;
 
+// AIBOOST 26.12 (user): silo deferral - "вечно строит ore silo и забивает очередь
+// строительства, пусть на пару ходов его откладывает, ставит несколько штук, потом
+// пауза на 3 здания". Batch size and pause length of the deferral state machine
+// (HouseClass::AISiloBatchCount / AISiloPauseBuildings, counted in
+// HouseClass::Production_Begun, enforced by the storage-full silo rule in
+// AI_Building). The naval dock-path chain silos are exempt (dock access
+// mechanism); a dock entering production resets the batch and re-arms the pause.
+static int const g_AISiloBatchSize = 2;
+static int const g_AISiloPauseBuildings = 3;
+
 TFixedIHeapClass<HouseClass::BuildChoiceClass> HouseClass::BuildChoice;
 
 int TFixedIHeapClass<HouseClass::BuildChoiceClass>::Save(Pipe &) const
@@ -3004,9 +3014,14 @@ void HouseClass::Note_Vessel_Production_Failed(VesselType type)
 **	min(AIRefineryLimit, 1 + WEAP). No LLM strategy may push the economy below
 **	it - the 26.12 16:10 match went bankrupt on ONE refinery: 42 Longbows +
 **	40 tanks + 7 helipads vs a single harvester, credits 0 from minute 7 on.
-**	The harvester quota keeps the income running ahead of the army:
-**	max(2*PROC, PROC+1, 2), capped by Rule.AIHarvesterMaxLimit. Campaign keeps
-**	the classic AIHarvesterMultiplier doctrine.
+**	The harvester quota (AIBOOST 26.12 rework, user: "вместо оре трака надо
+**	ставить ор фактори") mirrors the refinery count: the war factory no longer
+**	queues harvesters, so income scales with the refinery line - every completed
+**	refinery hands out exactly one free harvester (BuildingClass::Grand_Opening).
+**	The quota is the harvesters that line can field, capped by Rule.
+**	AIHarvesterMaxLimit; the AI_Aircraft economy gate (aibHarvOk) compares
+**	against it so the strike wing is only replenished while no free harvester
+**	has been lost.
 */
 int HouseClass::AI_Economy_RefineryFloor(void) const
 {
@@ -3018,20 +3033,14 @@ int HouseClass::AI_Economy_RefineryFloor(void) const
 
 int HouseClass::AI_Economy_HarvesterQuota(void) const
 {
-	int quota;
-	if (Session.Type == GAME_NORMAL) {
-		// Campaign keeps the classic multiplier doctrine untouched.
-		quota = (int)(BQuantity[STRUCT_REFINERY] * Rule.AIHarvesterMultiplier);
-	} else {
-		// AIBOOST 26.12: max(2*PROC, PROC+1, 2) - income runs ahead of the army
-		// instead of freezing at refineries*1.2 (one harvester fed 40 tanks +
-		// 42 Longbows until credits hit 0 in the 26.12 16:10 match).
-		quota = (int)BQuantity[STRUCT_REFINERY] * 2;
-		if (quota < (int)BQuantity[STRUCT_REFINERY] + 1) quota = (int)BQuantity[STRUCT_REFINERY] + 1;
-		if (quota < 2) quota = 2;
-	}
+	// AIBOOST 26.12 (user): "вместо оре трака надо ставить ор фактори" - the war
+	// factory no longer queues harvesters (tank doctrine only). The quota is the
+	// created-refinery count - the free harvesters the refinery line can field -
+	// capped by the rule. Minimum 1 so a house with no refinery yet reads as
+	// "income not covered" instead of "quota met at zero".
+	int quota = (int)BQuantity[STRUCT_REFINERY];
 	if (quota > (int)Rule.AIHarvesterMaxLimit) quota = (int)Rule.AIHarvesterMaxLimit;
-	if (quota < 0) quota = 0;
+	if (quota < 1) quota = 1;
 	return(quota);
 }
 
@@ -3103,18 +3112,22 @@ bool HouseClass::Has_Active_Factory_Product(RTTIType type_rtti)
  *                                                                                             *
  *    Returns the main battle tank the AI_Unit tank doctrine (25.12) would build right now,     *
  *    or UNIT_NONE when no main battle tank is available at the current faction / tech level.   *
- *    Faction-dependent via Can_Build; the cheapest / earliest-available candidate wins:        *
- *    Allied light tank (1TNK), Soviet heavy tank (3TNK), Allied medium tank (2TNK). The        *
- *    Mammoth (4TNK / UNIT_HTANK) is deliberately NOT a main tank - it is a small standing      *
- *    quota on top of the doctrine.                                                            *
+ *    Faction-dependent via Can_Build; AIBOOST 26.12 (user "средний танк"): the Allied doctrine *
+ *    prefers the MEDIUM tank (2TNK), the Soviet keeps the heavy tank (3TNK - no Soviet medium   *
+ *    exists); the light tank (1TNK) is the fallback. Order is faction-aware because campaign    *
+ *    Can_Build skips the ownership check. The Mammoth (4TNK / UNIT_HTANK) is deliberately NOT   *
+ *    a main tank - it is a small standing quota on top of the doctrine.                         *
  *=============================================================================================*/
 UnitType HouseClass::AI_MainTankType(void) const
 {
-	static UnitType const candidates[] = { UNIT_LTANK, UNIT_MTANK, UNIT_MTANK2 };
-	for (int ci = 0; ci < (int)(sizeof(candidates) / sizeof(candidates[0])); ci++) {
-		UnitTypeClass const * utype = &UnitTypeClass::As_Reference(candidates[ci]);
+	static UnitType const alliedOrder[] = { UNIT_MTANK2, UNIT_MTANK, UNIT_LTANK };
+	static UnitType const sovietOrder[] = { UNIT_MTANK, UNIT_MTANK2, UNIT_LTANK };
+	bool soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
+	UnitType const * order = soviet ? sovietOrder : alliedOrder;
+	for (int ci = 0; ci < 3; ci++) {
+		UnitTypeClass const * utype = &UnitTypeClass::As_Reference(order[ci]);
 		if (Can_Build(utype, ActLike) && utype->Level <= (unsigned)Control.TechLevel) {
-			return(candidates[ci]);
+			return(order[ci]);
 		}
 	}
 	return(UNIT_NONE);
@@ -7402,14 +7415,14 @@ int HouseClass::AI_Building(void)
 		// from minute 7 on - the bot "built nothing" because nothing was affordable.
 		bool aibRefineryOk = BQuantity[STRUCT_REFINERY] < AIRefineryLimit
 			&& !AI_BuildOrderBlocked(STRUCT_REFINERY);
-		// AIBOOST 26.12: above the floor, stop only when the harvesters already
-		// cover the quota (2 per refinery) - the old 1:1 parity test froze the
-		// chain at PROC#2 (3 harvesters >= 2 refineries) while the user doctrine
-		// demands PROC#3/#4 regardless.
-		if (aibRefineryOk && (int)BQuantity[STRUCT_REFINERY] >= AI_Economy_RefineryFloor()
-			&& (int)UQuantity[UNIT_HARVESTER] >= 2 * (int)BQuantity[STRUCT_REFINERY]) {
-			aibRefineryOk = false;
-		}
+		// AIBOOST 26.12 (user): "вместо оре трака надо ставить ор фактори" - the old
+		// "harvesters cover the quota (2 per refinery)" stop is gone. Harvesters are
+		// no longer queued at the war factory; each completed refinery hands out one
+		// free harvester (Grand_Opening), so the refinery line IS the income. Above
+		// the economy floor refineries keep queueing until AIRefineryLimit (the rule
+		// cap) or !IsTiberiumShort (no ore in reach) stops them - the 2*PROC parity
+		// test can never be met under the free-harvester doctrine and would only
+		// confuse the queue.
 		if (aibRefineryOk) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_REFINERY);
 			if (Can_Build(b, ActLike) && (money > b->Cost_Of() || hasincome) && !IsTiberiumShort) {
@@ -7651,6 +7664,9 @@ int HouseClass::AI_Building(void)
 			// Only while the rigid build order has reached the dock phase (5): before
 			// that the economy buildings (refinery / barracks / factory) must win the
 			// queue, otherwise the chain starves the refinery and income dies.
+			// AIBOOST 26.12: these chain silos are EXEMPT from the silo deferral pause
+			// (AISiloPauseBuildings) - they are the dock water-path mechanism, not
+			// storage demand (user: "если это не механизм дорожки к воде для дока").
 			if (AINavalChainActive && !AINavalChainFailed && !AINavalGiveUp && AI_Build_Order_Phase() == 5) {
 				// Chain building = ore silo: cheap (no credit drain), power-free and
 				// always placeable. The old APWR/POWER chain drained the credits the
@@ -8034,7 +8050,14 @@ int HouseClass::AI_Building(void)
 		}
 
 		//Build Silo if storage above x %
-		if (Tiberium > (long)(Capacity * 0.99)) {
+		// AIBOOST 26.12 (user): "вечно строит ore silo и забивает очередь строительства,
+		// пусть на пару ходов его откладывает, ставит несколько штук, потом пауза на 3
+		// здания" - the storage-full silo demand is DEFERRED: once g_AISiloBatchSize
+		// silos have begun production (counted in Production_Begun), another silo may
+		// not be queued until g_AISiloPauseBuildings OTHER buildings have begun
+		// production. The naval dock-path chain silos (naval block above) are exempt -
+		// they are the dock access mechanism, not storage demand.
+		if (Tiberium > (long)(Capacity * 0.99) && AISiloPauseBuildings <= 0) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_STORAGE);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 				choiceptr = BuildChoice.Alloc();
@@ -8580,13 +8603,16 @@ int HouseClass::AI_Unit(void)
 	if (CurUnits >= Control.MaxUnit && !IsHuman) return(TICKS_PER_SECOND);
 
 	//AI Max units
-	// AIBOOST 26.12: HARVESTER / MCV exempt from the tank cap - when harvesters
-	// are below quota or the con yard is gone with an MCV in hand, the tank cap
-	// must not freeze economy / base recovery (26.12 16:10 match: credits 0,
-	// CurUnits > AIMaxTanksNr blocked the harvester queue forever).
+	// AIBOOST 26.12: MCV / economy exempt from the tank cap - when the con yard is
+	// gone with an MCV in hand the cap must not freeze base recovery (26.12 16:10
+	// match: credits 0, CurUnits > AIMaxTanksNr blocked the queue forever).
+	// AIBOOST 26.12 (user): harvesters are no longer queued at the war factory
+	// ("только танки"), so the old "harvesters below quota" exemption would stay
+	// true for the whole match and disable the cap. Economy recovery now means the
+	// refinery line: exempt the cap only while the refinery count is below the
+	// economy floor (income still owed).
 	if (!IsHuman && (int)CurUnits > AIMaxTanksNr) {
-		bool econNeeded = (BQuantity[STRUCT_REFINERY] > 0 &&
-			(int)UQuantity[UNIT_HARVESTER] < AI_Economy_HarvesterQuota());
+		bool econNeeded = ((int)BQuantity[STRUCT_REFINERY] < AI_Economy_RefineryFloor());
 		bool baseNeeded = (BQuantity[STRUCT_CONST] == 0 && UQuantity[UNIT_MCV] > 0);
 		if (!econNeeded && !baseNeeded) {
 			return(TICKS_PER_SECOND);
@@ -8639,34 +8665,31 @@ int HouseClass::AI_Unit(void)
 		}
 	}
 
-	// AIBOOST 26.12 (user): the old "harvester deficit repair" block (sell a
-	// refinery when HARV < PROC and let Grand_Opening hand out a free harvester)
-	// is REMOVED. It traded income buildings for units and fought the economy
-	// floor. The harvester quota below now covers deficits directly: queue a
-	// harvester whenever HARV < quota.
-
+	// AIBOOST 26.12 (user): "в варфактори строит ore track, очередь не надо им
+	// забивать, только танки" + "вместо оре трака надо ставить ор фактори".
+	// The war factory NO LONGER queues harvesters - its queue belongs to the tank
+	// doctrine (medium tank for the Allies, AI_MainTankType). Income scales with
+	// the refinery line instead: every completed refinery hands out exactly one
+	// free harvester (BuildingClass::Grand_Opening) and AI_Building keeps the
+	// refinery count at the economy floor (AI_Economy_RefineryFloor), so the
+	// "ore factory" replaces the "ore truck" in the build plan. The old harvester
+	// deficit repair (sell a refinery when HARV < PROC) and the harvester quota
+	// gate below are both REMOVED - the 26.12 22:17 game had the war factory
+	// spending its whole queue on HARV while the tank line starved.
 	// Make extra harvesters
-	if (!IsHuman) {
-		if (IQ >= Rule.IQHarvester && !IsTiberiumShort && BQuantity[STRUCT_REFINERY] > 0) {
-			// AIBoost 25.12: only queue a harvester while a LIVING war factory can
-			// actually build it (HARV prerequisite: weap+proc). Without this the
-			// gate re-armed BuildUnit=HARVESTER every tick while no producer
-			// existed and the AI_Unit watchdog cleared it again - 1412 clear
-			// cycles in the 25.12 22:33 match.
-			if (Has_Live_Producer(RTTI_UNITTYPE)) {
-				// AIBOOST 26.12: quota = AI_Economy_HarvesterQuota() =
-				// max(2*PROC, PROC+1, 2) (skirmish), campaign keeps the classic
-				// AIHarvesterMultiplier doctrine; skirmish capped at AIHarvesterMaxLimit.
-				if ((int)UQuantity[UNIT_HARVESTER] < AI_Economy_HarvesterQuota()
-					&& (Session.Type == GAME_NORMAL || (int)UQuantity[UNIT_HARVESTER] < (int)Rule.AIHarvesterMaxLimit)) {
-					if (UnitTypeClass::As_Reference(UNIT_HARVESTER).Level <= (unsigned)Control.TechLevel) {
-						BuildUnit = UNIT_HARVESTER;
-						return(TICKS_PER_SECOND);
-					}
-				}
-			}
-		}
-	}
+	// if (!IsHuman) {
+	// 	if (IQ >= Rule.IQHarvester && !IsTiberiumShort && BQuantity[STRUCT_REFINERY] > 0) {
+	// 		if (Has_Live_Producer(RTTI_UNITTYPE)) {
+	// 			if ((int)UQuantity[UNIT_HARVESTER] < AI_Economy_HarvesterQuota()
+	// 				&& (Session.Type == GAME_NORMAL || (int)UQuantity[UNIT_HARVESTER] < (int)Rule.AIHarvesterMaxLimit)) {
+	// 				if (UnitTypeClass::As_Reference(UNIT_HARVESTER).Level <= (unsigned)Control.TechLevel) {
+	// 					BuildUnit = UNIT_HARVESTER;
+	// 					return(TICKS_PER_SECOND);
+	// 				}
+	// 			}
+	// 		}
+	// 	}
+	// }
 
 	//Make MCV by Bast75, if no conyard directly, otherwise 33% change of expanding
 	if (!IsHuman) {
@@ -9798,6 +9821,39 @@ void HouseClass::Production_Begun(TechnoClass const * product)
 						AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, 
 							"Production_Begun: BUILDING=%s(id=%d), house=%d",
 							bname ? bname : "???", (int)*((BuildingClass*)product), (int)ID);
+					}
+					
+					// AIBOOST 26.12 (user): silo deferral state machine. "ставит несколько
+					// штук, потом пауза на 3 здания" - count silo production starts; when a
+					// batch of g_AISiloBatchSize is complete, arm a pause that expires only
+					// after g_AISiloPauseBuildings OTHER buildings have begun production
+					// (the storage-full silo rule in AI_Building is suppressed meanwhile).
+					// "после установления дока надо сбросить требовние строит silo и снова
+					// откаладывать silo на 3 других здания" - a dock (shipyard / sub pen)
+					// entering production resets the batch and re-arms the pause.
+					if (!IsHuman) {
+						if (*((BuildingClass*)product) == STRUCT_SHIP_YARD || *((BuildingClass*)product) == STRUCT_SUB_PEN) {
+							AISiloBatchCount = 0;
+							AISiloPauseBuildings = g_AISiloPauseBuildings;
+							if (AILog.IsEnabled()) {
+								AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+									"AI_Building: dock begun (house=%d) - silo requirement reset, silos deferred for %d buildings",
+									(int)ID, (int)g_AISiloPauseBuildings);
+							}
+						} else if (*((BuildingClass*)product) == STRUCT_STORAGE) {
+							AISiloBatchCount++;
+							if (AISiloBatchCount >= g_AISiloBatchSize) {
+								AISiloBatchCount = 0;
+								AISiloPauseBuildings = g_AISiloPauseBuildings;
+								if (AILog.IsEnabled()) {
+									AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+										"AI_Building: silo batch complete (house=%d) - silos deferred for %d buildings",
+										(int)ID, (int)g_AISiloPauseBuildings);
+								}
+							}
+						} else if (AISiloPauseBuildings > 0) {
+							AISiloPauseBuildings--;
+						}
 					}
 				}
 				break;

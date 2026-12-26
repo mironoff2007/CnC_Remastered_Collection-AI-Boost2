@@ -602,6 +602,16 @@ class HouseClass {
 		bool AINavalDockAccessible = false;		// cached: legal water-adjacent dock spot exists
 		int AINavalChainStartSilos = 0;		// ore silos at chain activation (delta count)
 		CELL AINavalMCVTargetCell = 0;			// cached CONST-deploy cell near the water goal (MCV mode)
+		// AIBOOST 26.12 (user): silo deferral - "вечно строит ore silo и забивает очередь
+		// строительства, пусть на пару ходов его откладывает, ставит несколько штук, потом
+		// пауза на 3 здания". Regular (storage-full) silo demand is batched: after
+		// g_AISiloBatchSize silos have begun production, g_AISiloPauseBuildings OTHER
+		// buildings must begin production before another silo may be queued. The naval
+		// dock-path chain silos are exempt (they are the dock access mechanism, not
+		// storage demand); a dock entering production resets the silo requirement and
+		// re-arms the pause (see Production_Begun / AI_Building).
+		int AISiloBatchCount = 0;			// silos begun in the current batch
+		int AISiloPauseBuildings = 0;		// buildings to begin before silos may be queued again
 		// AIBoost rigid build order: 1 power -> 2 barracks -> 3 refinery -> 4 war factory
 		// -> 5 dock (only while the LLM demands one) -> 6 second refinery -> 7 repair bay
 		// (Service Depot, the MCV prerequisite) -> 8 second war factory -> everything else
