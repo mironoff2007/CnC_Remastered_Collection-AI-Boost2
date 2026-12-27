@@ -131,6 +131,17 @@ static DWORD			g_AirStrikeHoldLogMs[HOUSE_COUNT] = {0};
 //                AI_Vessel gate checks this and skips forcing LST while the
 //                timer runs, so the dock can build harvesters / destroyers /
 //                other naval units instead.
+// deferUsed:     the 3-min defer for the CURRENT loss event was already opened.
+//                One-shot per loss event (user 27.12: "перестал транспорт
+//                строить, если танков много и есть деньги"): when the window
+//                expires the gate clears deferMs so HouseClass::AI_Vessel can
+//                force-build again - without this flag the waveN==0 branch
+//                below re-armed the defer on the very next tick and LST
+//                production stayed dead for the rest of the match while tanks
+//                and money waited (27.12 game T454984: re-armed 20:45:40,
+//                20:45:44, 20:48:48 - zero further LSTs). Cleared once a live
+//                LST proves stable for 5 s (see liveSinceMs - completed LSTs
+//                blip in/out of the alive count and must not fake a new loss).
 // hadLst:        true once the op ever had a live LST. Distinguishes "game just
 //                started, first LST still under construction" (defer must NOT
 //                fire - the force-build gate has to run) from "all LSTs lost"
@@ -153,6 +164,13 @@ struct StratAmphibOpState {
 	DWORD loadAttempts;       // consecutive stuck loading windows (R3.2 diagnostics)
 	DWORD transitSinceMs;     // when the wave committed to sailing (diagnostics)
 	DWORD deferMs;            // LST production defer window (0 = not deferred)
+	bool deferUsed;           // the 3-min defer for the CURRENT loss event was opened (one-shot)
+	DWORD liveSinceMs;        // when the current live LST was first seen (0 = none); the
+	                          // defer state is only reset once it proves stable for 5 s -
+	                          // completed LSTs blip in/out of the alive count for 1-4 s
+	                          // (27.12 game T454984: blips at 20:45:41-44 and ~20:48:45-48
+	                          // each re-armed the defer, killing LST production for the rest
+	                          // of the match while tanks and money waited)
 	DWORD waveLoadMs;         // freeze window: when the first wave cargo boarded (0 = none)
 	DWORD stuckSinceMs;       // when loading progress stalled (0 = not stalled)
 	DWORD repositionMs;       // last boarder-reposition event (0 = never; 8 s grace)
@@ -160,9 +178,9 @@ struct StratAmphibOpState {
 	bool hadLst;              // the op ever had a live LST (see deferMs above)
 	bool waveCommitted;       // the wave is in TRANSIT / UNLOAD (false = gathering)
 	StratAmphibOpState() : landing(TARGET_NONE), lastLogMs(0), loadSinceMs(0),
-		loadAttempts(0), transitSinceMs(0), deferMs(0), waveLoadMs(0),
-		stuckSinceMs(0), repositionMs(0), lastCargo(0), hadLst(false),
-		waveCommitted(false) {}
+		loadAttempts(0), transitSinceMs(0), deferMs(0), deferUsed(false),
+		liveSinceMs(0), waveLoadMs(0), stuckSinceMs(0), repositionMs(0),
+		lastCargo(0), hadLst(false), waveCommitted(false) {}
 };
 static StratAmphibOpState g_AmphibOp[HOUSE_COUNT];
 
@@ -4122,8 +4140,18 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		//    the defer window so the dock spends 3 minutes on other naval
 		//    production instead of spamming transports (user 26.12:
 		//    "он должен отложить это и поставить обогатитель и другие вещи").
-		if (st.hadLst && st.deferMs == 0) {
+		// ONE-SHOT per loss event (deferUsed): the gate clears deferMs when
+		// the window expires, and WITHOUT this flag the old `deferMs == 0`
+		// test re-armed the defer on the very next tick - LST production
+		// then stayed dead for the rest of the match while tanks and money
+		// waited (27.12 game T454984: re-armed 20:45:40, 20:45:44,
+		// 20:48:48, zero further LSTs). With deferUsed the expiry sticks:
+		// the gate lets AI_Vessel force-build again. deferUsed is cleared
+		// only when a live LST exists again (waveN > 0 below), so the NEXT
+		// genuine loss event still gets its own 3-min window.
+		if (st.hadLst && !st.deferUsed) {
 			st.deferMs = GetTickCount();
+			st.deferUsed = true;
 			StratLogInfo("AmphibOp: house=%d lost its LSTs - deferring LST production 3 min so the dock builds other naval", (int)house->ID);
 		}
 		st.waveCommitted = false;
@@ -4133,10 +4161,19 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		st.repositionMs = 0;
 		st.loadSinceMs = 0;
 		st.lastCargo = 0;
+		st.liveSinceMs = 0;
 		return;
 	}
 	st.hadLst = true;
-	st.deferMs = 0;
+	// Blink filter: only a live LST that proves stable for 5 s invalidates the
+	// defer state. Completed LSTs briefly blip in/out of the alive count
+	// (1-4 s in T454984) - those blips must NOT fake a "new loss event" and
+	// re-arm the defer; the defer window simply keeps running through them.
+	if (st.liveSinceMs == 0) st.liveSinceMs = GetTickCount();
+	if ((LONG)(GetTickCount() - st.liveSinceMs) >= 5000) {
+		st.deferMs = 0;
+		st.deferUsed = false;	// real live LST: the loss event is over, the next one arms fresh
+	}
 
 	// ---- mooring pool near the dock: one slot per LST -------------------------
 	// Distinct slots keep the fleet from stacking on a single cell while the
@@ -4467,7 +4504,13 @@ bool LLMStrategist_AmphibOpArmed(HouseClass* house)
 			return false;
 		}
 		// Defer window expired - clear it and allow LST production again.
+		// StratOrderAmphibOp will NOT re-arm on the next tick: its deferUsed
+		// one-shot flag survives this clear (only a new live LST resets it),
+		// so the force-build gate stays open while tanks and money wait
+		// (27.12 fix - the old re-arm loop killed LST production for the
+		// rest of the match; see StratAmphibOpState::deferUsed).
 		st.deferMs = 0;
+		StratLogInfo("AmphibOp: house=%d LST defer window expired - resuming LST production", (int)house->ID);
 	}
 
 	return true;
