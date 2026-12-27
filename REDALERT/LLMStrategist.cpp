@@ -4283,16 +4283,23 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 				}
 				continue;
 			}
-			if (cargo[w] <= 0 && !graceActive) {
-				// Moored against our shore with capacity: keep re-issuing board
-				// orders (a passenger that answered RADIO_NEGATIVE does
-				// Enter_Idle_Mode - FOOT.CPP:1827-1830 - and only a fresh order
-				// revives it). The 8 s reposition grace lets moved boarders walk
-				// to their fresh approach cell before the handshake retries.
+			// Moored against our shore with FREE capacity: keep re-issuing
+			// board orders until the craft is FULL (user 27.12: "грузит по
+			// одному танку в транспорт, а надо по 5"). The old `cargo <= 0`
+			// gate ordered only while the LST was EMPTY: the first tank that
+			// attached closed the gate, and every boarder whose handshake had
+			// failed (RADIO_NEGATIVE -> Enter_Idle_Mode, FOOT.CPP:1827-1830)
+			// stayed idle forever - the craft sat at 1/5 and the 25 s freeze
+			// then committed the wave with a partial load (27.12 game
+			// T460448: cargo 2/15, "wave idle ... no boarders en route").
+			// Over-ordering is still throttled INSIDE StratAmphibLoadLST
+			// (toOrder = freeSlots - enRoute), so fresh orders only revive
+			// idle/rejected tanks and never double-order walkers. The 8 s
+			// reposition grace lets moved boarders walk to their fresh
+			// approach cell before the handshake retries.
+			if (cargo[w] < maxP && !graceActive) {
 				int freeSlots = maxP - cargo[w];
-				if (freeSlots > 0) {
-					StratAmphibLoadLST(house, lst, freeSlots, wave, waveN);
-				}
+				StratAmphibLoadLST(house, lst, freeSlots, wave, waveN);
 			}
 			continue;
 		}
