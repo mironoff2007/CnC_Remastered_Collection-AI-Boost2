@@ -104,39 +104,52 @@ static DWORD			g_TanyaDropNoDestLogMs[HOUSE_COUNT] = {0};
 // Amphibious landing operation (per house; island maps - SPEC
 // 2026-12-26-water-transport-landing). When the two bases are water-separated
 // the AI force-builds LSTs (HouseClass::AI_Vessel gate below) and ferries combat
-// vehicles across the water: load at the home shore, transit, unload on the enemy
-// bank, then send the discharged tanks at the player base. The op is derived
-// statelessly from the LST's condition each order tick; the cached cells and
-// timers below only keep the destination stable and provide stuck diagnostics.
-// homeMoore: water cell next to our dock that a tank can board from (the LST must
-//   be adjacent to tank-passable land or VesselClass::Desired_Load_Dir finds no
-//   staging cell and every passenger answers RADIO_NEGATIVE - VESSEL.CPP:1595).
-// landing:   water cell next to the enemy bank the tanks are unloaded onto.
-// deferMs:   when LST production was deferred (0 = not deferred); the AI_Vessel
-//            gate checks this and skips forcing LST while the timer runs, so the
-//            dock can build harvesters / destroyers / other naval units instead.
-// hadLst:    true once the op ever had a live LST. Distinguishes "game just
-//            started, first LST still under construction" (defer must NOT fire -
-//            the force-build gate has to run) from "all LSTs lost" (defer).
+// vehicles across the water as ONE WAVE (user 27.12: "загружает только один
+// транспорт, надо все пачкой загрузить и все разгрузить"): every live own LST
+// boards at the home shore (each gets its own mooring slot from a pool near the
+// dock), the wave commits together (all full, or the 25 s freeze window expired
+// -> sail partial), sails to ONE shared landing cell and unloads together; when
+// every craft is empty the discharged tanks attack and the fleet sails home to
+// reload. The op is derived statelessly from the LSTs' condition each order
+// tick; the cached cell and timers below only keep the destination stable and
+// provide stuck diagnostics.
+// landing:       water cell next to the enemy bank the tanks are unloaded onto.
+// deferMs:       when LST production was deferred (0 = not deferred); the
+//                AI_Vessel gate checks this and skips forcing LST while the
+//                timer runs, so the dock can build harvesters / destroyers /
+//                other naval units instead.
+// hadLst:        true once the op ever had a live LST. Distinguishes "game just
+//                started, first LST still under construction" (defer must NOT
+//                fire - the force-build gate has to run) from "all LSTs lost"
+//                (defer).
+// waveCommitted: the wave is in TRANSIT / UNLOAD (false = still gathering at
+//                the home shore).
+// waveLoadMs:    freeze window - when the first cargo of the wave boarded
+//                (0 = none); 25 s after this the wave commits even if not full.
+// stuckSinceMs / repositionMs: boarder-jitter handling (user 27.12: "иногда
+//                танки дергаются туда-сюда и не загружаются, тогда надо
+//                подвинуть и снова попытаться загрузить"): when no cargo
+//                attaches for 30 s while boarders are en route, every boarder
+//                is moved to a fresh approach cell next to its LST
+//                (repositionMs) and the board orders pause for an 8 s grace so
+//                the fresh handshake can run from the new position.
 struct StratAmphibOpState {
-	TARGET trackedLst;        // LST this op is currently running (TARGET_NONE = none)
-	TARGET homeMoore;         // home mooring cell (TARGET_NONE = not picked yet)
-	TARGET landing;           // enemy-bank discharge cell (TARGET_NONE = not picked yet)
+	TARGET landing;           // shared enemy-bank discharge cell (TARGET_NONE = not picked yet)
 	DWORD lastLogMs;          // throttle for the waiting / stuck diagnostic logs
-	DWORD loadSinceMs;        // when the current no-progress loading window started
+	DWORD loadSinceMs;        // UNLOAD-stuck window start (committed phase, 0 = none)
 	DWORD loadAttempts;       // consecutive stuck loading windows (R3.2 diagnostics)
-	DWORD transitSinceMs;     // when the current transit started (0 = not transiting)
+	DWORD transitSinceMs;     // when the wave committed to sailing (diagnostics)
 	DWORD deferMs;            // LST production defer window (0 = not deferred)
-	int lastCargo;            // last observed How_Many() (progress detection)
+	DWORD waveLoadMs;         // freeze window: when the first wave cargo boarded (0 = none)
+	DWORD stuckSinceMs;       // when loading progress stalled (0 = not stalled)
+	DWORD repositionMs;       // last boarder-reposition event (0 = never; 8 s grace)
+	int lastCargo;            // last observed total wave cargo (progress detection)
 	bool hadLst;              // the op ever had a live LST (see deferMs above)
-	bool sailedPartial;       // this loading cycle already committed to sailing
-							// partial (25 s freeze window expired); stops the hold
-							// logic from re-opening the window every tick and
-							// stranding the transit (27.12.2026 bugfix)
-	StratAmphibOpState() : trackedLst(TARGET_NONE), homeMoore(TARGET_NONE),
-		landing(TARGET_NONE), lastLogMs(0), loadSinceMs(0), loadAttempts(0),
-		transitSinceMs(0), deferMs(0), lastCargo(0), hadLst(false),
-		sailedPartial(false) {}
+	bool waveCommitted;       // the wave is in TRANSIT / UNLOAD (false = gathering)
+	StratAmphibOpState() : landing(TARGET_NONE), lastLogMs(0), loadSinceMs(0),
+		loadAttempts(0), transitSinceMs(0), deferMs(0), waveLoadMs(0),
+		stuckSinceMs(0), repositionMs(0), lastCargo(0), hadLst(false),
+		waveCommitted(false) {}
 };
 static StratAmphibOpState g_AmphibOp[HOUSE_COUNT];
 
@@ -3416,6 +3429,57 @@ static CELL StratFindAmphibShoreCell(int cx, int cy, int maxRadius)
 }
 
 //----------------------------------------------------------------------------
+// AIBoost 27.12.2026 - collect up to maxOut DISTINCT water cells within
+// maxRadius of (cx,cy) that each touch at least one tank-standable land cell,
+// sorted nearest-first. The wave mooring pool: every LST of the fleet gets its
+// own slot so the craft never has to stack / block on a single cell while the
+// wave boards (user 27.12: load the whole fleet at once). Ring-iterates
+// outward like StratFindAmphibShoreCell but keeps ALL suitable cells.
+//----------------------------------------------------------------------------
+static int StratCollectAmphibShoreCells(int cx, int cy, int maxRadius, CELL* out, int maxOut)
+{
+	if (!StratCellInBounds(cx, cy) || out == NULL || maxOut <= 0) return 0;
+	static const int dx[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+	static const int dy[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+	int n = 0;
+	for (int radius = 1; radius <= maxRadius && n < maxOut; radius++) {
+		for (int oy = -radius; oy <= radius && n < maxOut; oy++) {
+			for (int ox = -radius; ox <= radius && n < maxOut; ox++) {
+				if (ox != -radius && ox != radius && oy != -radius && oy != radius) continue;
+				int x = cx + ox;
+				int y = cy + oy;
+				if (!StratCellInBounds(x, y)) continue;
+				if (Map[XY_Cell(x, y)].Land_Type() != LAND_WATER) continue;
+				bool dup = false;
+				for (int k = 0; k < n; k++) {
+					if (Cell_X(out[k]) == x && Cell_Y(out[k]) == y) { dup = true; break; }
+				}
+				if (dup) continue;
+				bool hasStand = false;
+				for (int k = 0; k < 8; k++) {
+					if (StratAmphibCellTankStandable(x + dx[k], y + dy[k])) { hasStand = true; break; }
+				}
+				if (!hasStand) continue;
+				out[n++] = XY_Cell(x, y);
+			}
+		}
+	}
+	// Insertion sort by distance to (cx,cy) - nearest mooring first. (std::sort's
+	// internal swap() is an ambiguous overload in this TU, see StratAmphibLoadLST.)
+	for (int a = 1; a < n; a++) {
+		CELL key = out[a];
+		int kd = StratCellGridDist(Cell_X(key), Cell_Y(key), cx, cy);
+		int b = a;
+		while (b > 0 && StratCellGridDist(Cell_X(out[b - 1]), Cell_Y(out[b - 1]), cx, cy) > kd) {
+			out[b] = out[b - 1];
+			b--;
+		}
+		out[b] = key;
+	}
+	return n;
+}
+
+//----------------------------------------------------------------------------
 // AIBoost 27.12.2026 - fallback landing-cell search. StratFindAmphibShoreCell
 // centers on the enemy base with a small radius; when the enemy base sits deep
 // inland on a large landmass (27.12 game: enemy base (27,36), nearest water
@@ -3525,10 +3589,13 @@ static bool StratAmphibLstAtShore(VesselClass* lst)
 // only accepts Max_Passengers, so over-ordering would just waste RADIO_NEGATIVE
 // churn). Infantry is NEVER ordered aboard (user decision 26.12: "Пехоту не надо
 // сажать в этом смысла нет") - only StratIsCombatVehicle units. Harvesters guards,
-// units already attached as a passenger elsewhere, units already boarding this LST
-// and units actively fighting a target are skipped. Nearest-first keeps the short
-// walks first so the craft fills quickly.
-static void StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlots)
+// units already attached as a passenger elsewhere, units already boarding ANY LST
+// of the wave (27.12.2026 wave loading: a tank committed to one craft must not be
+// double-ordered onto a sister - that flapping is part of the "дёргаются
+// туда-сюда" jitter) and units actively fighting a target are skipped.
+// Nearest-first keeps the short walks first so the craft fills quickly.
+static void StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlots,
+	VesselClass* const* wave, int waveN)
 {
 	if (lst == NULL || freeSlots <= 0) return;
 	TARGET lstTgt = lst->As_Target();
@@ -3552,7 +3619,16 @@ static void StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlot
 		if (!StratIsCombatVehicle(u->Class->Type)) continue;
 		if (StratIsHarvGuard(house, u)) continue;
 		if (u->Is_Something_Attached()) continue;                          // passenger elsewhere
-		if (u->Mission == MISSION_ENTER && u->ArchiveTarget == lstTgt) continue; // already boarding
+		if (u->Mission == MISSION_ENTER) {
+			// 27.12.2026: skip tanks boarding ANY craft of the wave, not just
+			// this one - otherwise sister LSTs double-order the same tank and
+			// it flaps between approaches.
+			bool towardWave = false;
+			for (int w = 0; w < waveN; w++) {
+				if (u->ArchiveTarget == wave[w]->As_Target()) { towardWave = true; break; }
+			}
+			if (towardWave) continue;
+		}
 		if (u->Mission == MISSION_ATTACK && Target_Legal(u->TarCom)) continue;   // actively fighting (R3)
 		CELL uc = Coord_Cell(u->Center_Coord());
 		Cand c;
@@ -3612,24 +3688,93 @@ static void StratAmphibOrderDischargedToAttack(HouseClass* house, HouseClass* en
 	}
 }
 
+//----------------------------------------------------------------------------
+// AIBoost 27.12.2026 - boarder jitter fix (user: "иногда танки дергаются
+// туда-сюда и не загружаются, тогда надо подвинуть и снова попытаться
+// загрузить"). A tank in MISSION_ENTER whose approach cell is occupied /
+// unreachable flaps: the engine gives up (Enter_Idle_Mode - FOOT.CPP:1827-
+// 1830), the next order tick re-issues ENTER, the tank starts walking again -
+// forever, without ever attaching. When no cargo has attached for 30 s while
+// boarders are en route, EVERY boarder of the wave is MOVED to a fresh
+// tank-standable cell ADJACENT to its LST (preferring a side no other boarder
+// currently stands on); after an 8 s grace (repositionMs) the normal board
+// orders resume and the fresh RADIO handshake retries from the new position.
+// Returns the number of units repositioned.
+//----------------------------------------------------------------------------
+static int StratAmphibRepositionBoarders(HouseClass* house, VesselClass* const* wave, int waveN)
+{
+	static const int dx8[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+	static const int dy8[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+	int moved = 0;
+	for (int w = 0; w < waveN; w++) {
+		VesselClass* lst = wave[w];
+		TARGET lstTgt = lst->As_Target();
+		CELL lc = Coord_Cell(lst->Center_Coord());
+		int cx = Cell_X(lc);
+		int cy = Cell_Y(lc);
+		for (int i = 0; i < Units.Count(); i++) {
+			UnitClass* u = Units.Ptr(i);
+			if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+			if (u->Mission != MISSION_ENTER || u->ArchiveTarget != lstTgt) continue;
+			CELL uc = Coord_Cell(u->Center_Coord());
+			int ux = Cell_X(uc);
+			int uy = Cell_Y(uc);
+			// Fresh approach cell: standable, adjacent to the LST, not where the
+			// tank already stands; prefer the side with the fewest other boarders.
+			int bestK = -1;
+			int bestCount = 0x7FFFFFFF;
+			for (int k = 0; k < 8; k++) {
+				int nx = cx + dx8[k];
+				int ny = cy + dy8[k];
+				if (nx == ux && ny == uy) continue;
+				if (!StratAmphibCellTankStandable(nx, ny)) continue;
+				int cnt = 0;
+				for (int j = 0; j < Units.Count(); j++) {
+					UnitClass* v = Units.Ptr(j);
+					if (v == u || !StratObjectAlive(v) || StratHouseOf(v) != house) continue;
+					if (v->Mission != MISSION_ENTER || v->ArchiveTarget != lstTgt) continue;
+					CELL vc = Coord_Cell(v->Center_Coord());
+					if (Cell_X(vc) == nx && Cell_Y(vc) == ny) cnt++;
+				}
+				if (cnt < bestCount) { bestCount = cnt; bestK = k; }
+			}
+			if (bestK < 0) continue;	// no free approach side - leave the order alone
+			if (u->Team) u->Team->Remove(u);	// same detach the board order does
+			u->Assign_Destination(::As_Target(XY_Cell(cx + dx8[bestK], cy + dy8[bestK])));
+			u->Assign_Mission(MISSION_MOVE);
+			moved++;
+		}
+	}
+	return moved;
+}
+
 // Main amphib-op state machine, run as a parallel operation from
-// StratApplyDirective on water-separated (island) maps. The op derives its
-// phase from the LST's own condition every order tick, so a destroyed or
-// stolen LST simply falls through to picking a fresh one:
-//   MOORING  - LST has no cargo: sail it to the cached home mooring cell next
-//              to our dock (a water cell touching tank-standable land, else
-//              Desired_Load_Dir finds no staging cell) and keep re-issuing the
-//              board orders for the nearest free combat vehicles.
-//   TRANSIT  - LST carries >= 1 cargo: pick (once) the enemy-bank discharge
-//              cell and sail there. Re-destining a LOADED LST is safe only
-//              while it carries no passengers waiting to board (VESSEL.CPP
-//              :2001-2008 sends RADIO_OVER_OUT and closes the door), which is
-//              exactly why the board orders stop the moment How_Many() >= 1.
-//   UNLOAD   - LST at the landing cell: MISSION_UNLOAD. The vanilla engine
-//              owns the whole door / staging / re-attach state machine
-//              (VesselClass::Mission_Unload, VESSEL.CPP:1832). When the craft
-//              is empty again the discharged tanks get an attack order on the
-//              enemy base and the op releases the LST for the next cycle.
+// StratApplyDirective on water-separated (island) maps. 27.12.2026 rewrite:
+// the op runs the WHOLE fleet as one wave (user: "загружает только один
+// транспорт, надо все пачкой загрузить и все разгрузить") - every live own
+// LST boards at the home shore (each gets its own mooring slot from a pool
+// near the dock, so the fleet never has to stack on one cell), the wave
+// commits together (all LSTs full, or the 25 s freeze window expired ->
+// sail partial), sails to ONE shared landing cell and unloads together.
+// When every craft is empty again the discharged tanks get attack orders and
+// the fleet sails home to reload - the next wave starts immediately.
+// The op derives its phase from the LSTs' condition every order tick, so a
+// destroyed or stolen LST simply drops out of the wave:
+//   GATHER   - !waveCommitted: empty LSTs moor + board, loaded LSTs hold at
+//              the home shore until the wave commits. Board orders stop the
+//              moment a craft carries cargo (VESSEL.CPP:2001-2008 sends
+//              RADIO_OVER_OUT and closes the door on re-destining).
+//   TRANSIT  - waveCommitted: loaded LSTs sail to the landing cell.
+//   UNLOAD   - at the landing cell: MISSION_UNLOAD. The vanilla engine owns
+//              the door / staging / re-attach state machine (VesselClass::
+//              Mission_Unload, VESSEL.CPP:1832). An LST blocked one cell out
+//              by a sister craft can still unload there as long as it
+//              touches tank-standable land.
+// Boarder jitter (user: "иногда танки дергаются туда-сюда и не загружаются,
+// тогда надо подвинуть и снова попытаться загрузить"): when no cargo attaches
+// for 30 s while boarders are en route, every boarder is moved to a fresh
+// approach cell adjacent to its LST and the board orders pause for an 8 s
+// grace (StratAmphibRepositionBoarders), then the fresh handshake retries.
 static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 {
 	if (house == NULL || enemy == NULL) return;
@@ -3638,173 +3783,149 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 
 	StratAmphibOpState& st = g_AmphibOp[house->ID];
 
-	// Our dock - the LST moors next to it and (indirectly) the force-build gate
+	// Our dock - the LSTs moor next to it and (indirectly) the force-build gate
 	// in HouseClass::AI_Vessel needs it to exist.
 	BuildingClass* dock = StratFindBuildingOfType(house, STRUCT_SHIP_YARD);
 	if (dock == NULL) return;
 	CELL dc = Coord_Cell(dock->Center_Coord());
 
-	// Pick / validate the tracked LST: our own living transport, not in limbo.
-	VesselClass* lst = NULL;
-	if (st.trackedLst != TARGET_NONE) {
-		lst = As_Vessel(st.trackedLst);
-		if (lst == NULL || !StratObjectAlive(lst) || StratHouseOf(lst) != house ||
-			*lst != VESSEL_TRANSPORT || lst->IsInLimbo) {
-			lst = NULL;
-		}
+	// ---- collect the wave: every live own LST --------------------------------
+	VesselClass* wave[8];
+	int waveN = 0;
+	int cargo[8];
+	int totalCargo = 0;
+	int totalMax = 0;
+	for (int i = 0; i < Vessels.Count() && waveN < 8; i++) {
+		VesselClass* v = Vessels.Ptr(i);
+		if (!StratObjectAlive(v) || StratHouseOf(v) != house) continue;
+		if (*v != VESSEL_TRANSPORT || v->IsInLimbo) continue;
+		wave[waveN] = v;
+		cargo[waveN] = v->How_Many();
+		totalCargo += cargo[waveN];
+		totalMax += v->Class->Max_Passengers();
+		waveN++;
 	}
-	if (lst == NULL) {
-		for (int i = 0; i < Vessels.Count(); i++) {
-			VesselClass* v = Vessels.Ptr(i);
-			if (!StratObjectAlive(v) || StratHouseOf(v) != house) continue;
-			if (*v != VESSEL_TRANSPORT || v->IsInLimbo) continue;
-			lst = v;
-			break;
+
+	if (waveN == 0) {
+		// No live LST. Two distinct situations:
+		//  - The op NEVER had one (fresh match: the first LST is exactly
+		//    what the force-build gate in HouseClass::AI_Vessel is queuing)
+		//    -> do NOT defer, or the transport would never get built at all.
+		//  - The op HAD an LST and lost it (player killed it, etc.) -> open
+		//    the defer window so the dock spends 3 minutes on other naval
+		//    production instead of spamming transports (user 26.12:
+		//    "он должен отложить это и поставить обогатитель и другие вещи").
+		if (st.hadLst && st.deferMs == 0) {
+			st.deferMs = GetTickCount();
+			StratLogInfo("AmphibOp: house=%d lost its LSTs - deferring LST production 3 min so the dock builds other naval", (int)house->ID);
 		}
-		st.trackedLst = (lst != NULL) ? lst->As_Target() : TARGET_NONE;
-		st.homeMoore = TARGET_NONE;
+		st.waveCommitted = false;
 		st.landing = TARGET_NONE;
+		st.waveLoadMs = 0;
+		st.stuckSinceMs = 0;
+		st.repositionMs = 0;
 		st.loadSinceMs = 0;
-		st.loadAttempts = 0;
-		st.transitSinceMs = 0;
-		st.lastCargo = -1;
-		st.sailedPartial = false;
-		if (lst == NULL) {
-			// No live LST. Two distinct situations:
-			//  - The op NEVER had one (fresh match: the first LST is exactly
-			//    what the force-build gate in HouseClass::AI_Vessel is queuing)
-			//    -> do NOT defer, or the transport would never get built at all.
-			//  - The op HAD an LST and lost it (player killed it, etc.) -> open
-			//    the defer window so the dock spends 3 minutes on other naval
-			//    production instead of spamming transports (user 26.12:
-			//    "он должен отложить это и поставить обогатитель и другие вещи").
-			if (st.hadLst && st.deferMs == 0) {
-				st.deferMs = GetTickCount();
-				StratLogInfo("AmphibOp: house=%d lost its LST - deferring LST production 3 min so the dock builds other naval", (int)house->ID);
-			}
-			return;
-		}
-		// A live LST exists: remember it and cancel any defer so the force-build
-		// gate can keep replenishing while the op runs.
-		st.hadLst = true;
-		st.deferMs = 0;
-	}
-
-	TARGET lstTgt = lst->As_Target();
-	CELL lc = Coord_Cell(lst->Center_Coord());
-	int lx = Cell_X(lc);
-	int ly = Cell_Y(lc);
-	int cargo = lst->How_Many();
-	int maxP = lst->Class->Max_Passengers();
-
-	// Home mooring cell: the nearest water cell touching tank-standable land,
-	// searched around the DOCK (the LST is built there, so mooring beside it
-	// keeps the whole operation local). Re-picked whenever the cached cell went
-	// bad (e.g. a building appeared on the adjacent land).
-	if (!Target_Legal(st.homeMoore)) {
-		CELL m = StratFindAmphibShoreCell(Cell_X(dc), Cell_Y(dc), 10);
-		if (m) st.homeMoore = ::As_Target(m);
-	}
-	if (!Target_Legal(st.homeMoore)) return;	// no usable shore near the dock yet
-
-	TARGET homeTgt = st.homeMoore;
-	int homeDist = StratCellGridDist(lx, ly, Cell_X(As_Cell(homeTgt)), Cell_Y(As_Cell(homeTgt)));
-	bool atHome = (homeDist <= 1);
-	bool atShore = StratAmphibLstAtShore(lst);
-
-	if (cargo <= 0) {
-		st.sailedPartial = false;				// new loading cycle: re-arm the freeze window
-		// ---- MOORING + LOADING ------------------------------------------------
-		// Sail home whenever the craft is not moored against OUR shore. This also
-		// brings a discharged LST back from the enemy bank: after the unload cycle
-		// it is released (trackedLst cleared) and sits empty on the far side.
-		if (!atHome || !atShore) {
-			if (lst->NavCom != homeTgt) {
-				lst->Assign_Destination(homeTgt);
-				lst->Assign_Mission(MISSION_MOVE);
-			}
-			st.loadSinceMs = 0;
-			st.lastCargo = cargo;
-			return;
-		}
-		// Moored against our shore: keep re-issuing board orders (a passenger that
-		// answered RADIO_NEGATIVE at some point does Enter_Idle_Mode - FOOT.CPP:
-		// 1827-1830 - and only a fresh order revives it).
-		int freeSlots = maxP - cargo;
-		if (freeSlots > 0) {
-			StratAmphibLoadLST(house, lst, freeSlots);
-			// R3.2 diagnostic: nothing boarded for 30 s while the craft sits moored
-			// with free capacity.
-			DWORD now = GetTickCount();
-			if (cargo != st.lastCargo) {
-				st.lastLogMs = 0;					// progress - reset the window
-			} else if (st.lastLogMs == 0) {
-				st.lastLogMs = now;
-			} else if ((LONG)(now - st.lastLogMs) >= 30000) {
-				st.loadAttempts++;
-				st.lastLogMs = 0;
-				StratLogInfo("AmphibOp: house=%d LST(%d,%d) cargo=0 stuck loading (attempt %ld)",
-					house->ID, lx, ly, (long)st.loadAttempts);
-			}
-		}
-		st.lastCargo = cargo;
+		st.lastCargo = 0;
 		return;
 	}
+	st.hadLst = true;
+	st.deferMs = 0;
 
-	// ---- LOADED: finish loading, then TRANSIT + UNLOAD --------------------------
-	st.lastCargo = cargo;
-	st.lastLogMs = 0;
+	// ---- mooring pool near the dock: one slot per LST -------------------------
+	// Distinct slots keep the fleet from stacking on a single cell while the
+	// wave boards (vessel-vs-vessel blocking belongs to the engine; the AI must
+	// not queue the craft onto one spot on purpose).
+	CELL pool[8];
+	int poolN = StratCollectAmphibShoreCells(Cell_X(dc), Cell_Y(dc), 10, pool, 8);
+	if (poolN == 0) return;	// no usable shore near the dock yet
 
-	// Finish loading BEFORE re-destining: VesselClass::Assign_Destination sends
-	// RADIO_MOVE_HERE + RADIO_OVER_OUT to whoever is in radio contact and closes
-	// the door (VESSEL.CPP:2001-2008), which would strand tanks still walking
-	// aboard. Hold at the home shore until every ordered boarder has either
-	// attached or given up - or the 25 s freeze window expires (sail partial).
-	if (cargo < maxP) {
-		bool boardersEnRoute = false;
-		for (int i = 0; i < Units.Count(); i++) {
-			UnitClass* u = Units.Ptr(i);
-			if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
-			if (u->Mission == MISSION_ENTER && u->ArchiveTarget == lstTgt) { boardersEnRoute = true; break; }
+	// Stable slot assignment: sort the wave by target so each LST keeps its
+	// nearest free slot across ticks (insertion sort - std::sort's swap() is an
+	// ambiguous overload in this TU, see StratAmphibLoadLST).
+	for (int a = 1; a < waveN; a++) {
+		VesselClass* key = wave[a];
+		int b = a;
+		while (b > 0 && wave[b - 1]->As_Target() > key->As_Target()) {
+			wave[b] = wave[b - 1];
+			b--;
 		}
-		if (boardersEnRoute && !st.sailedPartial) {
-			DWORD now = GetTickCount();
-			if (st.loadSinceMs == 0) {
-				st.loadSinceMs = now;					// freeze window opens
-			}
-			if ((LONG)(now - st.loadSinceMs) < 25000) {
-				return;									// hold at the home shore
-			}
-			// 27.12.2026 bugfix: the window used to open AND expire in the same
-			// tick (the loadSinceMs==0 branch fell through to the log), so
-			// "sailing with partial load" fired every ~1.5 s op tick and the LST
-			// tried to leave the moment the first tank started boarding (27.12
-			// game: 4 logs 1.5 s apart, cargo 1->3). Now the hold really holds
-			// for 25 s, then the cycle commits to sailing partial (sailedPartial)
-			// instead of re-opening the window and stranding the transit while
-			// boarders are still walking.
-			st.loadAttempts++;
-			st.loadSinceMs = 0;
-			st.sailedPartial = true;
-			StratLogInfo("AmphibOp: house=%d LST(%d,%d) cargo=%d/%d sailing with partial load",
-				house->ID, lx, ly, cargo, maxP);
+		wave[b] = key;
+	}
+	bool slotUsed[8] = { false };
+	TARGET mooreTgt[8];
+	for (int w = 0; w < waveN; w++) {
+		CELL wc = Coord_Cell(wave[w]->Center_Coord());
+		int wx = Cell_X(wc);
+		int wy = Cell_Y(wc);
+		int best = -1;
+		int bestDist = 0x7FFFFFFF;
+		for (int p = 0; p < poolN; p++) {
+			if (slotUsed[p]) continue;
+			int d = StratCellGridDist(wx, wy, Cell_X(pool[p]), Cell_Y(pool[p]));
+			if (d < bestDist) { bestDist = d; best = p; }
+		}
+		if (best < 0) best = 0;		// more LSTs than pool slots: share slot 0
+		slotUsed[best] = true;
+		mooreTgt[w] = ::As_Target(pool[best]);
+	}
+
+	DWORD now = GetTickCount();
+
+	// Boarders en route across the WHOLE wave (Mission ENTER toward any of its
+	// LSTs) - drives the jitter diagnostics and the reposition trigger.
+	int boarders = 0;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (u->Mission != MISSION_ENTER) continue;
+		for (int w = 0; w < waveN; w++) {
+			if (u->ArchiveTarget == wave[w]->As_Target()) { boarders++; break; }
 		}
 	}
-	st.loadSinceMs = 0;
 
-	// Pick (once) the enemy-bank discharge cell: a water cell touching standable
-	// land near the enemy base, so Mission_Unload's Desired_Load_Dir finds cells.
-	// Radius 15 (was 10) - the enemy base might not have a perfect shore cell
-	// right next to it, and the LST can sail a bit closer before unloading.
-	// 27.12.2026: if the enemy base has no water anywhere near it (inland base on
-	// a big landmass - the 27.12 game held in GUARD for a whole match), fall back
-	// to the closest REACHABLE beachhead from the LST's own water network.
-	if (!Target_Legal(st.landing)) {
+	// ---- wave commit decision (GATHER -> TRANSIT) ------------------------------
+	// Commit FULL when every craft is full; otherwise commit with the first
+	// cargo after 25 s (freeze window) so the wave never waits forever.
+	bool graceActive = (st.repositionMs != 0 && (LONG)(now - st.repositionMs) < 8000);
+	if (!st.waveCommitted) {
+		bool allFull = true;
+		for (int w = 0; w < waveN; w++) {
+			if (cargo[w] < wave[w]->Class->Max_Passengers()) { allFull = false; break; }
+		}
+		if (totalCargo > 0) {
+			if (st.waveLoadMs == 0) st.waveLoadMs = now;	// freeze window opens
+		} else {
+			st.waveLoadMs = 0;
+		}
+		if (allFull || (st.waveLoadMs != 0 && (LONG)(now - st.waveLoadMs) >= 25000)) {
+			st.waveCommitted = true;
+			st.transitSinceMs = now;
+			st.loadSinceMs = 0;
+			st.lastLogMs = 0;
+			StratLogInfo("AmphibOp: house=%d wave %s - %d LST(s), cargo %d/%d",
+				house->ID,
+				allFull ? "committed FULL" : "committed with partial load (25 s window)",
+				waveN, totalCargo, totalMax);
+		}
+	}
+
+	// Pick (once) the shared enemy-bank discharge cell: a water cell touching
+	// standable land near the enemy base, so Mission_Unload's Desired_Load_Dir
+	// finds cells. Radius 15 - the enemy base might not have a perfect shore
+	// cell right next to it, and the LSTs can sail a bit closer before unloading.
+	// 27.12.2026: if the enemy base has no water anywhere near it (inland base
+	// on a big landmass - the 27.12 game held in GUARD for a whole match), fall
+	// back to the closest REACHABLE beachhead from the wave's own water network.
+	if (st.waveCommitted && !Target_Legal(st.landing)) {
 		int ex = 0, ey = 0;
+		VesselClass* seedLst = wave[0];
+		for (int w = 0; w < waveN; w++) {
+			if (cargo[w] > 0) { seedLst = wave[w]; break; }
+		}
 		if (StratGetHouseBaseCell(enemy, ex, ey)) {
 			CELL m = StratFindAmphibShoreCell(ex, ey, 15);
 			if (m == 0) {
-				m = StratFindReachableLandingCell(lst, ex, ey, st.homeMoore);
+				m = StratFindReachableLandingCell(seedLst, ex, ey, mooreTgt[0]);
 			}
 			if (m) {
 				st.landing = ::As_Target(m);
@@ -3813,71 +3934,187 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			}
 		}
 		if (!Target_Legal(st.landing)) {
-			// No enemy-bank shore found yet: hold position, retry next tick.
-			// Diagnostic (27.12.2026): this dead end used to be completely silent;
-			// log once per 30 s so it is visible in aiboost-action.log.
-			DWORD now = GetTickCount();
+			// No enemy-bank shore found yet: hold the wave, retry next tick.
+			// Diagnostic: logged once per 30 s so the dead end is visible in
+			// aiboost-action.log instead of failing silently.
 			if (st.lastLogMs == 0) {
 				st.lastLogMs = now;
 			} else if ((LONG)(now - st.lastLogMs) >= 30000) {
 				st.lastLogMs = 0;
 				int ex2 = 0, ey2 = 0;
 				StratGetHouseBaseCell(enemy, ex2, ey2);
-				StratLogInfo("AmphibOp: house=%d LST(%d,%d) no landing cell (enemy base (%d,%d), no reachable shore) - holding in GUARD",
-					house->ID, lx, ly, ex2, ey2);
+				StratLogInfo("AmphibOp: house=%d wave(%d LSTs) no landing cell (enemy base (%d,%d), no reachable shore) - holding in GUARD",
+					house->ID, waveN, ex2, ey2);
 			}
-			if (lst->Mission != MISSION_GUARD) lst->Assign_Mission(MISSION_GUARD);
+			for (int w = 0; w < waveN; w++) {
+				if (wave[w]->Mission != MISSION_GUARD) wave[w]->Assign_Mission(MISSION_GUARD);
+			}
 			return;
 		}
-		st.transitSinceMs = GetTickCount();
 	}
 
-	TARGET landTgt = st.landing;
-	int landDist = StratCellGridDist(lx, ly, Cell_X(As_Cell(landTgt)), Cell_Y(As_Cell(landTgt)));
-	bool landShore = StratAmphibLstAtShore(lst);
-	if (landDist > 1 || !landShore) {
-		// Sail to the landing cell. Re-destine only while NOT already unloading -
-		// interrupting an open-door unload would close the door on the cargo.
-		if (lst->Mission != MISSION_UNLOAD && lst->NavCom != landTgt) {
-			lst->Assign_Destination(landTgt);
-			lst->Assign_Mission(MISSION_MOVE);
+	// ---- per-LST orders --------------------------------------------------------
+	for (int w = 0; w < waveN; w++) {
+		VesselClass* lst = wave[w];
+		CELL lc = Coord_Cell(lst->Center_Coord());
+		int lx = Cell_X(lc);
+		int ly = Cell_Y(lc);
+		int maxP = lst->Class->Max_Passengers();
+
+		TARGET homeTgt = mooreTgt[w];
+		int homeDist = StratCellGridDist(lx, ly, Cell_X(As_Cell(homeTgt)), Cell_Y(As_Cell(homeTgt)));
+		bool atHome = (homeDist <= 1);
+		bool atShore = StratAmphibLstAtShore(lst);
+
+		if (!st.waveCommitted) {
+			// ---- GATHER ------------------------------------------------------
+			if (!atHome || !atShore) {
+				// Sail to the mooring slot. Loaded LSTs hold HERE until the wave
+				// commits (re-destining a loaded LST would close the door on
+				// passengers still walking aboard). This also brings a discharged
+				// LST back from the enemy bank once the wave releases.
+				if (lst->NavCom != homeTgt) {
+					lst->Assign_Destination(homeTgt);
+					lst->Assign_Mission(MISSION_MOVE);
+				}
+				continue;
+			}
+			if (cargo[w] <= 0 && !graceActive) {
+				// Moored against our shore with capacity: keep re-issuing board
+				// orders (a passenger that answered RADIO_NEGATIVE does
+				// Enter_Idle_Mode - FOOT.CPP:1827-1830 - and only a fresh order
+				// revives it). The 8 s reposition grace lets moved boarders walk
+				// to their fresh approach cell before the handshake retries.
+				int freeSlots = maxP - cargo[w];
+				if (freeSlots > 0) {
+					StratAmphibLoadLST(house, lst, freeSlots, wave, waveN);
+				}
+			}
+			continue;
+		}
+
+		// ---- COMMITTED: TRANSIT + UNLOAD --------------------------------------
+		if (cargo[w] <= 0) {
+			// Discharged (or never loaded): sail home empty for the next cycle;
+			// a home-and-empty craft keeps boarding so a straggler can still
+			// fill up and join the next wave.
+			if (!atHome || !atShore) {
+				if (lst->NavCom != homeTgt) {
+					lst->Assign_Destination(homeTgt);
+					lst->Assign_Mission(MISSION_MOVE);
+				}
+			} else if (!graceActive) {
+				int freeSlots = maxP - cargo[w];
+				if (freeSlots > 0) {
+					StratAmphibLoadLST(house, lst, freeSlots, wave, waveN);
+				}
+			}
+			continue;
+		}
+
+		TARGET landTgt = st.landing;
+		int landDist = StratCellGridDist(lx, ly, Cell_X(As_Cell(landTgt)), Cell_Y(As_Cell(landTgt)));
+		bool landShore = StratAmphibLstAtShore(lst);
+		if (landDist > 1 || !landShore) {
+			// Sail to the landing cell. Re-destine only while NOT already
+			// unloading - interrupting an open-door unload closes the door on
+			// the cargo.
+			if (lst->Mission != MISSION_UNLOAD && lst->NavCom != landTgt) {
+				lst->Assign_Destination(landTgt);
+				lst->Assign_Mission(MISSION_MOVE);
+			}
+		} else {
+			// At the enemy bank, moored against standable land: unload. The
+			// vanilla engine owns the door / staging / re-attach state machine
+			// (VesselClass::Mission_Unload, VESSEL.CPP:1832).
+			if (lst->Mission != MISSION_UNLOAD) {
+				lst->Assign_Mission(MISSION_UNLOAD);
+				StratLogInfo("AmphibOp: house=%d LST(%d,%d) at landing cell (%d,%d), ordering UNLOAD (cargo=%d)",
+					house->ID, lx, ly, Cell_X(As_Cell(landTgt)), Cell_Y(As_Cell(landTgt)), cargo[w]);
+			}
+		}
+	}
+
+	// ---- wave diagnostics + release --------------------------------------------
+	if (!st.waveCommitted) {
+		// GATHER: loading-progress watchdog and the boarder-jitter fix.
+		if (totalCargo != st.lastCargo) {
+			st.stuckSinceMs = 0;				// cargo attached - progress
+		} else if (boarders > 0 && !graceActive) {
+			if (st.stuckSinceMs == 0) {
+				st.stuckSinceMs = now;
+			} else if ((LONG)(now - st.stuckSinceMs) >= 30000) {
+				// 27.12.2026 jitter fix: boarders have been walking / flapping
+				// for 30 s without anything attaching. Move every boarder to a
+				// fresh approach cell next to its LST; the 8 s grace lets them
+				// walk, then StratAmphibLoadLST retries the handshake.
+				int moved = StratAmphibRepositionBoarders(house, wave, waveN);
+				st.loadAttempts++;
+				st.stuckSinceMs = 0;
+				st.repositionMs = now;
+				StratLogInfo("AmphibOp: house=%d loading stuck (cargo %d/%d, %d boarders) - repositioned %d, retrying boarding (attempt %ld)",
+					house->ID, totalCargo, totalMax, boarders, moved, (long)st.loadAttempts);
+			}
+		} else if (boarders == 0) {
+			st.stuckSinceMs = 0;
+			// Nothing boarding at all: once per 30 s so an idle wave stays
+			// visible in the log.
+			if (st.lastLogMs == 0) {
+				st.lastLogMs = now;
+			} else if ((LONG)(now - st.lastLogMs) >= 30000) {
+				st.lastLogMs = 0;
+				StratLogInfo("AmphibOp: house=%d wave idle (cargo %d/%d, no boarders en route)",
+					house->ID, totalCargo, totalMax);
+			}
+		}
+		st.lastCargo = totalCargo;
+		return;
+	}
+
+	st.lastCargo = totalCargo;
+
+	// UNLOAD-stuck window (wave level): any craft unloading with cargo left.
+	bool anyUnloading = false;
+	for (int w = 0; w < waveN; w++) {
+		if (wave[w]->Mission == MISSION_UNLOAD && cargo[w] > 0) { anyUnloading = true; break; }
+	}
+	if (anyUnloading) {
+		if (st.loadSinceMs == 0) {
+			st.loadSinceMs = now;			// start the unload-stuck window
+		} else if ((LONG)(now - st.loadSinceMs) >= 20000) {
+			StratLogInfo("AmphibOp: house=%d UNLOAD stuck (wave cargo=%d, 20s elapsed) - no suitable adjacent cell?",
+				house->ID, totalCargo);
+			st.loadSinceMs = 0;
 		}
 	} else {
-		// At the enemy bank, moored against standable land: unload. The vanilla
-		// engine owns the door / staging / re-attach state machine (VesselClass::
-		// Mission_Unload, VESSEL.CPP:1832).
-		if (lst->Mission != MISSION_UNLOAD) {
-			lst->Assign_Mission(MISSION_UNLOAD);
-			StratLogInfo("AmphibOp: house=%d LST(%d,%d) at landing cell (%d,%d), ordering UNLOAD (cargo=%d)",
-				house->ID, lx, ly, Cell_X(As_Cell(landTgt)), Cell_Y(As_Cell(landTgt)), cargo);
-		} else {
-			// Already in MISSION_UNLOAD. Diagnostic: if cargo > 0 but the LST is
-			// stuck in UNLOAD for > 20 s, the engine's Desired_Load_Dir is probably
-			// returning cell=0 (no suitable adjacent land cell for the tanks to
-			// disembark onto). Log once per 20 s window.
-			if (cargo > 0 && st.loadSinceMs == 0) {
-				st.loadSinceMs = GetTickCount();	// start the unload-stuck window
-			} else if (cargo > 0 && st.loadSinceMs != 0) {
-				DWORD now = GetTickCount();
-				if ((LONG)(now - st.loadSinceMs) >= 20000) {
-					StratLogInfo("AmphibOp: house=%d LST(%d,%d) UNLOAD stuck (cargo=%d, 20s elapsed) - no suitable adjacent cell?",
-						house->ID, lx, ly, cargo);
-					st.loadSinceMs = 0;
+		st.loadSinceMs = 0;
+	}
+
+	// Release: every craft empty -> the discharged tanks attack the player base,
+	// the wave state resets and the fleet sails home to reload (next cycle).
+	bool allEmpty = true;
+	for (int w = 0; w < waveN; w++) {
+		if (cargo[w] > 0) { allEmpty = false; break; }
+	}
+	if (allEmpty) {
+		if (Target_Legal(st.landing)) {
+			CELL landCell = As_Cell(st.landing);
+			for (int w = 0; w < waveN; w++) {
+				CELL wc = Coord_Cell(wave[w]->Center_Coord());
+				if (StratCellGridDist(Cell_X(wc), Cell_Y(wc), Cell_X(landCell), Cell_Y(landCell)) <= 8) {
+					StratAmphibOrderDischargedToAttack(house, enemy, wc);
 				}
 			}
 		}
-		if (cargo <= 0) {
-			// Craft emptied: send the discharged tanks at the player base, then
-			// release the LST so the next cycle can reuse it (it sails home empty
-			// on the next tick through the mooring branch above).
-			StratAmphibOrderDischargedToAttack(house, enemy, As_Cell(landTgt));
-			st.trackedLst = TARGET_NONE;
-			st.homeMoore = TARGET_NONE;
-			st.landing = TARGET_NONE;
-			st.loadSinceMs = 0;
-			st.lastCargo = 0;
-			StratLogInfo("AmphibOp: house=%d LST discharged, releasing for next cycle", (int)house->ID);
-		}
+		st.waveCommitted = false;
+		st.landing = TARGET_NONE;
+		st.waveLoadMs = 0;
+		st.stuckSinceMs = 0;
+		st.repositionMs = 0;
+		st.loadSinceMs = 0;
+		st.lastCargo = 0;
+		StratLogInfo("AmphibOp: house=%d wave discharged (%d LSTs) - fleet sailing home to reload",
+			house->ID, waveN);
 	}
 }
 
@@ -3912,6 +4149,27 @@ bool LLMStrategist_AmphibOpArmed(HouseClass* house)
 	}
 
 	return true;
+}
+
+//----------------------------------------------------------------------------
+// AIBoost 27.12.2026 - live own-LST count for the AI_Vessel force-build gate.
+// Counts EXACTLY what StratOrderAmphibOp waves over (alive, own house, not in
+// limbo) - NOT Is_Recruitable: a wave LST holding in MISSION_GUARD is not
+// recruitable under some rules.ini mission tables, and the old recruitable-
+// based count made the gate believe live LSTs=0 next to living transports and
+// force-build duplicates (27.12 game: 4 LSTs built, 1 ever used).
+//----------------------------------------------------------------------------
+int LLMStrategist_CountLiveTransports(HouseClass* house)
+{
+	if (house == NULL) return 0;
+	int n = 0;
+	for (int i = 0; i < Vessels.Count(); i++) {
+		VesselClass* v = Vessels.Ptr(i);
+		if (!StratObjectAlive(v) || StratHouseOf(v) != house) continue;
+		if (*v != VESSEL_TRANSPORT) continue;
+		n++;
+	}
+	return n;
 }
 
 static BuildingClass* StratFindAirBase(HouseClass* house)

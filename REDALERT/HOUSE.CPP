@@ -8999,16 +8999,19 @@ int HouseClass::AI_Vessel(void)
 	// production for the amphibious op. On water-separated (island) maps the
 	// ground wave can NEVER reach the enemy, so the transport must be built
 	// regardless of naval-war detection, the AIMaxNavalNr ini cap or the 90%
-	// skip below. Capped at 2 live LSTs; the engine MaxVessel cap and the
-	// production-ban watchdog (Is_Vessel_Build_Banned, checked inside
-	// LLMStrategist_AmphibOpArmed) still apply.
+	// skip below. Capped at 3 live LSTs (27.12.2026 wave size - user wants the
+	// whole fleet loaded and unloaded at once: "надо все пачкой загрузить");
+	// the engine MaxVessel cap and the production-ban watchdog
+	// (Is_Vessel_Build_Banned, checked inside LLMStrategist_AmphibOpArmed)
+	// still apply.
 	if (!IsHuman && LLMStrategist_AmphibOpArmed(this)) {
-		int lstCount = 0;
-		for (int vi = 0; vi < Vessels.Count(); vi++) {
-			VesselClass* v = Vessels.Ptr(vi);
-			if (v != NULL && v->Is_Recruitable(this) && *v == VESSEL_TRANSPORT) lstCount++;
-		}
-		if (lstCount < 2 && (int)CurVessels < Control.MaxVessel &&
+		// 27.12.2026: count what the op actually waves over (alive, own house,
+		// not in limbo) instead of Is_Recruitable - a wave LST holding in
+		// MISSION_GUARD is not recruitable under some rules.ini mission tables
+		// and the old count made the gate see live LSTs=0 next to living
+		// transports, force-building duplicates (27.12 game: 4 LSTs, 1 used).
+		int lstCount = LLMStrategist_CountLiveTransports(this);
+		if (lstCount < 3 && (int)CurVessels < Control.MaxVessel &&
 			Can_Build(&VesselTypeClass::As_Reference(VESSEL_TRANSPORT), ActLike) &&
 			VesselTypeClass::As_Reference(VESSEL_TRANSPORT).Cost_Of() <= Available_Money()) {
 			BuildVessel = VESSEL_TRANSPORT;

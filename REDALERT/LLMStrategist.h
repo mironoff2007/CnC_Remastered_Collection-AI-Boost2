@@ -141,10 +141,16 @@ bool LLMStrategist_BasesWaterSeparated(HouseClass* house);
 // landing): true when this house should force-build LST transports for the
 // amphibious operation - bases water-separated, LLM layer on, a living naval
 // dock exists, the LST is buildable and not on the production-failure ban
-// list, and fewer than 2 landing craft are alive (the op reuses them cycle
-// after cycle). Consumed by HouseClass::AI_Vessel ahead of the naval-war
-// counters and the 90% skip.
+// list. Consumed by HouseClass::AI_Vessel ahead of the naval-war counters and
+// the 90% skip. The live-LST cap (wave size, 27.12.2026: 3 craft loaded and
+// unloaded as one wave) is checked by the caller.
 bool LLMStrategist_AmphibOpArmed(HouseClass* house);
+
+// Live own-LST count matching the amphib wave enumeration (alive, own house,
+// not in limbo) - used by the AI_Vessel force-build gate. 27.12.2026: the old
+// Is_Recruitable-based count saw 0 next to living GUARD-mission LSTs and
+// over-built transports.
+int LLMStrategist_CountLiveTransports(HouseClass* house);
 
 //----------------------------------------------------------------------------
 // Air-wing pad doctrine gates (consumed by HouseClass::AI_Building).
