@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 class HouseClass;
+class AircraftClass;
 
 //----------------------------------------------------------------------------
 // Composite snapshot handed from the game thread to the worker thread.
@@ -178,6 +179,17 @@ bool LLMStrategist_AirWingExpansionAllowed(HouseClass* house);
 // each type's pool topped up to this number; StratOrderAirStrike only launches
 // a strike when one type has at least this many ready planes.
 int LLMStrategist_StrikeWaveSize(HouseClass* house);
+
+// AIBoost 27.12: threat-aware firing-spot picker for AI attack helicopters.
+// Same ring geometry as AircraftClass::Good_Fire_Location, but every candidate
+// is scored by clearance from enemy AA (SAM sites, AA guns, rocket soldiers) -
+// both the firing spot itself and the straight approach corridor - so the
+// heli attacks from the least defended side instead of hovering straight over
+// the guns. The target is passed and returned as a TARGET value in a long
+// (keeps this header free of game headers); returns 0 (TARGET_NONE) when there
+// is no enemy AA to avoid - the caller must then fall back to the stock
+// AircraftClass::Good_Fire_Location.
+long LLMStrategist_GoodFireLocation(AircraftClass* a, long target);
 
 // Full directive copy (thread-safe). Returns false when none is active.
 bool LLMStrategist_TryGetDirective(StrategicDirective& out);

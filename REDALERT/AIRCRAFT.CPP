@@ -2800,7 +2800,24 @@ int AircraftClass::Mission_Attack(void)
 			if (!Target_Legal(TarCom)) {
 				Status = RETURN_TO_BASE;
 			} else {
-				Assign_Destination(Good_Fire_Location(TarCom));
+				// AIBoost 27.12 (user): "атаку вертолетами не прямыми, если
+				// есть пво, ракетчики - чтобы облетал, заходил с другой
+				// стороны". The stock ring scan takes the first valid cell
+				// around the target - straight over SAM sites and rocket
+				// soldiers. With the LLM strategist active, AI attack
+				// helicopters prefer a firing position clear of every enemy
+				// AA source (pad AND approach corridor), attacking from the
+				// least defended side. 0/TARGET_NONE (no enemy AA to avoid,
+				// or nothing usable) falls back to the stock routine.
+				TARGET fireTgt = TARGET_NONE;
+				if (!House->IsHuman && LLMStrategist_DirectiveActive()) {
+					long fire = LLMStrategist_GoodFireLocation(this, (long)TarCom);
+					if (fire != 0) fireTgt = (TARGET)fire;
+				}
+				if (fireTgt == TARGET_NONE) {
+					fireTgt = Good_Fire_Location(TarCom);
+				}
+				Assign_Destination(fireTgt);
 				if (Target_Legal(NavCom)) {
 					Status = TAKE_OFF;
                     // Chthon CFE Note: smarter aircraft

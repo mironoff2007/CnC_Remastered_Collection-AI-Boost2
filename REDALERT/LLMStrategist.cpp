@@ -100,6 +100,13 @@ static DWORD			g_TanyaDropHeightLogMs[HOUSE_COUNT] = {0};
 static DWORD			g_TanyaDropParkLogMs[HOUSE_COUNT] = {0};
 // g_TanyaDropNoDestLogMs: throttle for the "loaded but no enemy destination" log.
 static DWORD			g_TanyaDropNoDestLogMs[HOUSE_COUNT] = {0};
+// g_TanyaDropHoldSinceMs: when the loaded Chinook's drop was first held because
+// no landing cell clear of enemy AA existed (0 = not holding). After
+// TANYA_DROP_HOLD_MS of continuous holding the drop is forced at the
+// least-bad cell so the cycle can never stall forever.
+// g_TanyaDropHoldLogMs: throttle for the "holding drop - no LZ clear of AA" log.
+static DWORD			g_TanyaDropHoldSinceMs[HOUSE_COUNT] = {0};
+static DWORD			g_TanyaDropHoldLogMs[HOUSE_COUNT] = {0};
 
 // Amphibious landing operation (per house; island maps - SPEC
 // 2026-12-26-water-transport-landing). When the two bases are water-separated
@@ -2409,6 +2416,8 @@ void LLMStrategist_NewMatch(void)
 		g_TanyaDropHeightLogMs[i] = 0;
 		g_TanyaDropParkLogMs[i] = 0;
 		g_TanyaDropNoDestLogMs[i] = 0;
+		g_TanyaDropHoldSinceMs[i] = 0;
+		g_TanyaDropHoldLogMs[i] = 0;
 		g_ChronoTrapWaitActive[i] = false;
 		g_ChronoTrapWaitUntilMs[i] = 0;
 		g_AirWave[i].active = false;
@@ -4207,6 +4216,278 @@ static CELL StratFindLandingCellNear(CELL center, AircraftClass* a, int minRadiu
 	return center;
 }
 
+//----------------------------------------------------------------------------
+// AA-threat awareness for helicopter operations (AIBoost 27.12, user request:
+// "сделай высадку тани с чинука и атаку вертолетами не прямыми, если есть пво,
+//  ракетчики ... чтобы облетал, заходил с другой стороны").
+//
+// The engine only lets bullets flagged IsAntiAircraft (BulletTypeClass,
+// TYPE.H) hit an aircraft with Height > 0 (TechnoClass::Can_fire, TECHNO.CPP),
+// so the threat set is exactly "every enemy object whose primary or secondary
+// weapon fires an AA bullet": SAM sites, AA guns, rocket soldiers (RedEye +
+// Dragon), Stingers, ... Vessel-class hulls carry no AA weapons in RA and are
+// not scanned.
+//----------------------------------------------------------------------------
+
+// One enemy anti-air source: its cell plus its reach, squared in cell units
+// (1 cell = 256 leptons, CELL_LEPTON_W).
+struct StratAAThreat {
+	int x, y;
+	long rangeSq;
+};
+
+#define STRAT_AA_THREAT_MAX 64
+
+static int StratWeaponAARangeLeptons(WeaponTypeClass const* w)
+{
+	if (w == NULL || w->Bullet == NULL) return 0;
+	return (w->Bullet->IsAntiAircraft) ? (int)w->Range : 0;
+}
+
+// Longest AA reach of a techno object across both weapon slots (leptons;
+// 0 = it cannot shoot aircraft at all).
+static int StratObjectAARangeLeptons(TechnoClass* t)
+{
+	if (t == NULL) return 0;
+	TechnoTypeClass* tt = t->Techno_Type_Class();
+	if (tt == NULL) return 0;
+	int r = StratWeaponAARangeLeptons(tt->PrimaryWeapon);
+	int s = StratWeaponAARangeLeptons(tt->SecondaryWeapon);
+	return (s > r) ? s : r;
+}
+
+// Collect every anti-air source hostile to `self` (any house that is neither
+// self nor an ally), map-wide, capped at maxOut. Weapon reach is rounded UP
+// to whole cells so the scored danger zone is slightly generous - better a
+// heli standing off one cell too far than one clipping a SAM's max range.
+static int StratGatherAAThreats(HouseClass* self, StratAAThreat* out, int maxOut)
+{
+	int n = 0;
+
+	for (int i = 0; i < Buildings.Count(); i++) {
+		BuildingClass* b = Buildings.Ptr(i);
+		if (!StratObjectAlive(b)) continue;
+		HouseClass* bh = StratHouseOf(b);
+		if (bh == NULL || bh == self || self->Is_Ally(bh)) continue;
+		int rng = StratObjectAARangeLeptons(b);
+		if (rng <= 0 || n >= maxOut) continue;
+		CELL bc = Coord_Cell(b->Center_Coord());
+		int rc = (rng + 255) >> 8;
+		out[n].x = Cell_X(bc);
+		out[n].y = Cell_Y(bc);
+		out[n].rangeSq = (long)rc * rc;
+		n++;
+	}
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u)) continue;
+		HouseClass* uh = StratHouseOf(u);
+		if (uh == NULL || uh == self || self->Is_Ally(uh)) continue;
+		int rng = StratObjectAARangeLeptons(u);
+		if (rng <= 0 || n >= maxOut) continue;
+		CELL uc = Coord_Cell(u->Center_Coord());
+		int rc = (rng + 255) >> 8;
+		out[n].x = Cell_X(uc);
+		out[n].y = Cell_Y(uc);
+		out[n].rangeSq = (long)rc * rc;
+		n++;
+	}
+	for (int i = 0; i < Infantry.Count(); i++) {
+		InfantryClass* inf = Infantry.Ptr(i);
+		if (!StratObjectAlive(inf)) continue;
+		HouseClass* ih = StratHouseOf(inf);
+		if (ih == NULL || ih == self || self->Is_Ally(ih)) continue;
+		int rng = StratObjectAARangeLeptons(inf);
+		if (rng <= 0 || n >= maxOut) continue;
+		CELL ic = Coord_Cell(inf->Center_Coord());
+		int rc = (rng + 255) >> 8;
+		out[n].x = Cell_X(ic);
+		out[n].y = Cell_Y(ic);
+		out[n].rangeSq = (long)rc * rc;
+		n++;
+	}
+	return n;
+}
+
+// Squared clearance (cell units) of a cell from the worst AA circle:
+// min over threats of (distance^2 - rangeSq). >= 0 means the cell sits
+// outside every enemy AA reach.
+static long StratCellClearanceSq(int cx, int cy, StratAAThreat const* threats, int nThreats)
+{
+	long worst = 0x7fffffffL;
+	for (int t = 0; t < nThreats; t++) {
+		int dx = cx - threats[t].x;
+		int dy = cy - threats[t].y;
+		long dSq = (long)dx * dx + (long)dy * dy - threats[t].rangeSq;
+		if (dSq < worst) worst = dSq;
+	}
+	return worst;
+}
+
+// Same clearance for the straight corridor from (ax,ay) to (bx,by). Aircraft
+// flight is a straight line (Process_Fly_To has no waypoint routing), so the
+// corridor a helicopter flies is as much a threat exposure as the spot it
+// parks at. Sampled once per cell along the segment - coarse but integer-only
+// and stable across order cycles.
+static long StratCorridorClearanceSq(int ax, int ay, int bx, int by,
+                                     StratAAThreat const* threats, int nThreats)
+{
+	int dx = bx - ax; if (dx < 0) dx = -dx;
+	int dy = by - ay; if (dy < 0) dy = -dy;
+	int steps = (dx > dy) ? dx : dy;
+	if (steps < 1) steps = 1;
+	long worst = 0x7fffffffL;
+	for (int i = 0; i <= steps; i++) {
+		int px = ax + ((bx - ax) * i) / steps;
+		int py = ay + ((by - ay) * i) / steps;
+		long c = StratCellClearanceSq(px, py, threats, nThreats);
+		if (c < worst) worst = c;
+	}
+	return worst;
+}
+
+//----------------------------------------------------------------------------
+// LLMStrategist_GoodFireLocation -- threat-aware replacement for the stock
+// AircraftClass::Good_Fire_Location ring scan (AIRCRAFT.CPP).
+//
+// The stock scan walks rings from weapon range inward and takes the FIRST
+// valid cell, so an attack helicopter happily hovers straight over SAM
+// sites and rocket soldiers. This variant keeps the same ring geometry but
+// scores every candidate by clearance from all enemy AA sources - both the
+// firing spot itself (the heli parks there while it shoots) and the straight
+// corridor flown from its current position - and attacks from the least
+// defended side ("облетал, заходил с другой стороны").
+//
+// Returns 0 (TARGET_NONE) when there is nothing to avoid (no enemy AA on the
+// map) or nothing usable; the caller then falls back to the stock routine.
+// Called from Mission_Attack's PICK_ATTACK_LOCATION for non-human aircraft
+// while the LLM strategist is active.
+//----------------------------------------------------------------------------
+long LLMStrategist_GoodFireLocation(AircraftClass* a, long targetIn)
+{
+	TARGET target = (TARGET)targetIn;
+	if (a == NULL || !Target_Legal(target)) return 0;
+	if (a->Class->IsFixedWing) return 0;   // fixed-wing fly Mission_Hunt instead
+	// a->House is a CCPtr<HouseClass>: comparing it against NULL/pointers is
+	// ambiguous for MSVC (see StratHouseOf), so go through the helper.
+	HouseClass* selfHouse = StratHouseOf(a);
+	if (selfHouse == NULL) return 0;
+
+	int range = a->Weapon_Range(0);        // leptons
+	if (range <= 0x200) return 0;          // too short to stand off from
+
+	StratAAThreat threats[STRAT_AA_THREAT_MAX];
+	int nThreats = StratGatherAAThreats(selfHouse, threats, STRAT_AA_THREAT_MAX);
+	if (nThreats == 0) return 0;           // nothing to avoid -> stock behaviour
+
+	COORDINATE tcoord = ::As_Coord(target);
+	CELL acell = Coord_Cell(a->Center_Coord());
+	int ax = Cell_X(acell);
+	int ay = Cell_Y(acell);
+
+	CELL bestcell = 0;
+	long bestScore = -0x7fffffffL;
+
+	// Same ring walk as Good_Fire_Location: outside-in, 16 headings, one
+	// cell per ring. Outside-in plus a strict ">" keeps the stand-off ring
+	// on ties, exactly like the stock routine's first-valid-ring behaviour.
+	for (int r = range - 0x100; r > 0x100; r -= 0x100) {
+		for (int face = 0; face < 255; face += 16) {
+			COORDINATE newcoord = Coord_Move(tcoord, (DirType)face, r);
+			CELL newcell = Coord_Cell(newcoord);
+			if (!StratCellInBounds(Cell_X(newcell), Cell_Y(newcell))) continue;
+			// strict=false: another aircraft's heading/position blocks the
+			// cell, but our own current heading must not - otherwise every
+			// re-pick (SmarterAircrafts re-checks every 120 ticks) would
+			// bounce the heli between two equally good spots.
+			if (!a->Cell_Seems_Ok(newcell, false)) continue;
+			int nx = Cell_X(newcell);
+			int ny = Cell_Y(newcell);
+			long score = StratCellClearanceSq(nx, ny, threats, nThreats);
+			long corridor = StratCorridorClearanceSq(ax, ay, nx, ny, threats, nThreats);
+			if (corridor < score) score = corridor;
+			if (score > bestScore) {
+				bestScore = score;
+				bestcell = newcell;
+			}
+		}
+	}
+	if (bestcell == 0) return 0;
+	return (long)::As_Target(bestcell);
+}
+
+//----------------------------------------------------------------------------
+// Threat-aware landing-cell scan for the Tanya drop (AIBoost 27.12).
+// The loaded Chinook used to die seconds after launch: the LZ was the first
+// clear cell hugging the target building, right inside the SAM / rocket
+// soldier belt. This scan picks the clear cell that maximises clearance from
+// every enemy AA source - the pad itself AND the straight corridor flown
+// from home - so the drop happens on the least defended side. With no enemy
+// AA on the map it degrades to the classic StratFindLandingCellNear result.
+//----------------------------------------------------------------------------
+#define TANYA_DROP_HOLD_MS 120000   // force the drop after 2 min of holding
+
+struct StratSafeDropScan {
+	CELL cell;        // best landing cell (0 = no clear cell found at all)
+	bool found;       // a clear cell exists
+	bool safe;        // best cell clear of every AA reach (pad AND corridor)
+	int  nThreats;    // enemy AA sources considered
+	long bestScore;   // clearance of the best cell (squared cell units)
+};
+
+static StratSafeDropScan StratScanSafeDropCell(CELL center, AircraftClass* a,
+                                               HouseClass* house, CELL corridorStart, int maxRadius)
+{
+	StratSafeDropScan r;
+	r.cell = 0;
+	r.found = false;
+	r.safe = false;
+	r.nThreats = 0;
+	r.bestScore = -0x7fffffffL;
+
+	StratAAThreat threats[STRAT_AA_THREAT_MAX];
+	r.nThreats = StratGatherAAThreats(house, threats, STRAT_AA_THREAT_MAX);
+
+	if (r.nThreats == 0) {
+		// No enemy AA anywhere: keep the classic behaviour exactly.
+		r.cell = StratFindLandingCellNear(center, a, 1);
+		r.found = (r.cell != 0);
+		r.safe = true;
+		r.bestScore = 0;
+		return r;
+	}
+
+	int cx = Cell_X(center);
+	int cy = Cell_Y(center);
+	int sx = Cell_X(corridorStart);
+	int sy = Cell_Y(corridorStart);
+	for (int radius = 1; radius <= maxRadius; radius++) {
+		for (int dy = -radius; dy <= radius; dy++) {
+			for (int dx = -radius; dx <= radius; dx++) {
+				if (dx != -radius && dx != radius && dy != -radius && dy != radius) continue;
+				int x = cx + dx;
+				int y = cy + dy;
+				if (!StratCellInBounds(x, y)) continue;
+				CELL c = XY_Cell(x, y);
+				if (a != NULL && !a->Is_LZ_Clear(::As_Target(c))) continue;
+				// The Chinook must survive the whole run: the pad it lands
+				// on AND the straight corridor it flies from home both have
+				// to stay clear of every AA circle. Worst phase wins.
+				long pad = StratCellClearanceSq(x, y, threats, r.nThreats);
+				long corridor = StratCorridorClearanceSq(sx, sy, x, y, threats, r.nThreats);
+				long score = (pad < corridor) ? pad : corridor;
+				if (!r.found || score > r.bestScore) {
+					r.found = true;
+					r.bestScore = score;
+					r.cell = c;
+				}
+			}
+		}
+	}
+	r.safe = (r.found && r.bestScore >= 0);
+	return r;
+}
+
 static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
 {
 	int id = house->ID;
@@ -4279,13 +4560,93 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 				}
 				continue;
 			}
-			CELL lz = StratFindLandingCellNear(destCell, a);
+			// AIBoost 27.12 (user): the loaded Chinook died to AA seconds
+			// after launch ("Chinook LOST with passenger aboard") because the
+			// LZ was the first clear cell hugging the target building - right
+			// inside the SAM / rocket-soldier belt. Pick the landing cell that
+			// maximises clearance from every enemy AA source, pad AND the
+			// straight corridor flown from home, so the drop happens on the
+			// least defended side. If nothing is clear of AA, HOLD (retreat
+			// any Chinook away from home) instead of feeding it to the guns;
+			// after TANYA_DROP_HOLD_MS of holding, force the least-bad cell
+			// so the cycle can never stall forever.
+			int dHomeNow = 0x7fffffff;
+			if (home != NULL) {
+				dHomeNow = StratCoordGridDist(a->Center_Coord(), Cell_Coord(Coord_Cell(home->Center_Coord())));
+			}
+			CELL corridorStart = (home != NULL) ? Coord_Cell(home->Center_Coord())
+			                                     : Coord_Cell(a->Center_Coord());
+			StratSafeDropScan drop = StratScanSafeDropCell(destCell, a, house, corridorStart, 12);
+
+			bool holdDrop = false;
+			bool forceDrop = false;
+			if (!drop.found) {
+				// No clear cell at all near the target: hold, but after
+				// TANYA_DROP_HOLD_MS force the classic pick (which falls
+				// back to the target cell itself when nothing is clear) so
+				// a fully-blocked area can never stall the cycle forever.
+				if (g_TanyaDropHoldSinceMs[id] == 0) g_TanyaDropHoldSinceMs[id] = now;
+				if ((DWORD)(now - g_TanyaDropHoldSinceMs[id]) < TANYA_DROP_HOLD_MS) {
+					holdDrop = true;
+				} else {
+					forceDrop = true;
+				}
+			} else if (!drop.safe) {
+				if (g_TanyaDropHoldSinceMs[id] == 0) g_TanyaDropHoldSinceMs[id] = now;
+				if ((DWORD)(now - g_TanyaDropHoldSinceMs[id]) < TANYA_DROP_HOLD_MS) {
+					holdDrop = true;
+				} else {
+					forceDrop = true;                // held long enough - take the least-bad cell
+				}
+			}
+			if (holdDrop) {
+				if (home != NULL && dHomeNow > 8) {
+					// Away from the home area (airborne or parked at a stale
+					// LZ): peel off and head home rather than wait inside the
+					// AA belt. Threshold 8 = the park scan's max radius, so a
+					// legitimately parked Chinook near the pad is left alone.
+					// Same minRadius as every other home-landing caller.
+					CELL retreatLz = StratFindLandingCellNear(Coord_Cell(home->Center_Coord()), a, 2);
+					TARGET retreatTgt = ::As_Target(retreatLz);
+					if (a->Mission != MISSION_MOVE || a->NavCom != retreatTgt) {
+						a->Assign_Destination(retreatTgt);
+						a->Assign_Mission(MISSION_MOVE);
+					}
+				}
+				if ((DWORD)(now - g_TanyaDropHoldLogMs[id]) >= 10000u) {
+					g_TanyaDropHoldLogMs[id] = now;
+					StratLogInfo("TanyaDrop: house=%d HOLDING drop - no LZ clear of enemy AA (threats=%d, bestScore=%ld, held=%lds%s)",
+						id, drop.nThreats, drop.bestScore,
+						(long)((now - g_TanyaDropHoldSinceMs[id]) / 1000),
+						drop.found ? "" : ", no clear cell near target");
+				}
+				continue;
+			}
+			if (forceDrop && (DWORD)(now - g_TanyaDropHoldLogMs[id]) >= 10000u) {
+				g_TanyaDropHoldLogMs[id] = now;
+				StratLogInfo("TanyaDrop: house=%d FORCING drop at least-bad LZ after %lds of holding (threats=%d, bestScore=%ld%s)",
+					id, (long)((now - g_TanyaDropHoldSinceMs[id]) / 1000), drop.nThreats, drop.bestScore,
+					drop.found ? "" : ", no clear cell near target");
+			}
+			g_TanyaDropHoldSinceMs[id] = 0;          // lane clear - proceed
+
+			// When forced without any clear cell (fully-blocked target
+			// area), fall back to the classic scan - it returns the target
+			// cell itself when nothing is clear, the pre-AIBoost behaviour
+			// the engine's Mission_Unload reroute copes with.
+			CELL lz = drop.found ? drop.cell : StratFindLandingCellNear(destCell, a, 1);
 			TARGET lzTgt = ::As_Target(lz);
-			int dist = StratCoordGridDist(a->Center_Coord(), Cell_Coord(lz));
-			if (dist > 6) {
-				// For a helicopter Mission_Move is "fly to LZ and land". Assigning
-				// Mission_Unload while still landed at home would unload immediately
-				// at home (Mission_Unload checks Height == 0 && Target_Legal(NavCom)).
+			// Mission_Move on a helicopter means "fly there and land";
+			// Mission_Unload unloads wherever the Chinook currently sits when
+			// Height == 0 - so only a Chinook that already stands on (or next
+			// to) its LZ unloads here. Everything else - still on its home
+			// field, parked off the pad, or sitting at a stale LZ - flies to
+			// the LZ first (Mission_Move) and unloads on a later pass once it
+			// is on the ground at the LZ. An airborne Chinook gets
+			// Mission_Unload: it runs the whole take-off / fly / land / unload
+			// sequence in one go.
+			int distLz = StratCoordGridDist(a->Center_Coord(), Cell_Coord(lz));
+			if (a->Height == 0 && distLz > 2) {
 				if (a->Mission != MISSION_MOVE || a->NavCom != lzTgt) {
 					a->Assign_Destination(lzTgt);
 					a->Assign_Mission(MISSION_MOVE);
