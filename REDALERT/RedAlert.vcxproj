@@ -240,6 +240,7 @@
     <ClCompile Include="LZWSTRAW.CPP" />
     <ClCompile Include="AIBOOST_LOG.CPP" />
     <ClCompile Include="AIBOOST_CRASH.CPP" />
+    <ClCompile Include="AIBOOST_RATEGUARD.CPP" />
     <ClCompile Include="MAP.CPP" />
     <ClCompile Include="MAPEDDLG.CPP" />
     <ClCompile Include="MAPEDIT.CPP" />
@@ -513,6 +514,7 @@
     <ClInclude Include="LINT.H" />
     <ClInclude Include="AIBOOST_LOG.H" />
     <ClInclude Include="AIBOOST_CRASH.H" />
+    <ClInclude Include="AIBOOST_RATEGUARD.H" />
     <ClInclude Include="LLMStrategy.h" />
     <ClInclude Include="LLMStrategist.h" />
     <ClInclude Include="LIST.H" />

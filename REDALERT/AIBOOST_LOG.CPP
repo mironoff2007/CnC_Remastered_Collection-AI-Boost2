@@ -8,6 +8,7 @@
 
 #include "AIBOOST_LOG.H"
 #include "AIBOOST_CRASH.H"
+#include "AIBOOST_RATEGUARD.H"
 #include <cstdarg>
 #include <cstring>
 #include <shlobj.h>
@@ -399,6 +400,10 @@ void AILoggerClass::SetExceptionFilter(void) {
     // aiboost-crash.log. Without it a crash leaves no usable trace: the game's
     // own crash log only records the EIP.
     AIBoostCrash_Install(logPath_);
+
+    // Guard the engine's pacing service rate against 0 (INT_DIVIDE_BY_ZERO at
+    // InstanceServerG+0x1C6A4A right after INSTANCE START).
+    AIBoostRateGuard_Install();
 }
 
 void AILoggerClass::GetLogDirectory(char* buffer, size_t capacity) const {
