@@ -107,6 +107,12 @@ static DWORD			g_TanyaDropNoDestLogMs[HOUSE_COUNT] = {0};
 // g_TanyaDropHoldLogMs: throttle for the "holding drop - no LZ clear of AA" log.
 static DWORD			g_TanyaDropHoldSinceMs[HOUSE_COUNT] = {0};
 static DWORD			g_TanyaDropHoldLogMs[HOUSE_COUNT] = {0};
+// g_AirStrikeHoldSinceMs / g_AirStrikeHoldLogMs: AA-aware launch gate for
+// MIG strike waves (StratStrikeCorridorGate) - while the straight
+// airbase->target corridor crosses enemy AA the launch is held (and logged),
+// then forced after AIR_STRIKE_AA_HOLD_MS so the air wing never stalls.
+static DWORD			g_AirStrikeHoldSinceMs[HOUSE_COUNT] = {0};
+static DWORD			g_AirStrikeHoldLogMs[HOUSE_COUNT] = {0};
 
 // Amphibious landing operation (per house; island maps - SPEC
 // 2026-12-26-water-transport-landing). When the two bases are water-separated
@@ -2418,6 +2424,8 @@ void LLMStrategist_NewMatch(void)
 		g_TanyaDropNoDestLogMs[i] = 0;
 		g_TanyaDropHoldSinceMs[i] = 0;
 		g_TanyaDropHoldLogMs[i] = 0;
+		g_AirStrikeHoldSinceMs[i] = 0;
+		g_AirStrikeHoldLogMs[i] = 0;
 		g_ChronoTrapWaitActive[i] = false;
 		g_ChronoTrapWaitUntilMs[i] = 0;
 		g_AirWave[i].active = false;
@@ -3206,6 +3214,249 @@ static inline bool StratPlaneCanJoinWave(AircraftClass* a)
 	return true;
 }
 
+//----------------------------------------------------------------------------
+// AA-threat awareness for helicopter operations (AIBoost 27.12, user request:
+// "сделай высадку тани с чинука и атаку вертолетами не прямыми, если есть пво,
+//  ракетчики ... чтобы облетал, заходил с другой стороны").
+//
+// The engine only lets bullets flagged IsAntiAircraft (BulletTypeClass,
+// TYPE.H) hit an aircraft with Height > 0 (TechnoClass::Can_fire, TECHNO.CPP),
+// so the threat set is exactly "every enemy object whose primary or secondary
+// weapon fires an AA bullet": SAM sites, AA guns, rocket soldiers (RedEye +
+// Dragon), Stingers, ... Vessel-class hulls carry no AA weapons in RA and are
+// not scanned.
+//----------------------------------------------------------------------------
+
+// One enemy anti-air source: its cell plus its reach, squared in cell units
+// (1 cell = 256 leptons, CELL_LEPTON_W).
+struct StratAAThreat {
+	int x, y;
+	long rangeSq;
+};
+
+#define STRAT_AA_THREAT_MAX 64
+
+static int StratWeaponAARangeLeptons(WeaponTypeClass const* w)
+{
+	if (w == NULL || w->Bullet == NULL) return 0;
+	return (w->Bullet->IsAntiAircraft) ? (int)w->Range : 0;
+}
+
+// Longest AA reach of a techno object across both weapon slots (leptons;
+// 0 = it cannot shoot aircraft at all).
+static int StratObjectAARangeLeptons(TechnoClass* t)
+{
+	if (t == NULL) return 0;
+	TechnoTypeClass* tt = t->Techno_Type_Class();
+	if (tt == NULL) return 0;
+	int r = StratWeaponAARangeLeptons(tt->PrimaryWeapon);
+	int s = StratWeaponAARangeLeptons(tt->SecondaryWeapon);
+	return (s > r) ? s : r;
+}
+
+// Collect every anti-air source hostile to `self` (any house that is neither
+// self nor an ally), map-wide, capped at maxOut. Weapon reach is rounded UP
+// to whole cells so the scored danger zone is slightly generous - better a
+// heli standing off one cell too far than one clipping a SAM's max range.
+static int StratGatherAAThreats(HouseClass* self, StratAAThreat* out, int maxOut)
+{
+	int n = 0;
+
+	for (int i = 0; i < Buildings.Count(); i++) {
+		BuildingClass* b = Buildings.Ptr(i);
+		if (!StratObjectAlive(b)) continue;
+		HouseClass* bh = StratHouseOf(b);
+		if (bh == NULL || bh == self || self->Is_Ally(bh)) continue;
+		int rng = StratObjectAARangeLeptons(b);
+		if (rng <= 0 || n >= maxOut) continue;
+		CELL bc = Coord_Cell(b->Center_Coord());
+		int rc = (rng + 255) >> 8;
+		out[n].x = Cell_X(bc);
+		out[n].y = Cell_Y(bc);
+		out[n].rangeSq = (long)rc * rc;
+		n++;
+	}
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u)) continue;
+		HouseClass* uh = StratHouseOf(u);
+		if (uh == NULL || uh == self || self->Is_Ally(uh)) continue;
+		int rng = StratObjectAARangeLeptons(u);
+		if (rng <= 0 || n >= maxOut) continue;
+		CELL uc = Coord_Cell(u->Center_Coord());
+		int rc = (rng + 255) >> 8;
+		out[n].x = Cell_X(uc);
+		out[n].y = Cell_Y(uc);
+		out[n].rangeSq = (long)rc * rc;
+		n++;
+	}
+	for (int i = 0; i < Infantry.Count(); i++) {
+		InfantryClass* inf = Infantry.Ptr(i);
+		if (!StratObjectAlive(inf)) continue;
+		HouseClass* ih = StratHouseOf(inf);
+		if (ih == NULL || ih == self || self->Is_Ally(ih)) continue;
+		int rng = StratObjectAARangeLeptons(inf);
+		if (rng <= 0 || n >= maxOut) continue;
+		CELL ic = Coord_Cell(inf->Center_Coord());
+		int rc = (rng + 255) >> 8;
+		out[n].x = Cell_X(ic);
+		out[n].y = Cell_Y(ic);
+		out[n].rangeSq = (long)rc * rc;
+		n++;
+	}
+	return n;
+}
+
+// Squared clearance (cell units) of a cell from the worst AA circle:
+// min over threats of (distance^2 - rangeSq). >= 0 means the cell sits
+// outside every enemy AA reach.
+static long StratCellClearanceSq(int cx, int cy, StratAAThreat const* threats, int nThreats)
+{
+	long worst = 0x7fffffffL;
+	for (int t = 0; t < nThreats; t++) {
+		int dx = cx - threats[t].x;
+		int dy = cy - threats[t].y;
+		long dSq = (long)dx * dx + (long)dy * dy - threats[t].rangeSq;
+		if (dSq < worst) worst = dSq;
+	}
+	return worst;
+}
+
+// Same clearance for the straight corridor from (ax,ay) to (bx,by). Aircraft
+// flight is a straight line (Process_Fly_To has no waypoint routing), so the
+// corridor a helicopter flies is as much a threat exposure as the spot it
+// parks at. Sampled once per cell along the segment - coarse but integer-only
+// and stable across order cycles.
+static long StratCorridorClearanceSq(int ax, int ay, int bx, int by,
+                                     StratAAThreat const* threats, int nThreats)
+{
+	int dx = bx - ax; if (dx < 0) dx = -dx;
+	int dy = by - ay; if (dy < 0) dy = -dy;
+	int steps = (dx > dy) ? dx : dy;
+	if (steps < 1) steps = 1;
+	long worst = 0x7fffffffL;
+	for (int i = 0; i <= steps; i++) {
+		int px = ax + ((bx - ax) * i) / steps;
+		int py = ay + ((by - ay) * i) / steps;
+		long c = StratCellClearanceSq(px, py, threats, nThreats);
+		if (c < worst) worst = c;
+	}
+	return worst;
+}
+
+//----------------------------------------------------------------------------
+// AA-aware strike routing for fixed-wing waves (AIBoost 27.12, user:
+// "Для мигов тоже надо обход пво"). Fixed-wing flight has no waypoint
+// routing - Mission_Hunt flies the straight airbase->target line - so the
+// detour is made at ORDER time instead:
+//   1. StratFindSafestTargetBuilding picks, among enemy structures of the
+//      same doctrine priority, the one whose straight corridor from the
+//      house airbase stays clear of every enemy AA circle (the "other
+//      side" of the base).
+//   2. StratStrikeCorridorGate holds a MIG wave launch while that corridor
+//      crosses an AA circle, forcing it after AIR_STRIKE_AA_HOLD_MS so the
+//      air wing can never stall. Helicopter waves (Longbow/Hind) are NOT
+//      gated: they already route around AA via LLMStrategist_GoodFireLocation.
+//----------------------------------------------------------------------------
+#define AIR_STRIKE_AA_HOLD_MS 90000   // force a held MIG launch after 90 s
+
+// Cell of the house's airbase (MiG/Yak strip or heli pad - AIRCRAFT.CPP:4160
+// docks fixed-wing on STRUCT_AIRSTRIP, helis on STRUCT_HELIPAD). Returns 0
+// when the house has none; callers then fail open to stock behaviour.
+static CELL StratFindAirbaseCell(HouseClass* house)
+{
+	if (house == NULL) return 0;
+	for (int i = 0; i < Buildings.Count(); i++) {
+		BuildingClass* b = Buildings.Ptr(i);
+		if (!StratObjectAlive(b) || StratHouseOf(b) != house) continue;
+		StructType t = b->Class->Type;
+		if (t == STRUCT_AIRSTRIP || t == STRUCT_HELIPAD) {
+			return Coord_Cell(b->Center_Coord());
+		}
+	}
+	return 0;
+}
+
+// Doctrine priority of an enemy structure for an air_target_type, mirroring
+// StratFindTargetBuilding's fall-through chain (lower = preferred). Within
+// one priority the safest-corridor instance wins; across priorities the
+// chain order is kept exactly as the stock pick would order it.
+static int StratAirTargetRank(StructType t, const std::string& airTargetType)
+{
+	if (airTargetType == "SILOS_REF") {
+		if (t == STRUCT_REFINERY) return 0;
+		if (t == STRUCT_STORAGE)  return 1;
+		if (t == STRUCT_MSLO)     return 2;
+	} else if (airTargetType == "POWER") {
+		if (t == STRUCT_POWER)          return 0;
+		if (t == STRUCT_ADVANCED_POWER) return 1;
+	} else if (airTargetType == "CONYARD") {
+		if (t == STRUCT_CONST) return 0;
+	}
+	// StratFindTargetBuilding's trailing fallback chain (any air_target_type).
+	if (t == STRUCT_CONST) return 50;
+	if (t == STRUCT_WEAP)  return 51;
+	return 52;   // any building (StratFindAnyBuilding)
+}
+
+// Among all enemy structures matching the doctrine chain, the one whose
+// straight corridor from (sx,sy) stays farthest clear of enemy AA. Returns
+// NULL when the house owns no structure of that chain (caller falls back).
+static BuildingClass* StratFindSafestTargetBuilding(HouseClass* owner,
+	const std::string& airTargetType, int sx, int sy,
+	StratAAThreat const* threats, int nThreats)
+{
+	BuildingClass* best = NULL;
+	int bestRank = 99;
+	long bestClear = -0x7fffffffL;
+	for (int i = 0; i < Buildings.Count(); i++) {
+		BuildingClass* b = Buildings.Ptr(i);
+		if (!StratObjectAlive(b) || StratHouseOf(b) != owner) continue;
+		int rank = StratAirTargetRank(b->Class->Type, airTargetType);
+		if (rank > bestRank) continue;              // worse doctrine group
+		CELL bc = Coord_Cell(b->Center_Coord());
+		long clear = StratCorridorClearanceSq(sx, sy, Cell_X(bc), Cell_Y(bc), threats, nThreats);
+		if (rank < bestRank || clear > bestClear) {
+			bestRank = rank;
+			bestClear = clear;
+			best = b;
+		}
+	}
+	return best;
+}
+
+// AA-aware launch gate (see banner above). Returns true when the wave may
+// be ordered now; false means HOLD (self-logging, 10 s throttle). Only MIG
+// waves are gated - heli waves already dodge AA at the firing-spot level.
+static bool StratStrikeCorridorGate(AircraftType waveType, int hid, CELL baseCell,
+	StratAAThreat const* threats, int nThreats, TARGET tgt, DWORD nowMs)
+{
+	if (waveType != AIRCRAFT_MIG) return true;        // helis: fire-spot hook handles it
+	if (baseCell == 0 || nThreats == 0) return true;  // nothing to avoid -> stock
+	CELL tcell = Coord_Cell(::As_Coord(tgt));
+	long corridor = StratCorridorClearanceSq(Cell_X(baseCell), Cell_Y(baseCell),
+		Cell_X(tcell), Cell_Y(tcell), threats, nThreats);
+	if (corridor >= 0) {
+		g_AirStrikeHoldSinceMs[hid] = 0;
+		return true;
+	}
+	if (g_AirStrikeHoldSinceMs[hid] == 0) g_AirStrikeHoldSinceMs[hid] = nowMs;
+	DWORD heldMs = (DWORD)(nowMs - g_AirStrikeHoldSinceMs[hid]);
+	bool force = (heldMs >= AIR_STRIKE_AA_HOLD_MS);
+	if ((DWORD)(nowMs - g_AirStrikeHoldLogMs[hid]) >= 10000u) {
+		g_AirStrikeHoldLogMs[hid] = nowMs;
+		if (force) {
+			StratLogInfo("AirStrike house=%d: FORCING MIG wave through hot corridor (clearance=%ld, threats=%d, held=%lds)",
+				hid, corridor, nThreats, (long)(heldMs / 1000));
+		} else {
+			StratLogInfo("AirStrike house=%d: HOLDING MIG wave - corridor base->target=%d crosses enemy AA (clearance=%ld, threats=%d, held=%lds)",
+				hid, (int)tgt, corridor, nThreats, (long)(heldMs / 1000));
+		}
+	}
+	if (force) g_AirStrikeHoldSinceMs[hid] = 0;   // forced through; timer restarts if hot again
+	return force;
+}
+
 static void StratOrderWavePlanes(HouseClass* house, AircraftType waveType, TARGET tgt)
 {
 	for (int i = 0; i < Aircraft.Count(); i++) {
@@ -3226,6 +3477,13 @@ static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const Stra
 	int hid = house->ID;
 	if (hid < 0 || hid >= (int)HOUSE_COUNT) return;
 
+	// AIBoost 27.12: AA-threat census for this sortie, shared by the
+	// safest-target pick below and the MIG launch gate
+	// (StratStrikeCorridorGate).
+	CELL baseCell = StratFindAirbaseCell(house);
+	StratAAThreat threats[STRAT_AA_THREAT_MAX];
+	int nThreats = StratGatherAAThreats(house, threats, STRAT_AA_THREAT_MAX);
+
 	// Resolve ONE live target for the whole sortie. Without a live target no
 	// orders are issued (never send planes at TARGET_NONE).
 	BuildingClass* tb = NULL;
@@ -3235,6 +3493,15 @@ static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const Stra
 		if (tu == NULL) tb = StratFindTargetBuilding(enemy, "CONYARD");
 	} else {
 		tb = StratFindTargetBuilding(enemy, d.air_target_type);
+	}
+	// AIBoost 27.12: among enemy structures of the same doctrine priority,
+	// strike the one whose straight airbase->target corridor stays clear of
+	// every AA circle - fixed-wing flight cannot detour mid-air, so the
+	// "other side" of the base is chosen at target-pick time.
+	if (tb != NULL && nThreats > 0 && baseCell != 0) {
+		BuildingClass* sb = StratFindSafestTargetBuilding(enemy, d.air_target_type,
+			Cell_X(baseCell), Cell_Y(baseCell), threats, nThreats);
+		if (sb != NULL) tb = sb;
 	}
 	TARGET tgt = (tb != NULL) ? tb->As_Target() : ((tu != NULL) ? tu->As_Target() : TARGET_NONE);
 	if (tgt == TARGET_NONE || !Target_Legal(tgt)) {
@@ -3268,6 +3535,11 @@ static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const Stra
 			wave.type = AIRCRAFT_NONE;
 			wave.target = TARGET_NONE;
 		} else {
+			// Hot corridor: in-flight planes keep flying (no recall), but
+			// freshly-ready ones are NOT ordered onto a sortie over enemy AA.
+			if (!StratStrikeCorridorGate(wave.type, hid, baseCell, threats, nThreats, tgt, nowMs)) {
+				return;
+			}
 			StratOrderWavePlanes(house, wave.type, tgt);
 			if (logWave) {
 				last_wave_log = nowMs;
@@ -3308,6 +3580,14 @@ static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const Stra
 			StratLogInfo("AirStrike hold house=%d: no homogeneous wave ready (mig=%d longbow=%d hind=%d, need %d)",
 				(int)house->ID, migReady, lbReady, hindReady, required);
 		}
+		return;
+	}
+
+	// Hot corridor: hold the launch (self-logging) until the enemy AA is gone
+	// or the hold timeout forces it through - MiGs never fly the straight
+	// suicide line over SAM sites and rocket soldiers while a clean target
+	// side or a gap exists.
+	if (!StratStrikeCorridorGate(waveType, hid, baseCell, threats, nThreats, tgt, nowMs)) {
 		return;
 	}
 
@@ -4214,136 +4494,6 @@ static CELL StratFindLandingCellNear(CELL center, AircraftClass* a, int minRadiu
 		}
 	}
 	return center;
-}
-
-//----------------------------------------------------------------------------
-// AA-threat awareness for helicopter operations (AIBoost 27.12, user request:
-// "сделай высадку тани с чинука и атаку вертолетами не прямыми, если есть пво,
-//  ракетчики ... чтобы облетал, заходил с другой стороны").
-//
-// The engine only lets bullets flagged IsAntiAircraft (BulletTypeClass,
-// TYPE.H) hit an aircraft with Height > 0 (TechnoClass::Can_fire, TECHNO.CPP),
-// so the threat set is exactly "every enemy object whose primary or secondary
-// weapon fires an AA bullet": SAM sites, AA guns, rocket soldiers (RedEye +
-// Dragon), Stingers, ... Vessel-class hulls carry no AA weapons in RA and are
-// not scanned.
-//----------------------------------------------------------------------------
-
-// One enemy anti-air source: its cell plus its reach, squared in cell units
-// (1 cell = 256 leptons, CELL_LEPTON_W).
-struct StratAAThreat {
-	int x, y;
-	long rangeSq;
-};
-
-#define STRAT_AA_THREAT_MAX 64
-
-static int StratWeaponAARangeLeptons(WeaponTypeClass const* w)
-{
-	if (w == NULL || w->Bullet == NULL) return 0;
-	return (w->Bullet->IsAntiAircraft) ? (int)w->Range : 0;
-}
-
-// Longest AA reach of a techno object across both weapon slots (leptons;
-// 0 = it cannot shoot aircraft at all).
-static int StratObjectAARangeLeptons(TechnoClass* t)
-{
-	if (t == NULL) return 0;
-	TechnoTypeClass* tt = t->Techno_Type_Class();
-	if (tt == NULL) return 0;
-	int r = StratWeaponAARangeLeptons(tt->PrimaryWeapon);
-	int s = StratWeaponAARangeLeptons(tt->SecondaryWeapon);
-	return (s > r) ? s : r;
-}
-
-// Collect every anti-air source hostile to `self` (any house that is neither
-// self nor an ally), map-wide, capped at maxOut. Weapon reach is rounded UP
-// to whole cells so the scored danger zone is slightly generous - better a
-// heli standing off one cell too far than one clipping a SAM's max range.
-static int StratGatherAAThreats(HouseClass* self, StratAAThreat* out, int maxOut)
-{
-	int n = 0;
-
-	for (int i = 0; i < Buildings.Count(); i++) {
-		BuildingClass* b = Buildings.Ptr(i);
-		if (!StratObjectAlive(b)) continue;
-		HouseClass* bh = StratHouseOf(b);
-		if (bh == NULL || bh == self || self->Is_Ally(bh)) continue;
-		int rng = StratObjectAARangeLeptons(b);
-		if (rng <= 0 || n >= maxOut) continue;
-		CELL bc = Coord_Cell(b->Center_Coord());
-		int rc = (rng + 255) >> 8;
-		out[n].x = Cell_X(bc);
-		out[n].y = Cell_Y(bc);
-		out[n].rangeSq = (long)rc * rc;
-		n++;
-	}
-	for (int i = 0; i < Units.Count(); i++) {
-		UnitClass* u = Units.Ptr(i);
-		if (!StratObjectAlive(u)) continue;
-		HouseClass* uh = StratHouseOf(u);
-		if (uh == NULL || uh == self || self->Is_Ally(uh)) continue;
-		int rng = StratObjectAARangeLeptons(u);
-		if (rng <= 0 || n >= maxOut) continue;
-		CELL uc = Coord_Cell(u->Center_Coord());
-		int rc = (rng + 255) >> 8;
-		out[n].x = Cell_X(uc);
-		out[n].y = Cell_Y(uc);
-		out[n].rangeSq = (long)rc * rc;
-		n++;
-	}
-	for (int i = 0; i < Infantry.Count(); i++) {
-		InfantryClass* inf = Infantry.Ptr(i);
-		if (!StratObjectAlive(inf)) continue;
-		HouseClass* ih = StratHouseOf(inf);
-		if (ih == NULL || ih == self || self->Is_Ally(ih)) continue;
-		int rng = StratObjectAARangeLeptons(inf);
-		if (rng <= 0 || n >= maxOut) continue;
-		CELL ic = Coord_Cell(inf->Center_Coord());
-		int rc = (rng + 255) >> 8;
-		out[n].x = Cell_X(ic);
-		out[n].y = Cell_Y(ic);
-		out[n].rangeSq = (long)rc * rc;
-		n++;
-	}
-	return n;
-}
-
-// Squared clearance (cell units) of a cell from the worst AA circle:
-// min over threats of (distance^2 - rangeSq). >= 0 means the cell sits
-// outside every enemy AA reach.
-static long StratCellClearanceSq(int cx, int cy, StratAAThreat const* threats, int nThreats)
-{
-	long worst = 0x7fffffffL;
-	for (int t = 0; t < nThreats; t++) {
-		int dx = cx - threats[t].x;
-		int dy = cy - threats[t].y;
-		long dSq = (long)dx * dx + (long)dy * dy - threats[t].rangeSq;
-		if (dSq < worst) worst = dSq;
-	}
-	return worst;
-}
-
-// Same clearance for the straight corridor from (ax,ay) to (bx,by). Aircraft
-// flight is a straight line (Process_Fly_To has no waypoint routing), so the
-// corridor a helicopter flies is as much a threat exposure as the spot it
-// parks at. Sampled once per cell along the segment - coarse but integer-only
-// and stable across order cycles.
-static long StratCorridorClearanceSq(int ax, int ay, int bx, int by,
-                                     StratAAThreat const* threats, int nThreats)
-{
-	int dx = bx - ax; if (dx < 0) dx = -dx;
-	int dy = by - ay; if (dy < 0) dy = -dy;
-	int steps = (dx > dy) ? dx : dy;
-	if (steps < 1) steps = 1;
-	long worst = 0x7fffffffL;
-	for (int i = 0; i <= steps; i++) {
-		int px = ax + ((bx - ax) * i) / steps;
-		int py = ay + ((by - ay) * i) / steps;
-		long c = StratCellClearanceSq(px, py, threats, nThreats);
-		if (c < worst) worst = c;
-	}
-	return worst;
 }
 
 //----------------------------------------------------------------------------
