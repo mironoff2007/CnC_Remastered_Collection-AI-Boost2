@@ -178,6 +178,17 @@ static StratAmphibOpState g_AmphibOp[HOUSE_COUNT];
 static bool				g_ChronoTrapWaitActive[HOUSE_COUNT] = {false};
 static DWORD			g_ChronoTrapWaitUntilMs[HOUSE_COUNT] = {0};
 
+// AIBoost 27.12: AA detour for MIG strike waves (user: "I place AA below the base
+// and wait for a flank or rear approach - the AI instead flies straight in from the south").
+// Straight-line flight cannot bend around a SAM belt, so a wave whose direct
+// airbase->target corridor is hot flies a two-leg detour instead: base ->
+// stageCell (flank of the target, outside every AA reach) -> target. While
+// the planes are on leg 1 the wave is phase==STRAT_WAVE_STAGING;
+// StratStageSwitchTick flips each plane to MISSION_ATTACK once it is near
+// stageCell, so the target is approached from the least defended side.
+#define STRAT_WAVE_DIRECT  0
+#define STRAT_WAVE_STAGING 1
+
 // Persistent per-house strike wave: once launched, every armed plane of the
 // chosen type is re-tasked onto the SAME target every AI order tick until the
 // target dies or the pack is out of ammo. Keeping this state avoids the old
@@ -186,7 +197,11 @@ struct StratAirWaveState {
 	AircraftType type;
 	TARGET target;
 	bool active;
-	StratAirWaveState() : type(AIRCRAFT_NONE), target(TARGET_NONE), active(false) {}
+	int phase;          // STRAT_WAVE_DIRECT / STRAT_WAVE_STAGING
+	CELL stageCell;     // detour cell (valid while phase == STRAT_WAVE_STAGING)
+	DWORD launchMs;     // wave order time (staging timeout safety net)
+	StratAirWaveState() : type(AIRCRAFT_NONE), target(TARGET_NONE), active(false),
+		phase(STRAT_WAVE_DIRECT), stageCell(0), launchMs(0) {}
 };
 static StratAirWaveState g_AirWave[HOUSE_COUNT];
 
@@ -2434,6 +2449,8 @@ void LLMStrategist_NewMatch(void)
 		g_AirWave[i].active = false;
 		g_AirWave[i].type = AIRCRAFT_NONE;
 		g_AirWave[i].target = TARGET_NONE;
+		g_AirWave[i].phase = STRAT_WAVE_DIRECT;
+		g_AirWave[i].stageCell = 0;
 		g_AmphibOp[i] = StratAmphibOpState();
 	}
 	{
@@ -3219,8 +3236,8 @@ static inline bool StratPlaneCanJoinWave(AircraftClass* a)
 
 //----------------------------------------------------------------------------
 // AA-threat awareness for helicopter operations (AIBoost 27.12, user request:
-// "сделай высадку тани с чинука и атаку вертолетами не прямыми, если есть пво,
-//  ракетчики ... чтобы облетал, заходил с другой стороны").
+// "I place AA below the base and wait for a left/right or rear approach -
+// instead the AI flies straight in from the south edge of the map").
 //
 // The engine only lets bullets flagged IsAntiAircraft (BulletTypeClass,
 // TYPE.H) hit an aircraft with Height > 0 (TechnoClass::Can_fire, TECHNO.CPP),
@@ -3231,10 +3248,12 @@ static inline bool StratPlaneCanJoinWave(AircraftClass* a)
 //----------------------------------------------------------------------------
 
 // One enemy anti-air source: its cell plus its reach, squared in cell units
-// (1 cell = 256 leptons, CELL_LEPTON_W).
+// (1 cell = 256 leptons, CELL_LEPTON_W). rangeCells is the same reach in
+// whole cells (rounded up) - used to size the detour ring around a target.
 struct StratAAThreat {
 	int x, y;
 	long rangeSq;
+	int rangeCells;
 };
 
 #define STRAT_AA_THREAT_MAX 64
@@ -3277,6 +3296,7 @@ static int StratGatherAAThreats(HouseClass* self, StratAAThreat* out, int maxOut
 		out[n].x = Cell_X(bc);
 		out[n].y = Cell_Y(bc);
 		out[n].rangeSq = (long)rc * rc;
+		out[n].rangeCells = rc;
 		n++;
 	}
 	for (int i = 0; i < Units.Count(); i++) {
@@ -3291,6 +3311,7 @@ static int StratGatherAAThreats(HouseClass* self, StratAAThreat* out, int maxOut
 		out[n].x = Cell_X(uc);
 		out[n].y = Cell_Y(uc);
 		out[n].rangeSq = (long)rc * rc;
+		out[n].rangeCells = rc;
 		n++;
 	}
 	for (int i = 0; i < Infantry.Count(); i++) {
@@ -3305,6 +3326,7 @@ static int StratGatherAAThreats(HouseClass* self, StratAAThreat* out, int maxOut
 		out[n].x = Cell_X(ic);
 		out[n].y = Cell_Y(ic);
 		out[n].rangeSq = (long)rc * rc;
+		out[n].rangeCells = rc;
 		n++;
 	}
 	return n;
@@ -3460,6 +3482,210 @@ static bool StratStrikeCorridorGate(AircraftType waveType, int hid, CELL baseCel
 	return force;
 }
 
+//----------------------------------------------------------------------------
+// MIG detour execution (AIBoost 27.12). The helpers below turn the "hot
+// corridor" hold into an actual bypass flight: pick a staging cell on a flank
+// of the target, fly the wave there on MISSION_MOVE, and flip each plane to
+// MISSION_ATTACK near the cell so the target is hit from the least defended
+// side. See StratLaunchWave for the decision logic.
+//----------------------------------------------------------------------------
+static void StratOrderWavePlanes(HouseClass* house, AircraftType waveType, TARGET tgt);
+
+#define STRAT_STAGE_SWITCH_LEPTONS 0x0A00   // 10 cells: flip to the attack run here
+#define STRAT_STAGE_TIMEOUT_MS     120000   // safety net: force the run after 2 min
+
+// Pick the best detour cell around the target: 16 evenly spaced headings at
+// radius D = (worst enemy AA reach + 3 cells, min 6), scored by the worst
+// corridor clearance of the two legs (base->S and S->target). *outScore may
+// be negative (best available detour still hot) - the caller decides.
+// Returns false when no candidate fits on the map at all.
+static bool StratFindStageCell(CELL base, CELL target,
+	StratAAThreat const* threats, int nThreats, CELL* out, long* outScore)
+{
+	int maxR = 0;
+	for (int t = 0; t < nThreats; t++) {
+		if (threats[t].rangeCells > maxR) maxR = threats[t].rangeCells;
+	}
+	int D = maxR + 3;
+	if (D < 6) D = 6;                 // never hug the target itself
+
+	// cos/sin of 16 evenly spaced headings, scaled by 1000 (integer only).
+	static const int kCos[16] = { 1000,  924,  707,  383,     0, -383, -707, -924,
+	                             -1000, -924, -707, -383,     0,  383,  707,  924 };
+	static const int kSin[16] = {    0,  383,  707,  924,  1000,  924,  707,  383,
+	                                 0, -383, -707, -924, -1000, -924, -707, -383 };
+
+	int bx = Cell_X(base);   int by = Cell_Y(base);
+	int tx = Cell_X(target); int ty = Cell_Y(target);
+	bool found = false;
+	long best = -0x7fffffffL;
+	CELL bestCell = 0;
+	for (int k = 0; k < 16; k++) {
+		int sx = tx + (D * kCos[k]) / 1000;
+		int sy = ty + (D * kSin[k]) / 1000;
+		if (!StratCellInBounds(sx, sy)) continue;
+		CELL s = XY_Cell(sx, sy);
+		long c1 = StratCorridorClearanceSq(bx, by, sx, sy, threats, nThreats);
+		long c2 = StratCorridorClearanceSq(sx, sy, tx, ty, threats, nThreats);
+		long score = (c1 < c2) ? c1 : c2;
+		if (!found || score > best) {
+			found = true;
+			best = score;
+			bestCell = s;
+		}
+	}
+	*out = bestCell;
+	*outScore = best;
+	return found;
+}
+
+// Order the wave's planes onto detour leg 1: fly to the staging cell.
+// MISSION_MOVE means "take off, fly, and land on arrival" - but the planes
+// are flipped to MISSION_ATTACK near the cell by StratStageSwitchTick, so
+// they never sit down in enemy airspace. Planes already on leg 1 or already
+// flipped onto the attack run are left alone; freshly-ready ones join the
+// formation.
+static void StratOrderStagePlanes(HouseClass* house, AircraftType waveType,
+	CELL stageCell, TARGET waveTarget)
+{
+	TARGET st = ::As_Target(stageCell);
+	for (int i = 0; i < Aircraft.Count(); i++) {
+		AircraftClass* a = Aircraft.Ptr(i);
+		if (!StratObjectAlive(a) || StratHouseOf(a) != house) continue;
+		if (a->Class->Type != waveType) continue;
+		if (!StratPlaneCanJoinWave(a)) continue;
+		if (a->Mission == MISSION_MOVE && a->NavCom == st) continue;
+		if (a->Mission == MISSION_ATTACK && a->TarCom == waveTarget) continue;
+		if (a->Team) a->Team->Remove(a);
+		a->Assign_Target(TARGET_NONE);
+		a->Assign_Destination(st);
+		a->Assign_Mission(MISSION_MOVE);
+	}
+}
+
+// Send staged planes home: their detour target died or changed while they
+// were on leg 1. Without this they would sit down next to the old target in
+// enemy airspace.
+static void StratRecallStagedPlanes(HouseClass* house, StratAirWaveState const& wave)
+{
+	if (wave.phase != STRAT_WAVE_STAGING || wave.type == AIRCRAFT_NONE) return;
+	CELL base = StratFindAirbaseCell(house);
+	if (base == 0) return;
+	TARGET st = ::As_Target(wave.stageCell);
+	TARGET bt = ::As_Target(base);
+	for (int i = 0; i < Aircraft.Count(); i++) {
+		AircraftClass* a = Aircraft.Ptr(i);
+		if (!StratObjectAlive(a) || StratHouseOf(a) != house) continue;
+		if (a->Class->Type != wave.type) continue;
+		if (a->Mission != MISSION_MOVE || a->NavCom != st) continue;
+		if (a->Team) a->Team->Remove(a);
+		a->Assign_Target(TARGET_NONE);
+		a->Assign_Destination(bt);
+		a->Assign_Mission(MISSION_MOVE);
+	}
+}
+
+// Per-frame hook (LLMStrategist_HouseTick): flip staged planes to the attack
+// run once they are close to the staging cell - the bend is complete and the
+// straight run from here approaches the target from the least defended side.
+// The 10-cell radius is well above the ~7 cells a plane covers per 90-frame
+// order cycle, so a plane can never sneak past the staging cell and sit down
+// in enemy airspace between two order passes. STRAT_STAGE_TIMEOUT_MS is the
+// safety net for a plane that somehow never gets close.
+static void StratStageSwitchTick(HouseClass* house)
+{
+	if (house == NULL || house->IsHuman) return;
+	int id = house->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return;
+	StratAirWaveState& wave = g_AirWave[id];
+	if (!wave.active || wave.phase != STRAT_WAVE_STAGING) return;
+	if (wave.type == AIRCRAFT_NONE || wave.target == TARGET_NONE) return;
+
+	DWORD now = GetTickCount();
+	bool timeout = ((DWORD)(now - wave.launchMs) >= STRAT_STAGE_TIMEOUT_MS);
+	TARGET st = ::As_Target(wave.stageCell);
+	int remaining = 0;
+	for (int i = 0; i < Aircraft.Count(); i++) {
+		AircraftClass* a = Aircraft.Ptr(i);
+		if (!StratObjectAlive(a) || StratHouseOf(a) != house) continue;
+		if (a->Class->Type != wave.type) continue;
+		if (a->Mission != MISSION_MOVE || a->NavCom != st) continue;
+		remaining++;
+		if (!timeout && a->Distance(st) > STRAT_STAGE_SWITCH_LEPTONS) continue;
+		if (a->Team) a->Team->Remove(a);
+		a->Assign_Target(wave.target);
+		a->Assign_Mission(MISSION_ATTACK);
+		remaining--;
+	}
+	if (remaining == 0) {
+		// Every plane is on the attack run (or gone) - the detour leg is over.
+		wave.phase = STRAT_WAVE_DIRECT;
+		wave.stageCell = 0;
+	}
+}
+
+// Fresh-wave launch decision for MIG strikes (see STRAT_WAVE_STAGING comment
+// at the struct). Direct corridor clear -> straight attack run (stock);
+// corridor hot but a clean detour exists -> two-leg bypass; nothing clean ->
+// hold, and after AIR_STRIKE_AA_HOLD_MS force the least-bad route so the air
+// wing never stalls. Non-MIG waves (Longbow/Hind helis) always launch
+// straight: LLMStrategist_GoodFireLocation already routes them around AA.
+// Returns true when the wave was ordered; false means HELD (planes parked).
+static bool StratLaunchWave(HouseClass* house, int hid, AircraftType waveType, TARGET tgt,
+	CELL baseCell, StratAAThreat const* threats, int nThreats, DWORD nowMs)
+{
+	if (waveType != AIRCRAFT_MIG || baseCell == 0 || nThreats == 0) {
+		StratOrderWavePlanes(house, waveType, tgt);
+		return true;
+	}
+
+	CELL tcell = Coord_Cell(::As_Coord(tgt));
+	long direct = StratCorridorClearanceSq(Cell_X(baseCell), Cell_Y(baseCell),
+		Cell_X(tcell), Cell_Y(tcell), threats, nThreats);
+	if (direct >= 0) {
+		g_AirStrikeHoldSinceMs[hid] = 0;
+		StratOrderWavePlanes(house, waveType, tgt);
+		return true;
+	}
+
+	// Corridor is hot: look for a clean detour cell around the target.
+	CELL stage = 0;
+	long stageScore = -0x7fffffffL;
+	StratFindStageCell(baseCell, tcell, threats, nThreats, &stage, &stageScore);
+
+	bool force = false;
+	if (stage == 0 || stageScore < 0) {
+		if (g_AirStrikeHoldSinceMs[hid] == 0) g_AirStrikeHoldSinceMs[hid] = nowMs;
+		DWORD heldMs = (DWORD)(nowMs - g_AirStrikeHoldSinceMs[hid]);
+		if (heldMs < AIR_STRIKE_AA_HOLD_MS) {
+			if ((DWORD)(nowMs - g_AirStrikeHoldLogMs[hid]) >= 10000u) {
+				g_AirStrikeHoldLogMs[hid] = nowMs;
+				StratLogInfo("AirStrike house=%d: HOLDING MIG wave - corridor base->target=%d crosses enemy AA and no clean detour (clearance=%ld, threats=%d, held=%lds)",
+					hid, (int)tgt, direct, nThreats, (long)(heldMs / 1000));
+			}
+			return false;
+		}
+		force = true;   // held long enough - take the least-bad route
+	}
+
+	StratAirWaveState& wave = g_AirWave[hid];
+	if (stage != 0) {
+		StratOrderStagePlanes(house, waveType, stage, tgt);
+		wave.phase = STRAT_WAVE_STAGING;
+		wave.stageCell = stage;
+		wave.launchMs = nowMs;
+		StratLogInfo("AirStrike house=%d: %sMIG wave detour via cell (%d,%d) -> target=%d (direct clearance=%ld, detour clearance=%ld%s)",
+			hid, force ? "FORCING " : "", Cell_X(stage), Cell_Y(stage), (int)tgt,
+			direct, stageScore, force ? ", forced after hold" : "");
+	} else {
+		StratOrderWavePlanes(house, waveType, tgt);
+		StratLogInfo("AirStrike house=%d: FORCING MIG wave direct through hot corridor -> target=%d (clearance=%ld, threats=%d)",
+			hid, (int)tgt, direct, nThreats);
+	}
+	g_AirStrikeHoldSinceMs[hid] = 0;
+	return true;
+}
+
 static void StratOrderWavePlanes(HouseClass* house, AircraftType waveType, TARGET tgt)
 {
 	for (int i = 0; i < Aircraft.Count(); i++) {
@@ -3481,8 +3707,8 @@ static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const Stra
 	if (hid < 0 || hid >= (int)HOUSE_COUNT) return;
 
 	// AIBoost 27.12: AA-threat census for this sortie, shared by the
-	// safest-target pick below and the MIG launch gate
-	// (StratStrikeCorridorGate).
+	// safest-target pick below and the MIG launch/detour decision
+	// (StratLaunchWave / StratStrikeCorridorGate).
 	CELL baseCell = StratFindAirbaseCell(house);
 	StratAAThreat threats[STRAT_AA_THREAT_MAX];
 	int nThreats = StratGatherAAThreats(house, threats, STRAT_AA_THREAT_MAX);
@@ -3508,9 +3734,12 @@ static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const Stra
 	}
 	TARGET tgt = (tb != NULL) ? tb->As_Target() : ((tu != NULL) ? tu->As_Target() : TARGET_NONE);
 	if (tgt == TARGET_NONE || !Target_Legal(tgt)) {
+		StratRecallStagedPlanes(house, g_AirWave[hid]);   // leg-1 planes fly home
 		g_AirWave[hid].active = false;
 		g_AirWave[hid].type = AIRCRAFT_NONE;
 		g_AirWave[hid].target = TARGET_NONE;
+		g_AirWave[hid].phase = STRAT_WAVE_DIRECT;
+		g_AirWave[hid].stageCell = 0;
 		return;
 	}
 
@@ -3518,6 +3747,18 @@ static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const Stra
 	DWORD nowMs = GetTickCount();
 	bool logWave = ((DWORD)(nowMs - last_wave_log) >= 15000u);
 	StratAirWaveState& wave = g_AirWave[hid];
+
+	// Stale detour: the wave's target died (or a different one was resolved)
+	// while planes were on leg 1 - fly them home instead of letting them sit
+	// down in enemy airspace, then fall through to the fresh-wave decision.
+	if (wave.active && wave.phase == STRAT_WAVE_STAGING && wave.target != tgt) {
+		StratRecallStagedPlanes(house, wave);
+		wave.active = false;
+		wave.type = AIRCRAFT_NONE;
+		wave.target = TARGET_NONE;
+		wave.phase = STRAT_WAVE_DIRECT;
+		wave.stageCell = 0;
+	}
 
 	// Active wave on this same target: keep ordering ALL armed planes of the wave
 	// type onto it together. Do NOT re-gate on a ready count - a plane that just
@@ -3534,9 +3775,18 @@ static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const Stra
 		}
 		if (aliveCount == 0 || readyCount == 0) {
 			// Target still alive but the pack is dead or completely out of ammo.
+			StratRecallStagedPlanes(house, wave);   // ammo-less planes: don't loiter
 			wave.active = false;
 			wave.type = AIRCRAFT_NONE;
 			wave.target = TARGET_NONE;
+		} else if (wave.phase == STRAT_WAVE_STAGING) {
+			// Mid-detour: planes are flying leg 1 (MISSION_MOVE to stageCell).
+			// Re-issuing plain attack orders here would pull them off the
+			// bypass, so instead re-pull any freshly-ready joiners onto leg 1
+			// (idempotent: planes already staging or already on the attack run
+			// are skipped) and let StratStageSwitchTick fly the bend.
+			StratOrderStagePlanes(house, wave.type, wave.stageCell, tgt);
+			return;
 		} else {
 			// Hot corridor: in-flight planes keep flying (no recall), but
 			// freshly-ready ones are NOT ordered onto a sortie over enemy AA.
@@ -3586,12 +3836,13 @@ static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const Stra
 		return;
 	}
 
-	// Hot corridor: hold the launch (self-logging) until the enemy AA is gone
-	// or the hold timeout forces it through - MiGs never fly the straight
-	// suicide line over SAM sites and rocket soldiers while a clean target
-	// side or a gap exists.
-	if (!StratStrikeCorridorGate(waveType, hid, baseCell, threats, nThreats, tgt, nowMs)) {
-		return;
+	// AIBoost 27.12: launch decision with AA detour (StratLaunchWave):
+	// direct corridor clear -> straight attack run; hot corridor with a
+	// clean detour cell -> two-leg bypass (base -> flank stage cell ->
+	// target); nothing clean -> hold (self-logging), forced through after
+	// AIR_STRIKE_AA_HOLD_MS so the air wing never stalls.
+	if (!StratLaunchWave(house, hid, waveType, tgt, baseCell, threats, nThreats, nowMs)) {
+		return;   // HELD: the wave stays parked on the airbase
 	}
 
 	wave.active = true;
@@ -3604,8 +3855,6 @@ static void StratOrderAirStrike(HouseClass* house, HouseClass* enemy, const Stra
 			waveType == AIRCRAFT_MIG ? "MIG" : (waveType == AIRCRAFT_LONGBOW ? "LONGBOW" : "HIND"),
 			bestCount, (int)tgt);
 	}
-
-	StratOrderWavePlanes(house, waveType, tgt);
 }
 
 static bool StratIsPassengerInfantry(InfantryClass* inf)
@@ -5668,6 +5917,10 @@ void LLMStrategist_HouseTick(HouseClass* house)
 	// AIBoost 25.12 (user): harvester protection runs on its own cadence and
 	// independently of the LLM directive (also before the first directive).
 	StratUpdateHarvesterGuards(house);
+
+	// AIBoost 27.12: MIG detour - flip staged planes onto the attack run once
+	// they near the staging cell (per-frame, cheap scan; see StratStageSwitchTick).
+	StratStageSwitchTick(house);
 
 	// Apply the currently published directive to this house's forces.
 	StratApplyDirective(house);
