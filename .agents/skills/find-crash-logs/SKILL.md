@@ -24,7 +24,7 @@ description: Поиск, чтение и первичный анализ кра�
 
 1. **Крашлог мода AIBoost2 (первый источник при вылете с модом):**
    - `<game_dir>\aiboost-crash.log` — кастомный логгер мода: инициализация DLL, старт инстанса/карты, шаги ИИ. Обрывается на последнем событии перед падением.
-   - `<game_dir>\aiboost-llm.log` — сбросы LLM-стратегии (Reset) по играм/сценариям.
+   - `<game_dir>\aiboost-action.log` — полный трейс мода (все модули, включая `[LLM]`); отдельного `aiboost-llm.log` в текущей сборке нет. Формат строк, ротация `.old` и рецепты чтения — в скиле `find-aiboost-logs`.
 2. **Логи самой игры:** `<game_dir>\log\` (пишутся при каждом запуске, **перезаписываются новой сессией** — копируй сразу после вылета):
    - `LogFileErrors_0.txt`, `InstanceErrorLog_<N>.txt`, `InstanceServerErrorLog_Client0.txt` — ошибки;
    - `LogFile_0.txt`, `InstanceServerLog_Client0.txt`, `InstanceLog_<N>.txt` — основной ход игры;
