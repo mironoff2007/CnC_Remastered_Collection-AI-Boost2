@@ -129,9 +129,14 @@ struct StratAmphibOpState {
 	DWORD deferMs;            // LST production defer window (0 = not deferred)
 	int lastCargo;            // last observed How_Many() (progress detection)
 	bool hadLst;              // the op ever had a live LST (see deferMs above)
+	bool sailedPartial;       // this loading cycle already committed to sailing
+							// partial (25 s freeze window expired); stops the hold
+							// logic from re-opening the window every tick and
+							// stranding the transit (27.12.2026 bugfix)
 	StratAmphibOpState() : trackedLst(TARGET_NONE), homeMoore(TARGET_NONE),
 		landing(TARGET_NONE), lastLogMs(0), loadSinceMs(0), loadAttempts(0),
-		transitSinceMs(0), deferMs(0), lastCargo(0), hadLst(false) {}
+		transitSinceMs(0), deferMs(0), lastCargo(0), hadLst(false),
+		sailedPartial(false) {}
 };
 static StratAmphibOpState g_AmphibOp[HOUSE_COUNT];
 
@@ -3410,6 +3415,93 @@ static CELL StratFindAmphibShoreCell(int cx, int cy, int maxRadius)
 	return 0;
 }
 
+//----------------------------------------------------------------------------
+// AIBoost 27.12.2026 - fallback landing-cell search. StratFindAmphibShoreCell
+// centers on the enemy base with a small radius; when the enemy base sits deep
+// inland on a large landmass (27.12 game: enemy base (27,36), nearest water
+// ~25 cells away) that search fails forever, the LST rots in MISSION_GUARD and
+// the tanks never disembark. This fallback flood-fills the water network the
+// LST can actually sail (4-way, seeded at its own cell) and returns the
+// reachable water cell touching tank-standable land that is CLOSEST to the
+// enemy base - a reachable beachhead even when the water is far from the base.
+// Cells as close to the enemy base as our own home shore are rejected:
+// unloading there would just re-board next cycle (useless loop). 4-way
+// expansion approximates sea movement; the engine still owns the real path.
+//----------------------------------------------------------------------------
+static CELL StratFindReachableLandingCell(VesselClass* lst, int ex, int ey, TARGET homeMoore)
+{
+	if (lst == NULL) return 0;
+	if (!StratCellInBounds(ex, ey)) return 0;
+
+	// The fallback beachhead must strictly beat the home shore's distance to
+	// the enemy base, otherwise the "landing" is our own doorstep.
+	int homeDist = 0x7FFFFFFF;
+	if (Target_Legal(homeMoore)) {
+		CELL hc = As_Cell(homeMoore);
+		homeDist = StratCellGridDist(Cell_X(hc), Cell_Y(hc), ex, ey);
+	}
+
+	static const int dx8[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+	static const int dy8[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+	static const int dx4[4] = { 1, -1, 0, 0 };
+	static const int dy4[4] = { 0, 0, 1, -1 };
+	static unsigned char seen[MAP_CELL_W * MAP_CELL_H];
+	for (size_t i = 0; i < sizeof(seen); i++) seen[i] = 0;
+
+	std::vector<int> q;
+	q.reserve(8192);
+	auto seed = [&](int x, int y) {
+		if (!StratCellInBounds(x, y)) return;
+		if (Map[XY_Cell(x, y)].Land_Type() != LAND_WATER) return;
+		int idx = (x - Map.MapCellX) + (y - Map.MapCellY) * MAP_CELL_W;
+		if (seen[idx]) return;
+		seen[idx] = 1;
+		q.push_back(x);
+		q.push_back(y);
+	};
+
+	// Seed with the LST's own cell (a vessel sits on water) plus its orthogonal
+	// neighbours, so a stray center-coord cell cannot strand the search.
+	CELL lc = Coord_Cell(lst->Center_Coord());
+	int sx = Cell_X(lc);
+	int sy = Cell_Y(lc);
+	seed(sx, sy);
+	seed(sx + 1, sy);
+	seed(sx - 1, sy);
+	seed(sx, sy + 1);
+	seed(sx, sy - 1);
+
+	CELL best = 0;
+	int bestDist = 0x7FFFFFFF;
+	for (size_t h = 0; h < q.size(); h += 2) {
+		int x = q[h];
+		int y = q[h + 1];
+		bool hasStand = false;
+		for (int k = 0; k < 8; k++) {
+			if (StratAmphibCellTankStandable(x + dx8[k], y + dy8[k])) { hasStand = true; break; }
+		}
+		if (hasStand) {
+			int d = StratCellGridDist(x, y, ex, ey);
+			if (d < bestDist && d < homeDist) {
+				bestDist = d;
+				best = XY_Cell(x, y);
+			}
+		}
+		for (int k = 0; k < 4; k++) {
+			int nx = x + dx4[k];
+			int ny = y + dy4[k];
+			if (!StratCellInBounds(nx, ny)) continue;
+			if (Map[XY_Cell(nx, ny)].Land_Type() != LAND_WATER) continue;
+			int idx = (nx - Map.MapCellX) + (ny - Map.MapCellY) * MAP_CELL_W;
+			if (seen[idx]) continue;
+			seen[idx] = 1;
+			q.push_back(nx);
+			q.push_back(ny);
+		}
+	}
+	return best;
+}
+
 // True when the LST's cell touches at least one tank-standable land cell - i.e.
 // tanks can actually walk aboard. Without this VesselClass::Desired_Load_Dir
 // finds no staging cell (cell == 0) and every boarding passenger is told to bug
@@ -3576,6 +3668,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		st.loadAttempts = 0;
 		st.transitSinceMs = 0;
 		st.lastCargo = -1;
+		st.sailedPartial = false;
 		if (lst == NULL) {
 			// No live LST. Two distinct situations:
 			//  - The op NEVER had one (fresh match: the first LST is exactly
@@ -3620,6 +3713,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 	bool atShore = StratAmphibLstAtShore(lst);
 
 	if (cargo <= 0) {
+		st.sailedPartial = false;				// new loading cycle: re-arm the freeze window
 		// ---- MOORING + LOADING ------------------------------------------------
 		// Sail home whenever the craft is not moored against OUR shore. This also
 		// brings a discharged LST back from the enemy bank: after the unload cycle
@@ -3673,15 +3767,25 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
 			if (u->Mission == MISSION_ENTER && u->ArchiveTarget == lstTgt) { boardersEnRoute = true; break; }
 		}
-		if (boardersEnRoute) {
+		if (boardersEnRoute && !st.sailedPartial) {
 			DWORD now = GetTickCount();
 			if (st.loadSinceMs == 0) {
 				st.loadSinceMs = now;					// freeze window opens
-			} else if ((LONG)(now - st.loadSinceMs) < 25000) {
+			}
+			if ((LONG)(now - st.loadSinceMs) < 25000) {
 				return;									// hold at the home shore
 			}
+			// 27.12.2026 bugfix: the window used to open AND expire in the same
+			// tick (the loadSinceMs==0 branch fell through to the log), so
+			// "sailing with partial load" fired every ~1.5 s op tick and the LST
+			// tried to leave the moment the first tank started boarding (27.12
+			// game: 4 logs 1.5 s apart, cargo 1->3). Now the hold really holds
+			// for 25 s, then the cycle commits to sailing partial (sailedPartial)
+			// instead of re-opening the window and stranding the transit while
+			// boarders are still walking.
 			st.loadAttempts++;
 			st.loadSinceMs = 0;
+			st.sailedPartial = true;
 			StratLogInfo("AmphibOp: house=%d LST(%d,%d) cargo=%d/%d sailing with partial load",
 				house->ID, lx, ly, cargo, maxP);
 		}
@@ -3692,18 +3796,36 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 	// land near the enemy base, so Mission_Unload's Desired_Load_Dir finds cells.
 	// Radius 15 (was 10) - the enemy base might not have a perfect shore cell
 	// right next to it, and the LST can sail a bit closer before unloading.
+	// 27.12.2026: if the enemy base has no water anywhere near it (inland base on
+	// a big landmass - the 27.12 game held in GUARD for a whole match), fall back
+	// to the closest REACHABLE beachhead from the LST's own water network.
 	if (!Target_Legal(st.landing)) {
 		int ex = 0, ey = 0;
 		if (StratGetHouseBaseCell(enemy, ex, ey)) {
 			CELL m = StratFindAmphibShoreCell(ex, ey, 15);
+			if (m == 0) {
+				m = StratFindReachableLandingCell(lst, ex, ey, st.homeMoore);
+			}
 			if (m) {
 				st.landing = ::As_Target(m);
-				StratLogInfo("AmphibOp: house=%d found landing cell (%d,%d) near enemy base",
-					house->ID, Cell_X(As_Cell(st.landing)), Cell_Y(As_Cell(st.landing)));
+				StratLogInfo("AmphibOp: house=%d found landing cell (%d,%d) near enemy base (%d,%d)",
+					house->ID, Cell_X(As_Cell(st.landing)), Cell_Y(As_Cell(st.landing)), ex, ey);
 			}
 		}
 		if (!Target_Legal(st.landing)) {
 			// No enemy-bank shore found yet: hold position, retry next tick.
+			// Diagnostic (27.12.2026): this dead end used to be completely silent;
+			// log once per 30 s so it is visible in aiboost-action.log.
+			DWORD now = GetTickCount();
+			if (st.lastLogMs == 0) {
+				st.lastLogMs = now;
+			} else if ((LONG)(now - st.lastLogMs) >= 30000) {
+				st.lastLogMs = 0;
+				int ex2 = 0, ey2 = 0;
+				StratGetHouseBaseCell(enemy, ex2, ey2);
+				StratLogInfo("AmphibOp: house=%d LST(%d,%d) no landing cell (enemy base (%d,%d), no reachable shore) - holding in GUARD",
+					house->ID, lx, ly, ex2, ey2);
+			}
 			if (lst->Mission != MISSION_GUARD) lst->Assign_Mission(MISSION_GUARD);
 			return;
 		}
