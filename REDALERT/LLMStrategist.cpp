@@ -3887,6 +3887,24 @@ static void StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlot
 	VesselClass* const* wave, int waveN)
 {
 	if (lst == NULL || freeSlots <= 0) return;
+	// The engine only accepts docking passengers while the transport is stationary
+	// AND carries no legal NavCom: VesselClass::Receive_Message(RADIO_DOCKING)
+	// returns RADIO_NEGATIVE when IsDriving || Target_Legal(NavCom) (VESSEL.CPP:
+	// 1535), and a tank answered NEGATIVE gives up (FootClass::Mission_Enter ->
+	// Enter_Idle_Mode, FOOT.CPP:1827). A moored LST that stalled one cell short
+	// of its slot (a sister craft blocking the last-cell approach) still holds
+	// the mooring NavCom the op assigned it - the engine only clears NavCom when
+	// the vessel's centre cell EXACTLY equals the NavCom cell (DRIVE.CPP:862-
+	// 864) - so every boarding tank is rejected and flaps without ever attaching
+	// (27.12 game: "loading stuck (cargo 0/15, 4 boarders)", two LSTs never
+	// filled). Callers only reach this with the LST at home + at shore, so
+	// dropping the stale NavCom keeps it stationary against the bank and lets
+	// the docking handshake succeed. Assign_Destination(TARGET_NONE) is the
+	// engine's own clear-the-navcom idiom (VESSEL.CPP:1428) and a no-op when
+	// NavCom is already empty (UNIT.CPP:5343 early-out). Placed BEFORE the
+	// toOrder early-out below so a wave whose boarders are all being rejected
+	// still gets its crafts unblocked.
+	if (Target_Legal(lst->NavCom)) lst->Assign_Destination(TARGET_NONE);
 	TARGET lstTgt = lst->As_Target();
 	CELL lc = Coord_Cell(lst->Center_Coord());
 
@@ -4343,6 +4361,21 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 				st.repositionMs = now;
 				StratLogInfo("AmphibOp: house=%d loading stuck (cargo %d/%d, %d boarders) - repositioned %d, retrying boarding (attempt %ld)",
 					house->ID, totalCargo, totalMax, boarders, moved, (long)st.loadAttempts);
+				// Per-LST snapshot so a recurring stall is diagnosable from the
+				// log alone: position, mission, cargo, whether a stale mooring
+				// NavCom still blocks RADIO_DOCKING, the home/shore flags the
+				// GATHER phase keys on, and the mooring pool size (a pool smaller
+				// than the wave forces slot sharing -> blocked crafts).
+				StratLogInfo("AmphibOp: house=%d stuck wave: %d LST(s), mooring pool %d cell(s)", house->ID, waveN, poolN);
+				for (int w = 0; w < waveN; w++) {
+					CELL lc2 = Coord_Cell(wave[w]->Center_Coord());
+					int hd = StratCellGridDist(Cell_X(lc2), Cell_Y(lc2),
+						Cell_X(As_Cell(mooreTgt[w])), Cell_Y(As_Cell(mooreTgt[w])));
+					StratLogInfo("AmphibOp: house=%d   LST#%d pos(%d,%d) mission=%d cargo=%d navcomLegal=%d homeDist=%d atShore=%d",
+						house->ID, w, Cell_X(lc2), Cell_Y(lc2), (int)wave[w]->Mission, cargo[w],
+						Target_Legal(wave[w]->NavCom) ? 1 : 0, hd,
+						StratAmphibLstAtShore(wave[w]) ? 1 : 0);
+				}
 			}
 		} else if (boarders == 0) {
 			st.stuckSinceMs = 0;
