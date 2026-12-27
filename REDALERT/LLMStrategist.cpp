@@ -127,25 +127,18 @@ static DWORD			g_AirStrikeHoldLogMs[HOUSE_COUNT] = {0};
 // tick; the cached cell and timers below only keep the destination stable and
 // provide stuck diagnostics.
 // landing:       water cell next to the enemy bank the tanks are unloaded onto.
-// deferMs:       when LST production was deferred (0 = not deferred); the
-//                AI_Vessel gate checks this and skips forcing LST while the
-//                timer runs, so the dock can build harvesters / destroyers /
-//                other naval units instead.
-// deferUsed:     the 3-min defer for the CURRENT loss event was already opened.
-//                One-shot per loss event (user 27.12: "перестал транспорт
-//                строить, если танков много и есть деньги"): when the window
-//                expires the gate clears deferMs so HouseClass::AI_Vessel can
-//                force-build again - without this flag the waveN==0 branch
-//                below re-armed the defer on the very next tick and LST
-//                production stayed dead for the rest of the match while tanks
-//                and money waited (27.12 game T454984: re-armed 20:45:40,
-//                20:45:44, 20:48:48 - zero further LSTs). Cleared once a live
-//                LST proves stable for 5 s (see liveSinceMs - completed LSTs
-//                blip in/out of the alive count and must not fake a new loss).
 // hadLst:        true once the op ever had a live LST. Distinguishes "game just
-//                started, first LST still under construction" (defer must NOT
-//                fire - the force-build gate has to run) from "all LSTs lost"
-//                (defer).
+//                started, first LST still under construction" (the conditional
+//                defer gate must NOT fire - the force-build gate has to run)
+//                from "all LSTs lost" (gate consults the need check below).
+// LST production after a total LST loss is CONDITIONAL, not a blind timer
+// (user 27.12: "три минуты слишком много. Транспорт надо строить, если есть
+// танки, которые остались на острове и не могут двигаться, а кораблей
+// достаточно, больше чем у противника или они далеко"): the AI_Vessel gate
+// keeps forcing LSTs only while StratAmphibNeedsTransports says the stranded
+// home-island tanks still need a fleet AND our naval situation is safe
+// (more vessels than the enemy, or the enemy fleet is far away). No stranded
+// tanks or a dominating nearby enemy fleet -> the dock builds other naval.
 // waveCommitted: the wave is in TRANSIT / UNLOAD (false = still gathering at
 //                the home shore).
 // waveLoadMs:    freeze window - when the first cargo of the wave boarded
@@ -163,23 +156,15 @@ struct StratAmphibOpState {
 	DWORD loadSinceMs;        // UNLOAD-stuck window start (committed phase, 0 = none)
 	DWORD loadAttempts;       // consecutive stuck loading windows (R3.2 diagnostics)
 	DWORD transitSinceMs;     // when the wave committed to sailing (diagnostics)
-	DWORD deferMs;            // LST production defer window (0 = not deferred)
-	bool deferUsed;           // the 3-min defer for the CURRENT loss event was opened (one-shot)
-	DWORD liveSinceMs;        // when the current live LST was first seen (0 = none); the
-	                          // defer state is only reset once it proves stable for 5 s -
-	                          // completed LSTs blip in/out of the alive count for 1-4 s
-	                          // (27.12 game T454984: blips at 20:45:41-44 and ~20:48:45-48
-	                          // each re-armed the defer, killing LST production for the rest
-	                          // of the match while tanks and money waited)
 	DWORD waveLoadMs;         // freeze window: when the first wave cargo boarded (0 = none)
 	DWORD stuckSinceMs;       // when loading progress stalled (0 = not stalled)
 	DWORD repositionMs;       // last boarder-reposition event (0 = never; 8 s grace)
 	int lastCargo;            // last observed total wave cargo (progress detection)
-	bool hadLst;              // the op ever had a live LST (see deferMs above)
+	bool hadLst;              // the op ever had a live LST (gate: first-LST vs loss)
 	bool waveCommitted;       // the wave is in TRANSIT / UNLOAD (false = gathering)
 	StratAmphibOpState() : landing(TARGET_NONE), lastLogMs(0), loadSinceMs(0),
-		loadAttempts(0), transitSinceMs(0), deferMs(0), deferUsed(false),
-		liveSinceMs(0), waveLoadMs(0), stuckSinceMs(0), repositionMs(0),
+		loadAttempts(0), transitSinceMs(0),
+		waveLoadMs(0), stuckSinceMs(0), repositionMs(0),
 		lastCargo(0), hadLst(false), waveCommitted(false) {}
 };
 static StratAmphibOpState g_AmphibOp[HOUSE_COUNT];
@@ -4132,28 +4117,13 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 	}
 
 	if (waveN == 0) {
-		// No live LST. Two distinct situations:
-		//  - The op NEVER had one (fresh match: the first LST is exactly
-		//    what the force-build gate in HouseClass::AI_Vessel is queuing)
-		//    -> do NOT defer, or the transport would never get built at all.
-		//  - The op HAD an LST and lost it (player killed it, etc.) -> open
-		//    the defer window so the dock spends 3 minutes on other naval
-		//    production instead of spamming transports (user 26.12:
-		//    "он должен отложить это и поставить обогатитель и другие вещи").
-		// ONE-SHOT per loss event (deferUsed): the gate clears deferMs when
-		// the window expires, and WITHOUT this flag the old `deferMs == 0`
-		// test re-armed the defer on the very next tick - LST production
-		// then stayed dead for the rest of the match while tanks and money
-		// waited (27.12 game T454984: re-armed 20:45:40, 20:45:44,
-		// 20:48:48, zero further LSTs). With deferUsed the expiry sticks:
-		// the gate lets AI_Vessel force-build again. deferUsed is cleared
-		// only when a live LST exists again (waveN > 0 below), so the NEXT
-		// genuine loss event still gets its own 3-min window.
-		if (st.hadLst && !st.deferUsed) {
-			st.deferMs = GetTickCount();
-			st.deferUsed = true;
-			StratLogInfo("AmphibOp: house=%d lost its LSTs - deferring LST production 3 min so the dock builds other naval", (int)house->ID);
-		}
+		// No live LST. Whether the dock should keep force-building transports
+		// is decided EVERY TICK by the AI_Vessel gate (StratAmphibNeedsTransports:
+		// stranded home-island tanks + safe naval situation), not by a timer here
+		// (user 27.12: "три минуты слишком много"). The old blind 3-min defer was
+		// re-armed forever by alive-count blips (27.12 game T454984: re-armed
+		// 20:45:40, 20:45:44, 20:48:48 - zero further LSTs while tanks and money
+		// waited); the stateless gate has no such failure mode.
 		st.waveCommitted = false;
 		st.landing = TARGET_NONE;
 		st.waveLoadMs = 0;
@@ -4161,19 +4131,9 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		st.repositionMs = 0;
 		st.loadSinceMs = 0;
 		st.lastCargo = 0;
-		st.liveSinceMs = 0;
 		return;
 	}
 	st.hadLst = true;
-	// Blink filter: only a live LST that proves stable for 5 s invalidates the
-	// defer state. Completed LSTs briefly blip in/out of the alive count
-	// (1-4 s in T454984) - those blips must NOT fake a "new loss event" and
-	// re-arm the defer; the defer window simply keeps running through them.
-	if (st.liveSinceMs == 0) st.liveSinceMs = GetTickCount();
-	if ((LONG)(GetTickCount() - st.liveSinceMs) >= 5000) {
-		st.deferMs = 0;
-		st.deferUsed = false;	// real live LST: the loss event is over, the next one arms fresh
-	}
 
 	// ---- mooring pool near the dock: one slot per LST -------------------------
 	// Distinct slots keep the fleet from stacking on a single cell while the
@@ -4478,14 +4438,135 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 }
 
 //----------------------------------------------------------------------------
+// AIBoost 27.12.2026 - conditional LST-production gate (user: "три минуты
+// слишком много. Транспорт надо строить, если есть танки, которые остались на
+// острове и не могут двигаться, а кораблей достаточно, больше чем у противника
+// или они далеко").
+//
+// Land-mass mask around OUR base, computed once per match with a BFS over
+// passable land (same water definition as StratLandPathExists). Units standing
+// on a masked cell are on the home island - with water-separated bases they
+// can NEVER reach the enemy without a fleet, so every combat vehicle there is
+// a stranded boarder candidate ("танки, которые остались на острове и не могут
+// двигаться").
+//----------------------------------------------------------------------------
+static int g_IslandMaskMatchId = -1;
+static int g_IslandMaskBaseX = -1;
+static int g_IslandMaskBaseY = -1;
+static std::vector<char> g_IslandMask;
+
+static bool StratHomeIslandMask(HouseClass* house, int bx, int by)
+{
+	long cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	if (g_IslandMaskMatchId == cur && g_IslandMaskBaseX == bx &&
+		g_IslandMaskBaseY == by && !g_IslandMask.empty()) {
+		return true;
+	}
+
+	long mapW = (Map.MapCellWidth > 0) ? (long)Map.MapCellWidth : 0L;
+	long mapH = (Map.MapCellHeight > 0) ? (long)Map.MapCellHeight : 0L;
+	if (mapW <= 0 || mapH <= 0) return false;
+	int ox = (int)Map.MapCellX;
+	int oy = (int)Map.MapCellY;
+
+	auto passable = [&](int x, int y) -> bool {
+		if (x < ox || y < oy || x >= ox + (int)mapW || y >= oy + (int)mapH) return false;
+		LandType land = Map[XY_Cell(x, y)].Land_Type();
+		return land != LAND_WATER && land != LAND_RIVER &&
+			land != LAND_ROCK && land != LAND_WALL && land != LAND_NONE;
+	};
+
+	int sxr = bx - ox, syr = by - oy;
+	if (sxr < 0 || syr < 0 || sxr >= (int)mapW || syr >= (int)mapH) return false;
+
+	std::vector<char> mask((size_t)mapW * (size_t)mapH, 0);
+	std::vector<int> queue;
+	queue.reserve((size_t)mapW * (size_t)mapH / 4 + 16);
+	mask[syr * (int)mapW + sxr] = 1;
+	queue.push_back(syr * (int)mapW + sxr);
+	static const int dx[4] = { 1, -1, 0, 0 };
+	static const int dy[4] = { 0, 0, 1, -1 };
+	for (size_t head = 0; head < queue.size(); head++) {
+		int curIdx = queue[head];
+		int cx = curIdx % (int)mapW;
+		int cy = curIdx / (int)mapW;
+		for (int k = 0; k < 4; k++) {
+			int nx = cx + dx[k];
+			int ny = cy + dy[k];
+			if (nx < 0 || ny < 0 || nx >= (int)mapW || ny >= (int)mapH) continue;
+			if (!passable(ox + nx, oy + ny)) continue;
+			int idx = ny * (int)mapW + nx;
+			if (mask[idx]) continue;
+			mask[idx] = 1;
+			queue.push_back(idx);
+		}
+	}
+
+	g_IslandMask.swap(mask);
+	g_IslandMaskMatchId = (int)cur;
+	g_IslandMaskBaseX = bx;
+	g_IslandMaskBaseY = by;
+	return true;
+}
+
+// True when the home-island tanks still NEED the fleet AND the naval situation
+// is safe enough to send more LSTs in:
+//  - stranded > 0: own alive combat vehicles stand on the home island;
+//  - safe: our vessel count exceeds the enemy's, OR the enemy has no vessels,
+//    OR the nearest enemy vessel is far from our base (>= 20 cells).
+// Any failure -> false: the dock should spend its time on other naval units.
+static bool StratAmphibNeedsTransports(HouseClass* house, HouseClass* enemy,
+	int& strandedOut, int& myShipsOut, int& enemyShipsOut, int& enemyDistOut)
+{
+	strandedOut = 0;
+	myShipsOut = 0;
+	enemyShipsOut = 0;
+	enemyDistOut = 9999;
+
+	int bx = 0, by = 0;
+	if (!StratGetHouseBaseCell(house, bx, by)) return false;
+	if (!StratHomeIslandMask(house, bx, by)) return false;
+
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (!StratIsCombatVehicle(u->Class->Type)) continue;
+		CELL uc = Coord_Cell(u->Center_Coord());
+		int ux = Cell_X(uc) - (int)Map.MapCellX;
+		int uy = Cell_Y(uc) - (int)Map.MapCellY;
+		if (ux < 0 || uy < 0 ||
+			ux >= (int)Map.MapCellWidth || uy >= (int)Map.MapCellHeight) continue;
+		if (g_IslandMask[uy * (int)Map.MapCellWidth + ux]) strandedOut++;
+	}
+
+	for (int i = 0; i < Vessels.Count(); i++) {
+		VesselClass* v = Vessels.Ptr(i);
+		if (!StratObjectAlive(v) || v->IsInLimbo) continue;
+		if (StratHouseOf(v) == house) {
+			myShipsOut++;
+		} else if (enemy != NULL && StratHouseOf(v) == enemy) {
+			enemyShipsOut++;
+			int d = StratCellGridDist(Cell_X(Coord_Cell(v->Center_Coord())),
+				Cell_Y(Coord_Cell(v->Center_Coord())), bx, by);
+			if (d < enemyDistOut) enemyDistOut = d;
+		}
+	}
+
+	bool safe = (myShipsOut > enemyShipsOut) || (enemyShipsOut == 0) ||
+		(enemyDistOut >= 20);
+	return (strandedOut > 0) && safe;
+}
+
+//----------------------------------------------------------------------------
 // Gate for HouseClass::AI_Vessel (HOUSE.CPP): true while this AI house should
 // keep forcing LST production for the amphib op - water-separated bases, a
 // live shipyard and the LST build not banned by the production watchdog.
-// The defer window (all LSTs lost -> build other naval units for 3 min first)
-// is decided in StratOrderAmphibOp via g_AmphibOp[].deferMs; this gate only
-// reads it. It must NOT inspect the live-LST count itself: at game start the
-// count is zero by definition (the first LST is exactly what we want queued),
-// and deferring there would mean the op NEVER builds a transport at all.
+// After a TOTAL LST loss the gate turns CONDITIONAL (user 27.12: "три минуты
+// слишком много"): force-build only while StratAmphibNeedsTransports says the
+// stranded home-island tanks still need a fleet and our naval situation is
+// safe (more vessels than the enemy, or the enemy fleet is far). hadLst keeps
+// the fresh-match case open: before the FIRST LST ever exists the gate must
+// not defer (the op would never build a transport at all).
 //----------------------------------------------------------------------------
 bool LLMStrategist_AmphibOpArmed(HouseClass* house)
 {
@@ -4495,22 +4576,25 @@ bool LLMStrategist_AmphibOpArmed(HouseClass* house)
 	if (StratFindBuildingOfType(house, STRUCT_SHIP_YARD) == NULL) return false;
 	if (house->Is_Vessel_Build_Banned(VESSEL_TRANSPORT)) return false;
 
-	// Defer window active: the op lost its LSTs and the dock should spend the
-	// next 3 minutes on other naval production instead of more transports.
+	// Conditional defer: no live LST + op already had one -> keep building only
+	// while transports are needed. Stateless (no timer), so production resumes
+	// the moment stranded tanks reappear or the enemy fleet backs off.
 	StratAmphibOpState& st = g_AmphibOp[house->ID];
-	if (st.deferMs != 0) {
-		DWORD now = GetTickCount();
-		if ((LONG)(now - st.deferMs) < 180000) {
+	static DWORD lastDeferLog[HOUSE_COUNT];
+	if (st.hadLst && LLMStrategist_CountLiveTransports(house) == 0) {
+		HouseClass* enemy = StratFindEnemyHouse(house);
+		int stranded = 0, myShips = 0, enemyShips = 0, enemyDist = 0;
+		if (enemy != NULL &&
+			!StratAmphibNeedsTransports(house, enemy, stranded, myShips, enemyShips, enemyDist)) {
+			DWORD now = GetTickCount();
+			if (lastDeferLog[house->ID] == 0 || (LONG)(now - lastDeferLog[house->ID]) >= 30000) {
+				lastDeferLog[house->ID] = now;
+				StratLogInfo("AmphibOp: house=%d no LSTs but transports not needed (stranded tanks=%d, vessels mine=%d enemy=%d enemyDist=%d) - dock builds other naval",
+					(int)house->ID, stranded, myShips, enemyShips, enemyDist);
+			}
 			return false;
 		}
-		// Defer window expired - clear it and allow LST production again.
-		// StratOrderAmphibOp will NOT re-arm on the next tick: its deferUsed
-		// one-shot flag survives this clear (only a new live LST resets it),
-		// so the force-build gate stays open while tanks and money wait
-		// (27.12 fix - the old re-arm loop killed LST production for the
-		// rest of the match; see StratAmphibOpState::deferUsed).
-		st.deferMs = 0;
-		StratLogInfo("AmphibOp: house=%d LST defer window expired - resuming LST production", (int)house->ID);
+		lastDeferLog[house->ID] = 0;	// needed again: reset the log throttle
 	}
 
 	return true;
