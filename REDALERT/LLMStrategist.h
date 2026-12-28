@@ -19,6 +19,8 @@
 
 class HouseClass;
 class AircraftClass;
+class VesselClass;
+class UnitClass;
 
 //----------------------------------------------------------------------------
 // Composite snapshot handed from the game thread to the worker thread.
@@ -137,6 +139,21 @@ bool LLMStrategist_GroundRushActive(void);
 // bases are water-separated and the match must be played through the air and
 // the sea. Cached per match; false until both bases are placed.
 bool LLMStrategist_BasesWaterSeparated(HouseClass* house);
+
+// AIBoost 28.12.2026 (user: "ПОСТОЯННО ЗАГРУЖАЮТСЯ И РАЗГРУЖАЮТСЯ"): ownership
+// predicates for the amphibious op, consumed by the vanilla house AI
+// (HouseClass::AI_Attack). The vanilla naval loop scattered every LST every
+// few seconds (Scatter -> Assign_Destination(random cell) -> legal NavCom) and
+// re-parked it on GUARD_AREA; a craft with a legal NavCom or under way answers
+// RADIO_NEGATIVE to every docking poll (VESSEL.CPP:1535), so boarding tanks
+// dropped out of MISSION_ENTER (FOOT.CPP:1827 Enter_Idle_Mode) and the wave
+// flapped load / unload forever instead of filling. The AI must leave op-owned
+// craft and their boarders alone:
+//   - IsAmphibWaveVessel: v is one of the LSTs the amphib op collects (own
+//     VESSEL_TRANSPORT of an AI house on a water-separated map).
+//   - IsAmphibBoarder: u is a tank walking to board one of those LSTs.
+bool LLMStrategist_IsAmphibWaveVessel(VesselClass* v);
+bool LLMStrategist_IsAmphibBoarder(UnitClass* u);
 
 // Water-transport landing gate (island maps, SPEC 2026-12-26-water-transport-
 // landing): true when this house should force-build LST transports for the

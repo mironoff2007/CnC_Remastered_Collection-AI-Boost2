@@ -6569,6 +6569,16 @@ bool HouseClass::AI_Attack(UrgencyType)
 	for (index = 0; index < Vessels.Count(); index++) {
 		VesselClass * v = Vessels.Ptr(index);
 		if (v != NULL && !v->IsInLimbo && v->House == this && v->Strength > 0) {
+			// AIBoost 28.12.2026 (user: "ПОСТОЯННО ЗАГРУЖАЮТСЯ И РАЗГРУЖАЮТСЯ"):
+			// the amphib op owns its LSTs. Vanilla scattered every craft every
+			// AI_Attack cycle (Scatter -> Assign_Destination(random cell) ->
+			// legal NavCom) and re-parked it on GUARD_AREA; a craft with a legal
+			// NavCom or under way answers RADIO_NEGATIVE to every docking poll
+			// (VESSEL.CPP:1535), so boarding tanks dropped out of MISSION_ENTER
+			// (FOOT.CPP:1827) and the wave flapped load / unload forever instead
+			// of filling. Leave op craft alone entirely - the strategist sets
+			// their mission, NavCom and mooring.
+			if (LLMStrategist_IsAmphibWaveVessel(v)) continue;
 			if (Rule.AISpeedRush == 0 || Percent_Chance(10)) {
 				v->Scatter(false, true, true);
 			}
@@ -6632,6 +6642,13 @@ bool HouseClass::AI_Attack(UrgencyType)
 				// Do not touch transport vehicles carrying passengers or the
 				// strategist's special units (phase APC, chronotanks, spies).
 				if (llmActive && (u->Is_Something_Attached() || u->How_Many() > 0)) continue;
+				// AIBoost 28.12.2026 (user: "ПОСТОЯННО ЗАГРУЖАЮТСЯ И
+				// РАЗГРУЖАЮТСЯ"): a tank walking to board its LST (amphib op)
+				// keeps that mission. This loop runs under every directive that
+				// does not own vehicles, and its Scatter + HUNT/ATTACK/
+				// GUARD_AREA re-orders yanked boarders out of MISSION_ENTER -
+				// the same flap the naval-loop fix removed from the craft side.
+				if (LLMStrategist_IsAmphibBoarder(u)) continue;
 				if (llmTanyaOp && *u == UNIT_APC) continue;
 #ifdef FIXIT_PHASETRANSPORT
 				if (llmTanyaOp && *u == UNIT_PHASE) continue;

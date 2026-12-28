@@ -4491,6 +4491,58 @@ static int StratAmphibGatherGate(HouseClass* house, StratAmphibOpState& st, int 
 // for 30 s while boarders are en route, every boarder is moved to a fresh
 // approach cell adjacent to its LST and the board orders pause for an 8 s
 // grace (StratAmphibRepositionBoarders), then the fresh handshake retries.
+//----------------------------------------------------------------------------
+// AIBoost 28.12.2026 (user: "ПОСТОЯННО ЗАГРУЖАЮТСЯ И РАЗГРУЖАЮТСЯ") - exported
+// ownership predicates for HouseClass::AI_Attack (see LLMStrategist.h). The
+// vanilla naval loop runs every AI_Attack cycle (~5 s) with NO LLM gate: every
+// own vessel got Scatter(false,true,true) - which ends in
+// Assign_Destination(random adjacent cell), DRIVE.CPP:222 - plus a fresh
+// MISSION_GUARD_AREA. A craft holding a legal NavCom (or under way to the
+// scatter cell) answers RADIO_NEGATIVE to every RADIO_DOCKING poll
+// (VESSEL.CPP:1535), and a tank in MISSION_ENTER that gets anything but
+// RADIO_ROGER drops itself into Enter_Idle_Mode (FOOT.CPP:1827-1829). The op
+// re-issued the ENTER order, the tank walked back, the next scatter yanked it
+// out again: 584 board orders in 3.5 min moved cargo 4 -> 8 while the funnel
+// sampled entering == 0 - the wave flapped instead of loading. These
+// predicates let the vanilla loop skip exactly the craft the op owns and the
+// tanks walking to board them; everything else keeps vanilla behaviour.
+//----------------------------------------------------------------------------
+
+// True when v is one of the LSTs the amphib op collects: own (AI) house,
+// water-separated map, live VESSEL_TRANSPORT. Mirrors the wave-collection
+// filter in StratOrderAmphibOp, so "wave vessel" and "op-owned vessel" are the
+// same set by construction.
+bool LLMStrategist_IsAmphibWaveVessel(VesselClass* v)
+{
+	if (v == NULL || v->IsInLimbo) return false;
+	if (!Rule.AIUseLLM) return false;
+	if (*v != VESSEL_TRANSPORT) return false;
+	HouseClass* h = StratHouseOf(v);
+	if (h == NULL || h->IsHuman) return false;
+	return LLMStrategist_BasesWaterSeparated(h);
+}
+
+// True when u is a tank walking to board one of its house's op-owned LSTs:
+// MISSION_ENTER with the ArchiveTarget pointing at such a craft. Scattering or
+// re-parking such a unit (vanilla tank loop under directives that do not own
+// vehicles) cancels the boarding handshake the same way the naval scatter did.
+bool LLMStrategist_IsAmphibBoarder(UnitClass* u)
+{
+	if (u == NULL || u->IsInLimbo) return false;
+	if (u->Mission != MISSION_ENTER) return false;
+	if (!Rule.AIUseLLM) return false;
+	HouseClass* h = StratHouseOf(u);
+	if (h == NULL || h->IsHuman) return false;
+	if (!LLMStrategist_BasesWaterSeparated(h)) return false;
+	for (int i = 0; i < Vessels.Count(); i++) {
+		VesselClass* v = Vessels.Ptr(i);
+		if (!StratObjectAlive(v) || StratHouseOf(v) != h) continue;
+		if (*v != VESSEL_TRANSPORT) continue;
+		if (u->ArchiveTarget == v->As_Target()) return true;
+	}
+	return false;
+}
+
 static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 {
 	if (house == NULL || enemy == NULL) return;
@@ -5676,6 +5728,7 @@ static void StratOrderDefend(HouseClass* house, HouseClass* enemy)
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
 		if (u->Team) continue;
+		if (u->Mission == MISSION_ENTER) continue;	// boarding an LST (amphib op) - the op owns it, same skip as StratOrderTankRush
 		if (!StratIsCombatVehicle(u->Class->Type)) continue;
 		if (threatTarget != TARGET_NONE) {
 			if (u->Mission == MISSION_ATTACK && u->TarCom == threatTarget) continue;
