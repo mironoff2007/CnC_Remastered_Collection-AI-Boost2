@@ -4534,13 +4534,27 @@ static int StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlots
 // repeated order ticks do not churn them.
 static void StratAmphibOrderDischargedToAttack(HouseClass* house, HouseClass* enemy, CELL lstCell)
 {
+	// AIBoost 29.12.2026: the committed per-LST loop calls this EVERY tick for
+	// every LST near the enemy bank - cache the attack target per enemy house
+	// for 5 s instead of re-scanning the enemy building list on every call.
+	// A dead cached target falls through to a recompute (Target_Legal gate).
+	static TARGET cachedTgt[HOUSE_COUNT];
+	static DWORD cachedMs[HOUSE_COUNT];
+	DWORD now = GetTickCount();
 	TARGET atkTgt = TARGET_NONE;
-	BuildingClass* tb = StratFindTargetBuilding(enemy, "CONYARD");
-	if (tb != NULL) {
-		atkTgt = tb->As_Target();
+	if (cachedTgt[enemy->ID] != TARGET_NONE && Target_Legal(cachedTgt[enemy->ID]) &&
+		(LONG)(now - cachedMs[enemy->ID]) < 5000) {
+		atkTgt = cachedTgt[enemy->ID];
 	} else {
-		int ex = 0, ey = 0;
-		if (StratGetHouseBaseCell(enemy, ex, ey)) atkTgt = ::As_Target(XY_Cell(ex, ey));
+		BuildingClass* tb = StratFindTargetBuilding(enemy, "CONYARD");
+		if (tb != NULL) {
+			atkTgt = tb->As_Target();
+		} else {
+			int ex = 0, ey = 0;
+			if (StratGetHouseBaseCell(enemy, ex, ey)) atkTgt = ::As_Target(XY_Cell(ex, ey));
+		}
+		cachedTgt[enemy->ID] = atkTgt;
+		cachedMs[enemy->ID] = now;
 	}
 	if (atkTgt == TARGET_NONE) return;
 
@@ -4696,25 +4710,62 @@ static int StratAmphibRelocateStuckLSTs(HouseClass* house, VesselClass* const* w
 // 221) clears both sides (RADIO.CPP:159-162, TECHNO.CPP:993-996); the tank
 // re-polls on its own next Mission_Enter tick, the others stop being blocked.
 // Even during UNLOAD a held contact stalls the door (VESSEL.CPP:1890), so the
-// check runs for every phase.
+// check runs for every phase. The OVER_OUT goes out EVERY tick (29.12.2026:
+// it is what actually clears the contact and unblocks the next discharge);
+// only the log is deduped per LST to 5 s so a held contact does not storm
+// aiboost-transport.log.
 static void StratAmphibBreakStaleContact(HouseClass* house, VesselClass* lst)
 {
 	if (house == NULL || lst == NULL) return;
 	if (!lst->In_Radio_Contact()) return;
 	TechnoClass* p = lst->Contact_With_Whom();
 	bool valid = false;
-	if (p != NULL && p->What_Am_I() == RTTI_UNIT && !p->IsInLimbo) {
-		UnitClass* pu = (UnitClass*)p;
-		if (StratHouseOf(pu) == house && pu->Mission == MISSION_ENTER &&
-			pu->ArchiveTarget == lst->As_Target()) {
-			valid = true;
+	// AIBoost 29.12.2026: partner diagnostics for the release log - what is
+	// holding the contact (RTTI / mission / tethered / limbo / position).
+	int pRtti = -1, pMission = -1, pTether = -1, pLimbo = -1, pX = -1, pY = -1;
+	if (p != NULL) {
+		pRtti = (int)p->What_Am_I();
+		pMission = (int)p->Mission;
+		pTether = p->IsTethered ? 1 : 0;
+		pLimbo = p->IsInLimbo ? 1 : 0;
+		CELL pc = Coord_Cell(p->Center_Coord());
+		pX = Cell_X(pc);
+		pY = Cell_Y(pc);
+		if (p->What_Am_I() == RTTI_UNIT && !p->IsInLimbo) {
+			UnitClass* pu = (UnitClass*)p;
+			if (StratHouseOf(pu) == house && pu->Mission == MISSION_ENTER &&
+				pu->ArchiveTarget == lst->As_Target()) {
+				valid = true;
+			}
 		}
 	}
 	if (!valid) {
-		CELL lc = Coord_Cell(lst->Center_Coord());
+		// Per-LST 5 s log dedupe (the OVER_OUT itself stays per-tick).
+		TARGET lstTgt = lst->As_Target();
+		DWORD now = GetTickCount();
+		static TARGET logT[HOUSE_COUNT][STRAT_AMPH_MAX];
+		static DWORD logMs[HOUSE_COUNT][STRAT_AMPH_MAX];
+		bool fresh = false;
+		int slot = -1;
+		for (int k = 0; k < STRAT_AMPH_MAX; k++) {
+			if (logT[house->ID][k] == lstTgt && (LONG)(now - logMs[house->ID][k]) < 5000) {
+				fresh = true;
+				break;
+			}
+			if (slot < 0 && (logT[house->ID][k] == TARGET_NONE ||
+				(LONG)(now - logMs[house->ID][k]) >= 5000)) {
+				slot = k;
+			}
+		}
+		if (!fresh) {
+			if (slot < 0) slot = 0;
+			logT[house->ID][slot] = lstTgt;
+			logMs[house->ID][slot] = now;
+			CELL lc = Coord_Cell(lst->Center_Coord());
+			StratLogTransport("AmphibOp: house=%d LST(%d,%d) stale radio contact released (partner: rtti=%d mission=%d tethered=%d limbo=%d at(%d,%d))",
+				house->ID, Cell_X(lc), Cell_Y(lc), pRtti, pMission, pTether, pLimbo, pX, pY);
+		}
 		lst->Transmit_Message(RADIO_OVER_OUT);
-		StratLogTransport("AmphibOp: house=%d LST(%d,%d) stale radio contact released (partner not boarding)",
-			house->ID, Cell_X(lc), Cell_Y(lc));
 	}
 }
 
@@ -5242,6 +5293,21 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		// 1546-1570) and even blocks the unload door (VESSEL.CPP:1890).
 		StratAmphibBreakStaleContact(house, lst);
 
+		// AIBoost 29.12.2026 unload-speed fix (user: "podtuplivayut"): a
+		// discharged tank gets MISSION_MOVE to the cell it ALREADY stands on
+		// (VESSEL.CPP:1906-1907), so it parks on the placement cell and blocks
+		// the next discharge - the wave unloads one tank per radio cycle. Point
+		// every own combat vehicle within 8 cells of this LST at the enemy base
+		// WHILE the craft is still unloading, so discharged tanks walk off the
+		// beach immediately. Idempotent (already-attacking tanks are skipped)
+		// and the target lookup is TTL-cached, so the per-tick call is cheap.
+		if (st.waveCommitted && Target_Legal(st.landing)) {
+			CELL lt = As_Cell(st.landing);
+			if (StratCellGridDist(lx, ly, Cell_X(lt), Cell_Y(lt)) <= 10) {
+				StratAmphibOrderDischargedToAttack(house, enemy, lc);
+			}
+		}
+
 		// Sticky mooring home (relocation / reachable-shore rescue): drop it
 		// when the sorted wave slot now holds a different craft.
 		if (Target_Legal(st.homeT[w]) && st.homeWho[w] != lstTgt) {
@@ -5369,9 +5435,21 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			// vanilla engine owns the door / staging / re-attach state machine
 			// (VesselClass::Mission_Unload, VESSEL.CPP:1832).
 			if (lst->Mission != MISSION_UNLOAD) {
+				// AIBoost 29.12.2026: capture the pre-order mission state. The
+				// wave kept flipping out of UNLOAD (cargo=1 re-attach flap) and
+				// mission/queue/status/radio/NavCom at re-order time are what
+				// will identify the flipper in aiboost-transport.log.
+				int navX = -1, navY = -1;
+				if (lst->NavCom != TARGET_NONE) {
+					CELL nc = As_Cell(lst->NavCom);
+					navX = Cell_X(nc);
+					navY = Cell_Y(nc);
+				}
+				StratLogTransport("AmphibOp: house=%d LST(%d,%d) at landing cell (%d,%d), ordering UNLOAD (cargo=%d) pre: mission=%d queue=%d status=%d radio=%d navcom=(%d,%d)",
+					house->ID, lx, ly, Cell_X(As_Cell(landTgt)), Cell_Y(As_Cell(landTgt)), cargo[w],
+					(int)lst->Mission, (int)lst->MissionQueue, lst->Status,
+					lst->In_Radio_Contact() ? 1 : 0, navX, navY);
 				lst->Assign_Mission(MISSION_UNLOAD);
-				StratLogTransport("AmphibOp: house=%d LST(%d,%d) at landing cell (%d,%d), ordering UNLOAD (cargo=%d)",
-					house->ID, lx, ly, Cell_X(As_Cell(landTgt)), Cell_Y(As_Cell(landTgt)), cargo[w]);
 			}
 		}
 	}
@@ -6336,6 +6414,10 @@ static void StratOrderCruiserSiege(HouseClass* house, HouseClass* enemy, const S
 	for (int i = 0; i < Vessels.Count(); i++) {
 		VesselClass* v = Vessels.Ptr(i);
 		if (!StratObjectAlive(v) || StratHouseOf(v) != house) continue;
+		// AIBoost 29.12.2026: amphib-op LSTs belong to the op - re-tasking
+		// them onto the cruiser-siege target tears down their UNLOAD /
+		// boarding state machine mid-cycle (the wave flaps load/unload).
+		if (LLMStrategist_IsAmphibWaveVessel(v)) continue;
 		if (!v->Is_Weapon_Equipped()) continue;
 		if (v->Team) v->Team->Remove(v);
 		if (v->Mission == MISSION_ATTACK && v->TarCom == tgt) continue;
