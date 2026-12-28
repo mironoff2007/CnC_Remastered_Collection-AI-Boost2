@@ -284,6 +284,21 @@ static void StratLogInfo(const char* fmt, ...)
 	LLMStrategy_Log(buf);
 }
 
+// AIBoost 28.12 (user): transport boarding / unloading lifecycle lines go to
+// their OWN file (aiboost-transport.log, written by LLMStrategy_LogTransport)
+// instead of the interleaved action log / llm log, so the whole load -> fly ->
+// drop / discharge sequence of one transport can be followed in a single small
+// file. NOT mirrored anywhere else on purpose: that is what makes it separate.
+static void StratLogTransport(const char* fmt, ...)
+{
+	char buf[512];
+	va_list args;
+	va_start(args, fmt);
+	_vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, args);
+	va_end(args);
+	LLMStrategy_LogTransport(buf);
+}
+
 static void StratLogWarn(const char* fmt, ...)
 {
 	if (!AILog.IsEnabled()) return;
@@ -4455,7 +4470,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			st.transitSinceMs = now;
 			st.loadSinceMs = 0;
 			st.lastLogMs = 0;
-			StratLogInfo("AmphibOp: house=%d wave %s - %d LST(s), cargo %d/%d",
+			StratLogTransport("AmphibOp: house=%d wave %s - %d LST(s), cargo %d/%d",
 				house->ID,
 				allFull ? "committed FULL" : "committed with partial load (25 s window)",
 				waveN, totalCargo, totalMax);
@@ -4589,7 +4604,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			// (VesselClass::Mission_Unload, VESSEL.CPP:1832).
 			if (lst->Mission != MISSION_UNLOAD) {
 				lst->Assign_Mission(MISSION_UNLOAD);
-				StratLogInfo("AmphibOp: house=%d LST(%d,%d) at landing cell (%d,%d), ordering UNLOAD (cargo=%d)",
+				StratLogTransport("AmphibOp: house=%d LST(%d,%d) at landing cell (%d,%d), ordering UNLOAD (cargo=%d)",
 					house->ID, lx, ly, Cell_X(As_Cell(landTgt)), Cell_Y(As_Cell(landTgt)), cargo[w]);
 			}
 		}
@@ -4612,19 +4627,19 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 				st.loadAttempts++;
 				st.stuckSinceMs = 0;
 				st.repositionMs = now;
-				StratLogInfo("AmphibOp: house=%d loading stuck (cargo %d/%d, %d boarders) - repositioned %d, retrying boarding (attempt %ld)",
+				StratLogTransport("AmphibOp: house=%d loading stuck (cargo %d/%d, %d boarders) - repositioned %d, retrying boarding (attempt %ld)",
 					house->ID, totalCargo, totalMax, boarders, moved, (long)st.loadAttempts);
 				// Per-LST snapshot so a recurring stall is diagnosable from the
 				// log alone: position, mission, cargo, whether a stale mooring
 				// NavCom still blocks RADIO_DOCKING, the home/shore flags the
 				// GATHER phase keys on, and the mooring pool size (a pool smaller
 				// than the wave forces slot sharing -> blocked crafts).
-				StratLogInfo("AmphibOp: house=%d stuck wave: %d LST(s), mooring pool %d cell(s)", house->ID, waveN, poolN);
+				StratLogTransport("AmphibOp: house=%d stuck wave: %d LST(s), mooring pool %d cell(s)", house->ID, waveN, poolN);
 				for (int w = 0; w < waveN; w++) {
 					CELL lc2 = Coord_Cell(wave[w]->Center_Coord());
 					int hd = StratCellGridDist(Cell_X(lc2), Cell_Y(lc2),
 						Cell_X(As_Cell(mooreTgt[w])), Cell_Y(As_Cell(mooreTgt[w])));
-					StratLogInfo("AmphibOp: house=%d   LST#%d pos(%d,%d) mission=%d cargo=%d navcomLegal=%d homeDist=%d atShore=%d",
+					StratLogTransport("AmphibOp: house=%d   LST#%d pos(%d,%d) mission=%d cargo=%d navcomLegal=%d homeDist=%d atShore=%d",
 						house->ID, w, Cell_X(lc2), Cell_Y(lc2), (int)wave[w]->Mission, cargo[w],
 						Target_Legal(wave[w]->NavCom) ? 1 : 0, hd,
 						StratAmphibLstAtShore(wave[w]) ? 1 : 0);
@@ -4638,7 +4653,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 				st.lastLogMs = now;
 			} else if ((LONG)(now - st.lastLogMs) >= 30000) {
 				st.lastLogMs = 0;
-				StratLogInfo("AmphibOp: house=%d wave idle (cargo %d/%d, no boarders en route)",
+				StratLogTransport("AmphibOp: house=%d wave idle (cargo %d/%d, no boarders en route)",
 					house->ID, totalCargo, totalMax);
 			}
 		}
@@ -4657,7 +4672,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		if (st.loadSinceMs == 0) {
 			st.loadSinceMs = now;			// start the unload-stuck window
 		} else if ((LONG)(now - st.loadSinceMs) >= 20000) {
-			StratLogInfo("AmphibOp: house=%d UNLOAD stuck (wave cargo=%d, 20s elapsed) - no suitable adjacent cell?",
+			StratLogTransport("AmphibOp: house=%d UNLOAD stuck (wave cargo=%d, 20s elapsed) - no suitable adjacent cell?",
 				house->ID, totalCargo);
 			st.loadSinceMs = 0;
 		}
@@ -4688,7 +4703,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		st.repositionMs = 0;
 		st.loadSinceMs = 0;
 		st.lastCargo = 0;
-		StratLogInfo("AmphibOp: house=%d wave discharged (%d LSTs) - fleet sailing home to reload",
+		StratLogTransport("AmphibOp: house=%d wave discharged (%d LSTs) - fleet sailing home to reload",
 			house->ID, waveN);
 	}
 }
@@ -5114,7 +5129,7 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 			g_TanyaDropIdleSinceMs[id] = 0;   // transport is busy, not idle at base
 			if (!g_TanyaDropLoaded[id]) {
 				g_TanyaDropLoaded[id] = true;
-				StratLogInfo("TanyaDrop: house=%d Chinook loaded, flying to LZ", id);
+				StratLogTransport("TanyaDrop: house=%d Chinook loaded, flying to LZ", id);
 			}
 			if (!haveDest) {
 				// Every non-ally house is base-less (or the directive enemy is a
@@ -5122,7 +5137,7 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 				// parking the loaded Chinook forever (24.12 18:56 game).
 				if ((DWORD)(now - g_TanyaDropNoDestLogMs[id]) >= 10000u) {
 					g_TanyaDropNoDestLogMs[id] = now;
-					StratLogInfo("TanyaDrop: house=%d Chinook loaded but NO enemy destination - holding", id);
+					StratLogTransport("TanyaDrop: house=%d Chinook loaded but NO enemy destination - holding", id);
 				}
 				continue;
 			}
@@ -5181,7 +5196,7 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 				}
 				if ((DWORD)(now - g_TanyaDropHoldLogMs[id]) >= 10000u) {
 					g_TanyaDropHoldLogMs[id] = now;
-					StratLogInfo("TanyaDrop: house=%d HOLDING drop - no LZ clear of enemy AA (threats=%d, bestScore=%ld, held=%lds%s)",
+					StratLogTransport("TanyaDrop: house=%d HOLDING drop - no LZ clear of enemy AA (threats=%d, bestScore=%ld, held=%lds%s)",
 						id, drop.nThreats, drop.bestScore,
 						(long)((now - g_TanyaDropHoldSinceMs[id]) / 1000),
 						drop.found ? "" : ", no clear cell near target");
@@ -5190,7 +5205,7 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 			}
 			if (forceDrop && (DWORD)(now - g_TanyaDropHoldLogMs[id]) >= 10000u) {
 				g_TanyaDropHoldLogMs[id] = now;
-				StratLogInfo("TanyaDrop: house=%d FORCING drop at least-bad LZ after %lds of holding (threats=%d, bestScore=%ld%s)",
+				StratLogTransport("TanyaDrop: house=%d FORCING drop at least-bad LZ after %lds of holding (threats=%d, bestScore=%ld%s)",
 					id, (long)((now - g_TanyaDropHoldSinceMs[id]) / 1000), drop.nThreats, drop.bestScore,
 					drop.found ? "" : ", no clear cell near target");
 			}
@@ -5280,7 +5295,7 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 			// RADIO_DOCKING handler refuses while flying). Log it, throttled.
 			if ((DWORD)(now - g_TanyaDropHeightLogMs[id]) >= 10000u) {
 				g_TanyaDropHeightLogMs[id] = now;
-				StratLogInfo("TanyaDrop: house=%d Chinook airborne (Height=%d, mission=%d, tethered=%d), routing home to land before boarding",
+				StratLogTransport("TanyaDrop: house=%d Chinook airborne (Height=%d, mission=%d, tethered=%d), routing home to land before boarding",
 					id, a->Height, a->Mission, a->IsTethered ? 1 : 0);
 			}
 			continue;
@@ -5319,7 +5334,7 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 					}
 					if ((DWORD)(now - g_TanyaDropParkLogMs[id]) >= 10000u) {
 						g_TanyaDropParkLogMs[id] = now;
-						StratLogInfo("TanyaDrop: house=%d moving Chinook off helipad to park cell (dHome=%d, tethered=%d) - recall waits until it lands clear",
+						StratLogTransport("TanyaDrop: house=%d moving Chinook off helipad to park cell (dHome=%d, tethered=%d) - recall waits until it lands clear",
 							id, dHome, a->IsTethered ? 1 : 0);
 					}
 					continue;
@@ -5373,12 +5388,12 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 			StratOrderLoadPassenger(best, a);
 			if ((DWORD)(now - g_TanyaRecallLogMs[id]) >= 10000u) {
 				g_TanyaRecallLogMs[id] = now;
-				StratLogInfo("TanyaDrop: house=%d recalling Tanya to idle Chinook (dist=%d, free=%d engaged=%d%s)",
+				StratLogTransport("TanyaDrop: house=%d recalling Tanya to idle Chinook (dist=%d, free=%d engaged=%d%s)",
 					id, bestDist, freeCount, engagedCount, recallEngaged ? ", engaged recalled: idle > 60s" : "");
 			}
 		} else if ((DWORD)(now - g_TanyaDropIdleLogMs[id]) >= 10000u) {
 			g_TanyaDropIdleLogMs[id] = now;
-			StratLogInfo("TanyaDrop: house=%d Chinook idle at base but no Tanya available (free=%d engaged=%d boarding=%d chinkH=%d chinkMission=%d tethered=%d)",
+			StratLogTransport("TanyaDrop: house=%d Chinook idle at base but no Tanya available (free=%d engaged=%d boarding=%d chinkH=%d chinkMission=%d tethered=%d)",
 				id, freeCount, engagedCount, boardingInProgress ? 1 : 0, a->Height, a->Mission, a->IsTethered ? 1 : 0);
 		}
 	}
@@ -5389,7 +5404,7 @@ static void StratOrderTanyaDrop(HouseClass* house, HouseClass* enemy, const Stra
 	// aboard (transport gone).
 	if (g_TanyaDropLoaded[id] && !anyCargo) {
 		g_TanyaDropLoaded[id] = false;
-		StratLogInfo(foundTransport
+		StratLogTransport(foundTransport
 			? "TanyaDrop: house=%d drop cycle complete (passenger unloaded, Chinook empty again)"
 			: "TanyaDrop: house=%d Chinook LOST with passenger aboard",
 			id);

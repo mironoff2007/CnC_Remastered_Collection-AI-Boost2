@@ -111,15 +111,17 @@ int LLMStrategy_GetLastWaterPercent(void)
 // Small helpers
 // ---------------------------------------------------------------------------
 
-static void LLM_Debug_Log(bool enabled, const char* text)
+// Append one timestamped line to an auxiliary log file next to the game exe
+// (same location logic as aiboost-action.log via AILoggerClass::ResolvePath).
+static void LLM_Append_Aux_Log(const char* file_name, const char* text)
 {
-	if (!enabled || text == NULL) return;
+	if (text == NULL) return;
 
 	SYSTEMTIME st;
 	GetLocalTime(&st);
 
 	char path[600];
-	LLM_Aux_Path("aiboost-llm.log", path, sizeof(path));
+	LLM_Aux_Path(file_name, path, sizeof(path));
 
 	FILE* f = fopen(path, "a+");
 	if (f) {
@@ -129,13 +131,29 @@ static void LLM_Debug_Log(bool enabled, const char* text)
 		fclose(f);
 	} else {
 		int err = errno;
-		LLM_LOG(AI_LOG_ERROR, "LLM_Debug_Log: cannot open %s (errno=%d)", path, err);
+		LLM_LOG(AI_LOG_ERROR, "LLM aux log: cannot open %s (errno=%d)", path, err);
 	}
+}
+
+static void LLM_Debug_Log(bool enabled, const char* text)
+{
+	if (!enabled) return;
+	LLM_Append_Aux_Log("aiboost-llm.log", text);
 }
 
 void LLMStrategy_Log(const char* text)
 {
 	LLM_Debug_Log(Rule.AILLMDebug, text);
+}
+
+// AIBoost 28.12 (user): transport boarding / unloading lifecycle (Tanya ->
+// Chinook, tanks -> LST, load / drop / discharge events) goes to its own file
+// aiboost-transport.log, ALWAYS on (no debug-rule gate): the main action log
+// interleaves hundreds of unrelated events per minute and the user asked for
+// a dedicated, easy-to-grep trace of load/unload activity.
+void LLMStrategy_LogTransport(const char* text)
+{
+	LLM_Append_Aux_Log("aiboost-transport.log", text);
 }
 
 static const char* LLM_Navy_Decision_Name(int decision)

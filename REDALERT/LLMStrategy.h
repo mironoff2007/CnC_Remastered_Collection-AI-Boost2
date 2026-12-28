@@ -43,6 +43,9 @@ int LLMStrategy_GetLastWaterPercent(void);
 
 // Appends a message to aiboost-llm.log when AILLMDebug is enabled.
 void LLMStrategy_Log(const char* text);
+// Appends a message to aiboost-transport.log (always on): the dedicated
+// trace of transport boarding / unloading lifecycle events.
+void LLMStrategy_LogTransport(const char* text);
 
 // Low-level transport helpers shared with LLMStrategist.cpp (the async
 // macro-strategist layer). They wrap the static implementations in
