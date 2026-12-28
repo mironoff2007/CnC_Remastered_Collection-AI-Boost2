@@ -141,8 +141,10 @@ static DWORD			g_AirStrikeHoldLogMs[HOUSE_COUNT] = {0};
 // tanks or a dominating nearby enemy fleet -> the dock builds other naval.
 // waveCommitted: the wave is in TRANSIT / UNLOAD (false = still gathering at
 //                the home shore).
-// waveLoadMs:    freeze window - when the first cargo of the wave boarded
-//                (0 = none); 25 s after this the wave commits even if not full.
+// noProgressMs:  when total wave cargo last FAILED to change (0 = cargo is
+//                still moving / the wave is full): 120 s without a single
+//                attachment and the wave commits with what it has instead of
+//                holding forever.
 // stuckSinceMs / repositionMs: boarder-jitter handling (user 27.12: "иногда
 //                танки дергаются туда-сюда и не загружаются, тогда надо
 //                подвинуть и снова попытаться загрузить"): when no cargo
@@ -156,7 +158,7 @@ struct StratAmphibOpState {
 	DWORD loadSinceMs;        // UNLOAD-stuck window start (committed phase, 0 = none)
 	DWORD loadAttempts;       // consecutive stuck loading windows (R3.2 diagnostics)
 	DWORD transitSinceMs;     // when the wave committed to sailing (diagnostics)
-	DWORD waveLoadMs;         // freeze window: when the first wave cargo boarded (0 = none)
+	DWORD noProgressMs;       // when cargo stopped changing (0 = progress / full)
 	DWORD stuckSinceMs;       // when loading progress stalled (0 = not stalled)
 	DWORD repositionMs;       // last boarder-reposition event (0 = never; 8 s grace)
 	int lastCargo;            // last observed total wave cargo (progress detection)
@@ -164,7 +166,7 @@ struct StratAmphibOpState {
 	bool waveCommitted;       // the wave is in TRANSIT / UNLOAD (false = gathering)
 	StratAmphibOpState() : landing(TARGET_NONE), lastLogMs(0), loadSinceMs(0),
 		loadAttempts(0), transitSinceMs(0),
-		waveLoadMs(0), stuckSinceMs(0), repositionMs(0),
+		noProgressMs(0), stuckSinceMs(0), repositionMs(0),
 		lastCargo(0), hadLst(false), waveCommitted(false) {}
 };
 static StratAmphibOpState g_AmphibOp[HOUSE_COUNT];
@@ -4140,6 +4142,31 @@ static bool StratAmphibLstAtShore(VesselClass* lst)
 	return false;
 }
 
+// Single source of truth for "is this unit eligible to board the wave": the
+// filter StratAmphibLoadLST uses to pick boarders AND the wave-commit decision
+// uses to answer "is there anybody left to load?" (28.12.2026). Skips: dead /
+// enemy units, non-combat vehicles (infantry is NEVER ordered aboard - user
+// decision 26.12), harvester guards, units attached as a passenger elsewhere,
+// units already boarding ANY craft of the wave (sister LSTs must not
+// double-order the same tank - that flapping is the boarder-jitter the user
+// reported on 27.12), and units actively fighting a target.
+static bool StratAmphibIsBoardCandidate(HouseClass* house, UnitClass* u,
+	VesselClass* const* wave, int waveN)
+{
+	if (u == NULL) return false;
+	if (!StratObjectAlive(u) || StratHouseOf(u) != house) return false;
+	if (!StratIsCombatVehicle(u->Class->Type)) return false;
+	if (StratIsHarvGuard(house, u)) return false;
+	if (u->Is_Something_Attached()) return false;                  // passenger elsewhere
+	if (u->Mission == MISSION_ENTER) {
+		for (int w = 0; w < waveN; w++) {
+			if (u->ArchiveTarget == wave[w]->As_Target()) return false;
+		}
+	}
+	if (u->Mission == MISSION_ATTACK && Target_Legal(u->TarCom)) return false;
+	return true;
+}
+
 // Orders the nearest idle combat vehicles to board the LST, up to the number of
 // slots still free AFTER accounting for tanks already walking aboard (the engine
 // only accepts Max_Passengers, so over-ordering would just waste RADIO_NEGATIVE
@@ -4189,21 +4216,7 @@ static void StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlot
 	std::vector<Cand> cands;
 	for (int i = 0; i < Units.Count(); i++) {
 		UnitClass* u = Units.Ptr(i);
-		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
-		if (!StratIsCombatVehicle(u->Class->Type)) continue;
-		if (StratIsHarvGuard(house, u)) continue;
-		if (u->Is_Something_Attached()) continue;                          // passenger elsewhere
-		if (u->Mission == MISSION_ENTER) {
-			// 27.12.2026: skip tanks boarding ANY craft of the wave, not just
-			// this one - otherwise sister LSTs double-order the same tank and
-			// it flaps between approaches.
-			bool towardWave = false;
-			for (int w = 0; w < waveN; w++) {
-				if (u->ArchiveTarget == wave[w]->As_Target()) { towardWave = true; break; }
-			}
-			if (towardWave) continue;
-		}
-		if (u->Mission == MISSION_ATTACK && Target_Legal(u->TarCom)) continue;   // actively fighting (R3)
+		if (!StratAmphibIsBoardCandidate(house, u, wave, waveN)) continue;
 		CELL uc = Coord_Cell(u->Center_Coord());
 		Cand c;
 		c.dist = StratCellGridDist(Cell_X(uc), Cell_Y(uc), Cell_X(lc), Cell_Y(lc));
@@ -4328,8 +4341,9 @@ static int StratAmphibRepositionBoarders(HouseClass* house, VesselClass* const* 
 // транспорт, надо все пачкой загрузить и все разгрузить") - every live own
 // LST boards at the home shore (each gets its own mooring slot from a pool
 // near the dock, so the fleet never has to stack on one cell), the wave
-// commits together (all LSTs full, or the 25 s freeze window expired ->
-// sail partial), sails to ONE shared landing cell and unloads together.
+// commits together ONLY when every craft is full (or nobody is left to
+// board, or loading stalled 120 s - 28.12.2026), sails to ONE shared landing
+// cell and unloads together.
 // When every craft is empty again the discharged tanks get attack orders and
 // the fleet sails home to reload - the next wave starts immediately.
 // The op derives its phase from the LSTs' condition every order tick, so a
@@ -4390,7 +4404,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		// waited); the stateless gate has no such failure mode.
 		st.waveCommitted = false;
 		st.landing = TARGET_NONE;
-		st.waveLoadMs = 0;
+		st.noProgressMs = 0;
 		st.stuckSinceMs = 0;
 		st.repositionMs = 0;
 		st.loadSinceMs = 0;
@@ -4452,27 +4466,46 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 	}
 
 	// ---- wave commit decision (GATHER -> TRANSIT) ------------------------------
-	// Commit FULL when every craft is full; otherwise commit with the first
-	// cargo after 25 s (freeze window) so the wave never waits forever.
+	// 28.12.2026 (user: "стоит 3 транспорта, загружает 2 не полностью и
+	// отправляет, он должен грузить полностью и все разом отправлять"): the
+	// wave now leaves ONLY when every craft is FULL, or when there is nobody
+	// left to load (no candidate unit and no boarder walking), or after a
+	// 120 s total loading stall. The old 25 s freeze window from the first
+	// cargo committed the wave while half the fleet was still walking - and
+	// it was even SHORTER than the 30 s + 8 s boarder-reposition cycle below,
+	// so a single handshake stall guaranteed a partial departure.
 	bool graceActive = (st.repositionMs != 0 && (LONG)(now - st.repositionMs) < 8000);
 	if (!st.waveCommitted) {
 		bool allFull = true;
 		for (int w = 0; w < waveN; w++) {
 			if (cargo[w] < wave[w]->Class->Max_Passengers()) { allFull = false; break; }
 		}
-		if (totalCargo > 0) {
-			if (st.waveLoadMs == 0) st.waveLoadMs = now;	// freeze window opens
-		} else {
-			st.waveLoadMs = 0;
+		// Units still eligible to board (same filter the board orders use) and
+		// boarders already walking aboard: when both are empty the wave is as
+		// full as it will ever get - depart together instead of waiting.
+		int candidates = 0;
+		for (int i = 0; i < Units.Count(); i++) {
+			if (StratAmphibIsBoardCandidate(house, Units.Ptr(i), wave, waveN)) candidates++;
 		}
-		if (allFull || (st.waveLoadMs != 0 && (LONG)(now - st.waveLoadMs) >= 25000)) {
+		bool nobodyLeft = (totalCargo > 0 && !allFull && candidates == 0 && boarders == 0);
+		// Stall watchdog: 120 s without a single attachment (the reposition
+		// cycle keeps retrying meanwhile; this is the last-resort release so a
+		// permanently broken handshake cannot hold the invasion forever).
+		if (totalCargo != st.lastCargo) {
+			st.noProgressMs = 0;
+		} else if (st.noProgressMs == 0 && totalCargo < totalMax) {
+			st.noProgressMs = now;
+		}
+		bool stalled = (st.noProgressMs != 0 && (LONG)(now - st.noProgressMs) >= 120000);
+		if (allFull || nobodyLeft || stalled) {
 			st.waveCommitted = true;
 			st.transitSinceMs = now;
 			st.loadSinceMs = 0;
 			st.lastLogMs = 0;
 			StratLogTransport("AmphibOp: house=%d wave %s - %d LST(s), cargo %d/%d",
 				house->ID,
-				allFull ? "committed FULL" : "committed with partial load (25 s window)",
+				allFull ? "committed FULL" :
+				(nobodyLeft ? "committed - no boarders left" : "committed PARTIAL (loading stalled 120 s)"),
 				waveN, totalCargo, totalMax);
 		}
 	}
@@ -4698,7 +4731,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		}
 		st.waveCommitted = false;
 		st.landing = TARGET_NONE;
-		st.waveLoadMs = 0;
+		st.noProgressMs = 0;
 		st.stuckSinceMs = 0;
 		st.repositionMs = 0;
 		st.loadSinceMs = 0;
