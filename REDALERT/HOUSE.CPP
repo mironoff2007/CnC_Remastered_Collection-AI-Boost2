@@ -9035,11 +9035,10 @@ int HouseClass::AI_Vessel(void)
 	// production for the amphibious op. On water-separated (island) maps the
 	// ground wave can NEVER reach the enemy, so the transport must be built
 	// regardless of naval-war detection, the AIMaxNavalNr ini cap or the 90%
-	// skip below. Capped at 3 live LSTs (27.12.2026 wave size - user wants the
-	// whole fleet loaded and unloaded at once: "надо все пачкой загрузить");
-	// the engine MaxVessel cap and the production-ban watchdog
-	// (Is_Vessel_Build_Banned, checked inside LLMStrategist_AmphibOpArmed)
-	// still apply.
+	// skip below. Live-LST target: LLMStrategist_DesiredTransports (ceil of
+	// the stranded home-island tank count / 5, clamped to [3, 8]); the engine
+	// MaxVessel cap and the production-ban watchdog (Is_Vessel_Build_Banned,
+	// checked inside LLMStrategist_AmphibOpArmed) still apply.
 	if (!IsHuman && LLMStrategist_AmphibOpArmed(this)) {
 		// 27.12.2026: count what the op actually waves over (alive, own house,
 		// not in limbo) instead of Is_Recruitable - a wave LST holding in
@@ -9047,13 +9046,18 @@ int HouseClass::AI_Vessel(void)
 		// and the old count made the gate see live LSTs=0 next to living
 		// transports, force-building duplicates (27.12 game: 4 LSTs, 1 used).
 		int lstCount = LLMStrategist_CountLiveTransports(this);
-		if (lstCount < 3 && (int)CurVessels < Control.MaxVessel &&
+		// AIBoost 28.12.2026: fleet target scales with the stranded home-island
+		// tank count (ceil(stranded / 5), clamped to [3, 8]) instead of the
+		// fixed cap of 3 - two 3-LST waves left most of a big tank army idle
+		// on the island (user: "транспорта ... мало так").
+		int lstTarget = LLMStrategist_DesiredTransports(this);
+		if (lstCount < lstTarget && (int)CurVessels < Control.MaxVessel &&
 			Can_Build(&VesselTypeClass::As_Reference(VESSEL_TRANSPORT), ActLike) &&
 			VesselTypeClass::As_Reference(VESSEL_TRANSPORT).Cost_Of() <= Available_Money()) {
 			BuildVessel = VESSEL_TRANSPORT;
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
-					"AmphibOp: house=%d force-building LST (live LSTs=%d)", (int)ID, lstCount);
+					"AmphibOp: house=%d force-building LST (live LSTs=%d, target=%d)", (int)ID, lstCount, lstTarget);
 			}
 			return(TICKS_PER_SECOND);
 		}

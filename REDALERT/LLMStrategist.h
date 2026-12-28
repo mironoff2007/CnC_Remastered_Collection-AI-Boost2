@@ -170,6 +170,11 @@ bool LLMStrategist_AmphibOpArmed(HouseClass* house);
 // over-built transports.
 int LLMStrategist_CountLiveTransports(HouseClass* house);
 
+// Fleet target for the forced-LST gate (AIBoost 28.12.2026): ceil(stranded
+// home-island tanks / 5), clamped to [3, 8]. One LST carries 5 tanks, so a
+// large stranded tank army needs more than the old fixed 3 transports.
+int LLMStrategist_DesiredTransports(HouseClass* house);
+
 //----------------------------------------------------------------------------
 // Air-wing pad doctrine gates (consumed by HouseClass::AI_Building).
 //----------------------------------------------------------------------------
