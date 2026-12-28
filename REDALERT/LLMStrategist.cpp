@@ -164,6 +164,26 @@ static DWORD			g_AirStrikeHoldLogMs[HOUSE_COUNT] = {0};
 //                is moved to a fresh approach cell next to its LST
 //                (repositionMs) and the board orders pause for an 8 s grace so
 //                the fresh handshake can run from the new position.
+// repositionFails / lastRepositionCargo (28.12.2026, user: "отправил, но
+//                долго стояли"): dead-handshake escalation. A reposition that
+//                produces NO cargo gain increments the streak; streak 1 ->
+//                relocate the dead LSTs to free mooring slots
+//                (StratAmphibRelocateStuckLSTs), streak 2 -> commit PARTIAL
+//                instead of burning the whole 240 s cap. The 28.12 game lost
+//                ~2.5 min this way: LST#2 stacked on its sister's cell, four
+//                boarders polled RADIO_DOCKING for two minutes (the LST holds
+//                radio contact with ONE tank and answers everyone else
+//                "standby" ROGER - VESSEL.CPP:1546-1570) while the stall timer
+//                stayed disarmed (boarders > 0) and only the cap saved the wave.
+// homeT[w]: sticky per-slot mooring target - a relocated craft keeps its new
+//                free slot as home for the wave so the gather gate does not
+//                drag it straight back (TARGET_NONE = use the pool assignment).
+// landT[w]: per-LST landing cell (28.12.2026): the whole fleet used to sail to
+//                ONE shared cell and stack on the beach - the stacked craft's
+//                UNLOAD kept aborting because every standable adjacent cell was
+//                occupied by the sister's disembarking tanks
+//                (VesselClass::Desired_Load_Dir, VESSEL.CPP:1721). Each LST now
+//                gets a distinct shore cell within 4 of the shared landing.
 struct StratAmphibOpState {
 	TARGET landing;           // shared enemy-bank discharge cell (TARGET_NONE = not picked yet)
 	DWORD lastLogMs;          // throttle for the waiting / stuck diagnostic logs
@@ -178,13 +198,18 @@ struct StratAmphibOpState {
 	DWORD stuckSinceMs;       // when loading progress stalled (0 = not stalled)
 	DWORD repositionMs;       // last boarder-reposition event (0 = never; 8 s grace)
 	int lastCargo;            // last observed total wave cargo (progress detection)
+	int repositionFails;      // consecutive repositions with no cargo gain (dead-handshake escalation)
+	int lastRepositionCargo;  // wave cargo at the last reposition event (gain detection)
+	TARGET homeT[8];          // sticky per-slot mooring target (relocation; TARGET_NONE = pool slot)
+	TARGET landT[8];          // per-LST landing cell (distinct shore cells; TARGET_NONE = st.landing)
 	bool hadLst;              // the op ever had a live LST (gate: first-LST vs loss)
 	bool waveCommitted;       // the wave is in TRANSIT / UNLOAD (false = gathering)
 	StratAmphibOpState() : landing(TARGET_NONE), lastLogMs(0), loadSinceMs(0),
 		loadAttempts(0), transitSinceMs(0),
 		noProgressMs(0), gatherSinceMs(0), gatherOrders(0), stuckSinceMs(0), repositionMs(0),
-		lastCargo(0), hadLst(false), waveCommitted(false) {
-		for (int i = 0; i < 8; i++) { stuckTgt[i] = TARGET_NONE; stuckMs[i] = 0; }
+		lastCargo(0), repositionFails(0), lastRepositionCargo(0),
+		hadLst(false), waveCommitted(false) {
+		for (int i = 0; i < 8; i++) { stuckTgt[i] = TARGET_NONE; stuckMs[i] = 0; homeT[i] = TARGET_NONE; landT[i] = TARGET_NONE; }
 	}
 };
 static StratAmphibOpState g_AmphibOp[HOUSE_COUNT];
@@ -4405,6 +4430,73 @@ static int StratAmphibRepositionBoarders(HouseClass* house, VesselClass* const* 
 	return moved;
 }
 
+//----------------------------------------------------------------------------
+// AIBoost 28.12.2026 (user: "отправил, но долго стояли") - dead-handshake LST
+// relocation. Moving the boarders around does NOT reset the LST side of the
+// docking handshake: the transport only ever coordinates the ONE tank it holds
+// radio contact with and answers every other polling tank "standby" ROGER
+// (VESSEL.CPP:1546-1570), so when two wave LSTs end up stacked (28.12 game:
+// LST#2 sat ON its sister's cell, two cells off its own slot) their shared
+// staging cells stay contested and the handshake can die for minutes while
+// boarders keep polling - the wave then waited for the whole 240 s cap.
+// Moving the CRAFT resets everything: IsDriving makes every boarder drop out
+// cleanly (RADIO_NEGATIVE - VESSEL.CPP:1535), and a fresh mooring cell means
+// fresh adjacent staging cells and a fresh RADIO_DOCKING handshake.
+//
+// For every stuck LST (free slots AND boarders en route) pick the nearest
+// mooring-pool cell that is not the craft's current cell and stays >= 2 cells
+// from every other wave LST (the same spread rule the slot assignment uses);
+// make it the craft's sticky home (st.homeT[w]) so the gather gate does not
+// drag it straight back to the blocked slot. Returns the number relocated.
+//----------------------------------------------------------------------------
+static int StratAmphibRelocateStuckLSTs(HouseClass* house, VesselClass* const* wave, int waveN,
+	const CELL* pool, int poolN, StratAmphibOpState& st)
+{
+	int relocated = 0;
+	for (int w = 0; w < waveN; w++) {
+		VesselClass* lst = wave[w];
+		if (lst == NULL || lst->IsInLimbo) continue;
+		if (lst->How_Many() >= lst->Class->Max_Passengers()) continue;	// full - nothing to fix
+
+		int enRoute = 0;
+		for (int i = 0; i < Units.Count(); i++) {
+			UnitClass* u = Units.Ptr(i);
+			if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+			if (u->Mission == MISSION_ENTER && u->ArchiveTarget == lst->As_Target()) enRoute++;
+		}
+		if (enRoute == 0) continue;	// nobody trying to board - not a dead handshake
+
+		CELL lc = Coord_Cell(lst->Center_Coord());
+		CELL best = 0;
+		bool found = false;
+		int bestDist = 0x7FFFFFFF;
+		for (int p = 0; p < poolN; p++) {
+			CELL c = pool[p];
+			if (Cell_X(c) == Cell_X(lc) && Cell_Y(c) == Cell_Y(lc)) continue;
+			bool ok = true;
+			for (int v = 0; v < waveN; v++) {
+				if (v == w) continue;
+				CELL vc = Coord_Cell(wave[v]->Center_Coord());
+				if (StratCellGridDist(Cell_X(c), Cell_Y(c), Cell_X(vc), Cell_Y(vc)) < 2) { ok = false; break; }
+			}
+			if (!ok) continue;
+			int d = StratCellGridDist(Cell_X(c), Cell_Y(c), Cell_X(lc), Cell_Y(lc));
+			if (d < bestDist) { bestDist = d; best = c; found = true; }
+		}
+		if (!found) continue;	// no free spread slot - leave the craft alone
+
+		st.homeT[w] = ::As_Target(best);
+		st.stuckTgt[w] = TARGET_NONE;	// fresh 20 s pin window at the new slot
+		st.stuckMs[w] = 0;
+		lst->Assign_Destination(st.homeT[w]);
+		lst->Assign_Mission(MISSION_MOVE);
+		StratLogTransport("AmphibOp: house=%d LST(%d,%d) dead handshake (%d boarders en route) - relocating to free slot (%d,%d)",
+			house->ID, Cell_X(lc), Cell_Y(lc), enRoute, Cell_X(best), Cell_Y(best));
+		relocated++;
+	}
+	return relocated;
+}
+
 // Main amphib-op state machine, run as a parallel operation from
 // StratApplyDirective on water-separated (island) maps. 27.12.2026 rewrite:
 // the op runs the WHOLE fleet as one wave (user: "загружает только один
@@ -4591,7 +4683,9 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		st.repositionMs = 0;
 		st.loadSinceMs = 0;
 		st.lastCargo = 0;
-		for (int i = 0; i < 8; i++) { st.stuckTgt[i] = TARGET_NONE; st.stuckMs[i] = 0; }
+		st.repositionFails = 0;
+		st.lastRepositionCargo = 0;
+		for (int i = 0; i < 8; i++) { st.stuckTgt[i] = TARGET_NONE; st.stuckMs[i] = 0; st.homeT[i] = TARGET_NONE; st.landT[i] = TARGET_NONE; }
 		return;
 	}
 	st.hadLst = true;
@@ -4715,9 +4809,15 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		// "no boarders" then lied).
 		// totalCargo > 0 required: an empty wave with no candidates is the
 		// production gate's problem, not a loading stall.
+		// A relocating craft is under way to its fresh slot - movement IS
+		// progress, the stall window must not fire on it (28.12.2026).
+		bool anyLstDriving = false;
+		for (int w = 0; w < waveN; w++) {
+			if (wave[w]->IsDriving) { anyLstDriving = true; break; }
+		}
 		if (totalCargo != st.lastCargo) {
 			st.noProgressMs = 0;
-		} else if (boarders > 0) {
+		} else if (boarders > 0 || anyLstDriving) {
 			st.noProgressMs = 0;
 		} else if (st.noProgressMs == 0 && totalCargo > 0 && totalCargo < totalMax) {
 			st.noProgressMs = now;
@@ -4727,18 +4827,29 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		// forever (28.12 game: 3/10 -> 10/15 over 15 minutes, user quit watching)
 		// still sails instead of freezing the whole op.
 		bool timeUp = ((LONG)(now - st.gatherSinceMs) >= 240000);
-		if (allFull || nobodyLeft || stalled || timeUp) {
+		// 28.12.2026 (user: "отправил, но долго стояли"): two consecutive
+		// repositions with ZERO cargo gain while boarders walk = the docking
+		// handshake is dead (stacked LST / radio-contact deadlock - the LST
+		// coordinates one ghost tank and answers everyone else "standby").
+		// Depart with what is aboard instead of burning the 240 s cap; the
+		// relocation attempt (streak 1) already had its chance by now.
+		bool handshakeDead = (st.repositionFails >= 2);
+		if (allFull || nobodyLeft || stalled || timeUp || handshakeDead) {
 			st.waveCommitted = true;
 			st.transitSinceMs = now;
 			st.loadSinceMs = 0;
 			st.lastLogMs = 0;
 			st.gatherSinceMs = 0;
+			st.repositionFails = 0;
+			st.lastRepositionCargo = 0;
 			for (int i = 0; i < 8; i++) { st.stuckTgt[i] = TARGET_NONE; st.stuckMs[i] = 0; }
 			StratLogTransport("AmphibOp: house=%d wave %s - %d LST(s), cargo %d/%d, board orders %ld, candidates %d (combat %d: harv %d attached %d entering %d attacking %d)",
 				house->ID,
 				allFull ? "committed FULL" :
 				(nobodyLeft ? "committed - no boarders left" :
-				(stalled ? "committed PARTIAL (loading stalled 60 s)" : "committed PARTIAL (gathering time limit 240 s)")),
+				(stalled ? "committed PARTIAL (loading stalled 60 s)" :
+				(handshakeDead ? "committed PARTIAL (boarding handshake dead)" :
+				"committed PARTIAL (gathering time limit 240 s)"))),
 				waveN, totalCargo, totalMax, (long)st.gatherOrders, candidates,
 				funnel.combat, funnel.harv, funnel.attached, funnel.entering, funnel.attacking);
 			// Per-LST snapshot (28.12.2026): the PARTIAL commits could not say
