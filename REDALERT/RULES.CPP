@@ -365,6 +365,44 @@ bool RulesClass::Process(CCINIClass & ini)
 
 
 /***********************************************************************************************
+ * RulesClass::LoadTestFlags -- Process the optional AI test-flag file (AITESTFLAGS.INI).       *
+ *                                                                                             *
+ *    This routine reads the [AITestFlags] section of the OPTIONAL, separate AITESTFLAGS.INI.   *
+ *    The file is a testing aid: each key DISABLES one AI feature. When the file (or the        *
+ *    section, or a single key) is absent the flags keep their compiled defaults (false =       *
+ *    feature ENABLED), so "no file" means "everything is on".                                  *
+ *                                                                                             *
+ * INPUT:   ini  -- Reference to the (possibly empty) test-flag INI database.                   *
+ * OUTPUT:  bool; Was the [AITestFlags] section found and applied?                              *
+ * WARNINGS:   none                                                                            *
+ *=============================================================================================*/
+bool RulesClass::LoadTestFlags(CCINIClass & ini)
+{
+	static char const * const AITESTFLAGS = "AITestFlags";
+
+	// No file loaded, or the file has no [AITestFlags] section -> defaults win.
+	// Reset explicitly so a stale value can never survive: absent file == enabled.
+	if (!ini.Is_Present(AITESTFLAGS)) {
+		AITestDisableTanyaDrop = false;
+		AITestDisableAlliedHelicopters = false;
+		AITestDisableSovietPlanes = false;
+		AILog.Log(AI_LOG_INFO, AI_MOD_RULES,
+			"RulesClass::LoadTestFlags: AITESTFLAGS.INI [AITestFlags] not found - all AI test features ENABLED (defaults)");
+		return(false);
+	}
+
+	AITestDisableTanyaDrop         = ini.Get_Bool(AITESTFLAGS, "DisableTanyaDrop", false);
+	AITestDisableAlliedHelicopters = ini.Get_Bool(AITESTFLAGS, "DisableAlliedHelicopters", false);
+	AITestDisableSovietPlanes      = ini.Get_Bool(AITESTFLAGS, "DisableSovietPlanes", false);
+
+	AILog.Log(AI_LOG_INFO, AI_MOD_RULES,
+		"RulesClass::LoadTestFlags: AITESTFLAGS.INI loaded -> DisableTanyaDrop=%d DisableAlliedHelicopters=%d DisableSovietPlanes=%d (1=feature disabled)",
+		AITestDisableTanyaDrop ? 1 : 0, AITestDisableAlliedHelicopters ? 1 : 0, AITestDisableSovietPlanes ? 1 : 0);
+	return(true);
+}
+
+
+/***********************************************************************************************
  * RulesClass::General -- Process the general main game rules.                                 *
  *                                                                                             *
  *    This fetches the control constants uses for regular game processing. Any game behavior   *

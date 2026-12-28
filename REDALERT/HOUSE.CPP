@@ -7861,7 +7861,10 @@ int HouseClass::AI_Building(void)
 		// the rest of the ordered buildout; parity repair (planes without a landing
 		// spot would crash) bypasses the gate.
 		bool stripParityShort = ((int)AQuantity[AIRCRAFT_MIG] > (int)BQuantity[STRUCT_AIRSTRIP]);
-		if (BQuantity[STRUCT_AIRSTRIP] < AIAirstripLimit && (airWingExpand || stripParityShort)
+		// AIBoost test flag (DisableSovietPlanes=true): no airstrip expansion - the
+		// strip only exists for the MiG wing; parity repair (pre-placed MiGs needing
+		// a landing spot) still works.
+		if (BQuantity[STRUCT_AIRSTRIP] < AIAirstripLimit && ((airWingExpand && !Rule.AITestDisableSovietPlanes) || stripParityShort)
 			&& (!AI_BuildOrderBlocked(STRUCT_AIRSTRIP) || stripParityShort)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_AIRSTRIP);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
@@ -7889,9 +7892,13 @@ int HouseClass::AI_Building(void)
 		// AIBoost 26.12 (user): island maps are the exception - bases separated by
 		// water need the Chinook capability even while the directive reads
 		// TANK_RUSH (the ground wave cannot cross, so the drop is the win path).
+		// AIBoost test flags: the air-combat term only feeds the Allied Longbow wing
+		// (DisableAlliedHelicopters), the Chinook/Tanya terms and the water-separated
+		// drop route only feed the drop tactic (DisableTanyaDrop).
 		if (((BQuantity[STRUCT_CAMOPILLBOX] + BQuantity[STRUCT_PILLBOX]) > 0 ||
-			LLMStrategist_WantsAirCombat() || LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop() ||
-			LLMStrategist_BasesWaterSeparated(this))
+			(!Rule.AITestDisableAlliedHelicopters && LLMStrategist_WantsAirCombat()) ||
+			(!Rule.AITestDisableTanyaDrop && (LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop())) ||
+			(!Rule.AITestDisableTanyaDrop && LLMStrategist_BasesWaterSeparated(this)))
 			&& !LLMStrategist_GroundRushActive()
 			&& BQuantity[STRUCT_HELIPAD] < AIHelipadAlliedLimit
 			&& (!AI_BuildOrderBlocked(STRUCT_HELIPAD) || helipadParityShort)) {
@@ -7921,7 +7928,10 @@ int HouseClass::AI_Building(void)
 		// enemy out-spammed the bot with tanks (24.12 21:28 match). The pad chain
 		// resumes when the strategist picks TANYA_DROP (large / water-separated
 		// map or bypassing a tank wall) or any air strategy.
-		if (!LLMStrategist_GroundRushActive()
+		// AIBoost test flag (DisableTanyaDrop=true): this single Soviet support pad
+		// exists only for the Chinook/Hind drop - no pad without the tactic.
+		if (!Rule.AITestDisableTanyaDrop
+			&& !LLMStrategist_GroundRushActive()
 			&& (BQuantity[STRUCT_FLAME_TURRET] > 0 || BQuantity[STRUCT_WEAP] > 0 ||
 			LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop())
 			&& BQuantity[STRUCT_HELIPAD] < 1
@@ -8196,13 +8206,15 @@ int HouseClass::AI_Building(void)
 				else if (want_tech && !has_tech) {
 					strat = tech_type;
 				}
-				else if (want_transport && BQuantity[STRUCT_HELIPAD] == 0) {
+				else if (want_transport && !Rule.AITestDisableTanyaDrop && BQuantity[STRUCT_HELIPAD] == 0) {
 					// Both factions need a HELIPAD for the Chinook (and Hind/Longbow).
 					// The Soviet generic queue also gated the helipad behind a flame
 					// turret, so the Soviet AI never built one and never got a Chinook.
+					// AIBoost test flag (DisableTanyaDrop=true): the transport pad is
+					// part of the drop tactic - skip it.
 					strat = STRUCT_HELIPAD;
 				}
-				else if (want_air_combat && strat_soviet && BQuantity[STRUCT_AIRSTRIP] == 0 &&
+				else if (want_air_combat && strat_soviet && !Rule.AITestDisableSovietPlanes && BQuantity[STRUCT_AIRSTRIP] == 0 &&
 					(airWingExpand || (int)AQuantity[AIRCRAFT_MIG] > (int)BQuantity[STRUCT_AIRSTRIP])) {
 					// Airstrip for the Soviet MiG strike wing, but only after the air-wing
 					// gate opens (strong economy, several war factories, many tanks, low
@@ -8210,8 +8222,11 @@ int HouseClass::AI_Building(void)
 					// so they never build airstrips (Yak is not used).
 					strat = STRUCT_AIRSTRIP;
 				}
-				else if (want_air_combat && BQuantity[STRUCT_HELIPAD] == 0) {
+				else if (want_air_combat && BQuantity[STRUCT_HELIPAD] == 0 &&
+					(strat_soviet ? !Rule.AITestDisableTanyaDrop : !Rule.AITestDisableAlliedHelicopters)) {
 					// Soviet helipad (Hind) / allied helipad (Longbow).
+					// AIBoost test flags: Soviet pad feeds the Hind (drop tactic),
+					// Allied pad feeds the Longbow wing - each dies with its flag.
 					strat = STRUCT_HELIPAD;
 				}
 				if (strat != STRUCT_NONE && !Is_Build_Banned(strat)) {
@@ -8276,8 +8291,12 @@ int HouseClass::AI_Building(void)
 			// zero credits. Parity repair (planes already in the air need landing
 			// spots) stays ungated: that is loss recovery, not growth.
 			bool aibEconFloorMet = ((int)BQuantity[STRUCT_REFINERY] >= AI_Economy_RefineryFloor());
-			int wingStripTarget = (airWingExpand && aibEconFloorMet && wing_soviet) ? waveSize : 0;
-			int wingPadTarget = (airWingExpand && aibEconFloorMet && !wing_soviet) ? waveSize : 0;
+			// AIBoost test flags: wing expansion infrastructure follows the wing it
+			// serves - no Soviet MiG wing (DisableSovietPlanes) => no strip expansion,
+			// no Allied Longbow wing (DisableAlliedHelicopters) => no pad expansion.
+			// Parity repair below still covers pre-placed planes that need landing spots.
+			int wingStripTarget = (airWingExpand && aibEconFloorMet && wing_soviet && !Rule.AITestDisableSovietPlanes) ? waveSize : 0;
+			int wingPadTarget = (airWingExpand && aibEconFloorMet && !wing_soviet && !Rule.AITestDisableAlliedHelicopters) ? waveSize : 0;
 			int stripWant = (stripDemand > wingStripTarget) ? stripDemand : wingStripTarget;
 			int padWant = (padDemand > wingPadTarget) ? padDemand : wingPadTarget;
 			if (wing_soviet && padWant > 1) padWant = 1; // single support helipad only
@@ -9693,7 +9712,11 @@ int HouseClass::AI_Aircraft(void)
 		// AIBoost 24.12 (user): NOT rebuilt while the LLM runs a pure ground rush -
 		// the two idle Chinooks of the 24.12 21:28 match were dead weight; the drop
 		// capability resumes with TANYA_DROP / any chinook-flagged directive.
-		if ((!LLMStrategist_GroundRushActive() || llmWantTransport) &&
+		// AIBoost test flag (AITESTFLAGS.INI [AITestFlags] DisableTanyaDrop=true): the
+		// Chinook IS the Tanya-drop transport - no Chinook, no drop. Flag off (default)
+		// keeps the standing Chinook capability.
+		if (!Rule.AITestDisableTanyaDrop &&
+			(!LLMStrategist_GroundRushActive() || llmWantTransport) &&
 			BQuantity[STRUCT_HELIPAD] > 0 &&
 			(int)AQuantity[AIRCRAFT_TRANSPORT] < 1 &&
 			aibHarvOk &&
@@ -9708,7 +9731,10 @@ int HouseClass::AI_Aircraft(void)
 		// waveSize (>= 6 by rule default). The old helipad-count overflow gate is gone:
 		// wings are exactly wave-size and AI_Building builds pads to match, so planes
 		// never outnumber their landing spots.
-		if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW), ActLike) &&
+		// AIBoost test flag (DisableAlliedHelicopters=true): the Allied Longbow wing
+		// (the only Allied helicopter the AI builds) stays grounded.
+		if (!Rule.AITestDisableAlliedHelicopters &&
+			Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW), ActLike) &&
 			AircraftTypeClass::As_Reference(AIRCRAFT_LONGBOW).Level <= (unsigned)Control.TechLevel &&
 			BQuantity[STRUCT_HELIPAD] > 0 && needLb &&
 			aibHarvOk &&
@@ -9718,7 +9744,10 @@ int HouseClass::AI_Aircraft(void)
 		}
 		// Hind: single-pad support element under the Chinook+Tanya drop tactic only,
 		// capped at the pad count (needHind) - never a fleet, never extra pads.
-		if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_HIND), ActLike) &&
+		// AIBoost test flag (DisableTanyaDrop=true): the Hind is only the single-pad
+		// support element of the Chinook+Tanya drop tactic - it dies with the tactic.
+		if (!Rule.AITestDisableTanyaDrop &&
+			Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_HIND), ActLike) &&
 			AircraftTypeClass::As_Reference(AIRCRAFT_HIND).Level <= (unsigned)Control.TechLevel &&
 			BQuantity[STRUCT_HELIPAD] > 0 && needHind) {
 			BuildAircraft = AIRCRAFT_HIND;
@@ -9727,7 +9756,10 @@ int HouseClass::AI_Aircraft(void)
 
 		// Airstrip combat aircraft: MiG only - Yak is not used at all. The Soviet wing
 		// is kept >= waveSize (>= 6 by rule default, "MiGs always six or more").
-		if (Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_MIG), ActLike) &&
+		// AIBoost test flag (DisableSovietPlanes=true): the Soviet MiG airstrip wing
+		// (the only airplane the AI builds - Yak is never used) stays grounded.
+		if (!Rule.AITestDisableSovietPlanes &&
+			Can_Build(&AircraftTypeClass::As_Reference(AIRCRAFT_MIG), ActLike) &&
 			AircraftTypeClass::As_Reference(AIRCRAFT_MIG).Level <= (unsigned)Control.TechLevel &&
 			BQuantity[STRUCT_AIRSTRIP] > 0 && needMig &&
 			aibHarvOk &&

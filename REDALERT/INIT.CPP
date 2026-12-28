@@ -328,6 +328,11 @@ bool Init_Game(int , char * [])
 	if (MoreQoLINI.Load(CCFileClass("AIBOOST.INI"), false)) {
 		Rule.Process(MoreQoLINI);
 	}
+	// AIBoost test flags: OPTIONAL separate AITESTFLAGS.INI ([AITestFlags]). Load() tolerates
+	// a missing file (false param); LoadTestFlags() resets all flags to their defaults when the
+	// file or the section is absent, so "no file" == "every feature enabled".
+	AITestFlagsINI.Load(CCFileClass("AITESTFLAGS.INI"), false);
+	Rule.LoadTestFlags(AITestFlagsINI);
 
 	Session.MaxPlayers = Rule.MaxPlayers;
 

@@ -248,6 +248,8 @@ CCINIClass RuleINI;
 CCINIClass AftermathINI;
 #endif
 CCINIClass MoreQoLINI;
+// AIBoost test flags: optional separate INI (AITESTFLAGS.INI). Absent file => defaults (all enabled).
+CCINIClass AITestFlagsINI;
 
 /***************************************************************************
 **	This points to the benchmark objects that are allocated only if the

@@ -207,6 +207,7 @@ extern CCINIClass					RuleINI;
 extern CCINIClass					AftermathINI;
 #endif
 extern CCINIClass					MoreQoLINI;
+extern CCINIClass					AITestFlagsINI;
 //extern Benchmark *				Benches;
 extern int							MapTriggerID;
 extern int							LogicTriggerID;

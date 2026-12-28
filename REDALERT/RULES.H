@@ -75,6 +75,9 @@ class RulesClass {
 		bool Objects(CCINIClass & ini);
 		bool Difficulty(CCINIClass & ini);
 
+		// AIBoost test flags: read the OPTIONAL separate AITESTFLAGS.INI ([AITestFlags]).
+		// Missing file / section => flags keep their defaults (false = every feature enabled).
+		bool LoadTestFlags(CCINIClass & ini);
 
 		//By Bast75
 		bool AIBoostDebug = false;
@@ -95,6 +98,13 @@ class RulesClass {
 		// when this many combat vehicles are ready; below that they mass at home
 		// (no more single-tank trickles into the enemy). Default 4.
 		int AITankWaveMin = 4;
+		// AIBoost test flags - read from the OPTIONAL separate AITESTFLAGS.INI ([AITestFlags]
+		// section). Default false = feature ENABLED. If AITESTFLAGS.INI is absent (or the
+		// section/key is missing) all three stay false, i.e. "no file" == "everything on".
+		// Set a key to true in AITESTFLAGS.INI to DISABLE that feature for testing.
+		bool AITestDisableTanyaDrop = false;          // Chinook + Tanya airdrop tactic (TANYA_DROP)
+		bool AITestDisableAlliedHelicopters = false;  // Allied Longbow (Apache gunship) helicopter wing
+		bool AITestDisableSovietPlanes = false;       // Soviet MiG attack-plane wing
 		// LM Studio (LLM) strategy analysis
 		bool AIUseLLM = false;
 		bool AILLMDebug = false;
