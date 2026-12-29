@@ -500,3 +500,55 @@ Cyrillic chars), build Release Win32 OK, DLL+PDB deployed to AIBoost2\Data
 with hash match. Pending: user retest - loading reaches FULL cargo with one
 tank docking at a time; unloading shows steady cargo decrease with no
 GUARD<->UNLOAD flap and no beach re-boarding.
+
+## Round 7 (29.12.2026): unload-flip diagnostics - commit 97820044
+
+Round-6 test (19:25-19:30) failed: loading reached only 5/15 at PARTIAL
+commit and UNLOAD orders never stuck - mission flipped 15->5 within 1-2 s.
+Full static analysis of the engine could not explain the stable state
+observed after each order (mission=5 queue=-1 cargo=2 door closed
+freeCell=1): Mission_Unload's two GUARD paths both require How_Many()==0
+(VESSEL.CPP:1857/1954), and with fresh cargo=2 + freeCell=1 the INITIAL_CHECK
+must progress to MANEUVERING. All remaining candidate mechanisms were ruled
+out statically: VesselClass::Receive_Message assigns no GUARD (only RETURN);
+IsALoaner is set only by retreat/reinforcement code (not our LSTs);
+Mission_Unload is virtual and dispatches to VesselClass correctly; no direct
+`Mission = MISSION_GUARD` assignment exists anywhere. Static analysis is
+exhausted - the contradiction can only be resolved with runtime data.
+
+Round 7 therefore ships diagnostics only (no behavioral fix yet):
+- Unique LST `ID` in commit lines, GATHER-state dumps, breaker-release lines
+  and both UNLOAD order lines, so stacked LSTs and force-built LSTs can be
+  told apart across the whole log.
+- Per-tick enriched order snapshot: Height, Strength, Status, full door
+  cycle state, IsRotating, partner (rtti/mission/tethered) via
+  Contact_With_Whom, freeCell, NavCom coords. Height/Strength rule out the
+  MissionClass::AI early-return (MISSION.CPP:221) and Strength gate;
+  door/rot show whether the VesselClass::AI Commence gate could fire.
+- Post-order confirmation line logged IMMEDIATELY after
+  Assign_Mission(MISSION_UNLOAD): if queue does not read 15 there, the
+  overwrite happens inside our own tick (not the engine's).
+- Per-craft CARGO-CHANGE tracker (seenCargo/seenWho + orderedUnloadMs in
+  StratAmphibOpState, committed phase only): logs EVERY How_Many() change
+  per LST, catching a transient 2->0->2 discharge+re-board that the 5 s
+  dump window would miss. seenWho re-baselines silently when the wave
+  churns (LST dies / force-built shifts indices).
+
+Decisions:
+- Diagnostics-only round: no behavior change, so the next test isolates the
+  flip mechanism instead of mixing fixes with measurements.
+- Breaker left as-is (force OVER_OUT every tick on beach) - the round-6
+  log shows the discharged partner signature at 19:30:01, i.e. discharge
+  DOES run at least once; the breaker is not the blocker.
+- Pending fixes for round 8, gated on the new log: (a) leave ENTER partners
+  alone in the committed branch, never re-assign a radio-contact tank;
+  (b) gate unload on fresh How_Many() > 0, empty committed LSTs sail home;
+  (c) approach-cell exclusion for stacked LSTs; (d) breaker tweak if the
+  log shows it hurting.
+
+Verified: encoding intact (UTF-8 no BOM, 7249 CRLF, 0 bare LF, 1934
+Cyrillic chars), build Release Win32 OK, DLL+PDB deployed to
+AIBoost2\Data with MD5 match (832FC8FB022F9E62DF186DFAF4DABE61), committed
+97820044 on lmstudio (not pushed). Pending: user retest - aiboost-transport.log
+must show CARGO-CHANGE lines and the post-order queue confirmation for every
+UNLOAD order.
