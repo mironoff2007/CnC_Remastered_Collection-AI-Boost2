@@ -232,6 +232,19 @@ struct StratAmphibOpState {
 	DWORD gatherDiagMs[STRAT_AMPH_MAX]; // last GATHER-phase engine dump for this slot (0 = none)
 	TARGET landT[STRAT_AMPH_MAX];    // per-LST landing cell (TARGET_NONE = st.landing)
 	TARGET landWho[STRAT_AMPH_MAX];  // craft target landT was assigned for
+	// AIBoost 29.12.2026 (round 7): the 19:30 test ordered UNLOAD every 1-2 s
+	// yet every dump showed mission=5 queue=-1 cargo=2 door closed freeCell=1 -
+	// a state the engine cannot legitimately leave UNLOAD from (both GUARD paths
+	// in Mission_Unload require How_Many()==0, VESSEL.CPP:1857 / 1954). The
+	// contradiction (fresh cargo=2 vs a GUARD snapshot) can only be resolved with
+	// runtime data, so these trackers catch the flip in the act: seenCargo /
+	// seenWho log EVERY How_Many() change per craft (catches a transient 2->0->2
+	// discharge+re-board the 5 s dump misses), and orderedUnloadMs stamps when
+	// UNLOAD was last queued so the next tick's enriched order line is a
+	// post-flip snapshot at 1-2 s resolution.
+	int    seenCargo[STRAT_AMPH_MAX];     // last observed How_Many per slot (-1 = unknown)
+	TARGET seenWho[STRAT_AMPH_MAX];       // craft that seenCargo was read for (identity guard)
+	DWORD  orderedUnloadMs[STRAT_AMPH_MAX]; // when UNLOAD was last queued per slot (0 = none)
 	// AIBoost 29.12.2026 dead-handshake relocate bounce guard: the 29.12 log
 	// shows two stuck LSTs swapping the SAME two adjacent pool cells forever
 	// ((41,70)->(42,70) then back, (32,67)<->(32,68), (40,63)<->(41,63)) while
@@ -254,6 +267,7 @@ struct StratAmphibOpState {
 			homeT[i] = TARGET_NONE; homeWho[i] = TARGET_NONE;
 			sailTgt[i] = TARGET_NONE; sailMs[i] = 0; unloadDiagMs[i] = 0; gatherDiagMs[i] = 0;
 			landT[i] = TARGET_NONE; landWho[i] = TARGET_NONE;
+			seenCargo[i] = -1; seenWho[i] = TARGET_NONE; orderedUnloadMs[i] = 0;
 			relocFromT[i] = TARGET_NONE; relocToT[i] = TARGET_NONE; relocN[i] = 0;
 		}
 	}
@@ -4946,8 +4960,8 @@ static void StratAmphibBreakStaleContact(HouseClass* house, VesselClass* lst, bo
 			logT[house->ID][slot] = lstTgt;
 			logMs[house->ID][slot] = now;
 			CELL lc = Coord_Cell(lst->Center_Coord());
-			StratLogTransport("AmphibOp: house=%d LST(%d,%d) stale radio contact released (partner: rtti=%d mission=%d tethered=%d limbo=%d at(%d,%d))",
-				house->ID, Cell_X(lc), Cell_Y(lc), pRtti, pMission, pTether, pLimbo, pX, pY);
+			StratLogTransport("AmphibOp: house=%d LST(%d,%d) id=%d stale radio contact released (partner: rtti=%d mission=%d tethered=%d limbo=%d at(%d,%d))",
+				house->ID, Cell_X(lc), Cell_Y(lc), lst->ID, pRtti, pMission, pTether, pLimbo, pX, pY);
 		}
 		lst->Transmit_Message(RADIO_OVER_OUT);
 	}
@@ -5200,6 +5214,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			st.homeT[i] = TARGET_NONE; st.homeWho[i] = TARGET_NONE;
 			st.sailTgt[i] = TARGET_NONE; st.sailMs[i] = 0;
 			st.landT[i] = TARGET_NONE; st.landWho[i] = TARGET_NONE;
+			st.seenCargo[i] = -1; st.seenWho[i] = TARGET_NONE; st.orderedUnloadMs[i] = 0;
 			st.relocFromT[i] = TARGET_NONE; st.relocToT[i] = TARGET_NONE; st.relocN[i] = 0;
 		}
 		return;
@@ -5413,8 +5428,8 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 				CELL lc2 = Coord_Cell(wave[w]->Center_Coord());
 				int hd2 = StratCellGridDist(Cell_X(lc2), Cell_Y(lc2),
 					Cell_X(As_Cell(mooreTgt[w])), Cell_Y(As_Cell(mooreTgt[w])));
-				StratLogTransport("AmphibOp: house=%d   commit LST#%d pos(%d,%d) mission=%d cargo=%d navcomLegal=%d driving=%d homeDist=%d atShore=%d",
-					house->ID, w, Cell_X(lc2), Cell_Y(lc2), (int)wave[w]->Mission, cargo[w],
+				StratLogTransport("AmphibOp: house=%d   commit LST#%d id=%d pos(%d,%d) mission=%d cargo=%d navcomLegal=%d driving=%d homeDist=%d atShore=%d",
+					house->ID, w, wave[w]->ID, Cell_X(lc2), Cell_Y(lc2), (int)wave[w]->Mission, cargo[w],
 					Target_Legal(wave[w]->NavCom) ? 1 : 0, wave[w]->IsDriving ? 1 : 0, hd2,
 					StratAmphibLstAtShore(wave[w]) ? 1 : 0);
 			}
@@ -5524,6 +5539,28 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		int maxP = lst->Class->Max_Passengers();
 		TARGET lstTgt = lst->As_Target();
 
+		// AIBoost 29.12.2026 (round 7): cargo-change tracker (committed phase
+		// only). The 19:30 flip showed a STABLE cargo=2 that the engine cannot
+		// leave UNLOAD from; a transient 2->0->2 (discharge + re-board) inside
+		// the 5 s dump window would explain it. Log EVERY How_Many() change per
+		// craft so the log shows whether cargo really stays 2 or pulses to 0
+		// between ticks. seenWho guards against index shifts when the wave churns
+		// (LSTs die / are force-built): a different craft in this slot just
+		// re-baselines silently.
+		if (st.waveCommitted) {
+			if (st.seenWho[w] != lstTgt) {
+				st.seenWho[w] = lstTgt;
+				st.seenCargo[w] = cargo[w];
+			} else if (st.seenCargo[w] != cargo[w]) {
+				StratLogTransport("AmphibOp: house=%d CARGO-CHANGE LST id=%d pos(%d,%d) cargo %d->%d mission=%d queue=%d door(closed=%d open=%d) radio=%d",
+					house->ID, lst->ID, lx, ly, st.seenCargo[w], cargo[w],
+					(int)lst->Mission, (int)lst->MissionQueue,
+					lst->Is_Door_Closed() ? 1 : 0, lst->Is_Door_Open() ? 1 : 0,
+					lst->In_Radio_Contact() ? 1 : 0);
+				st.seenCargo[w] = cargo[w];
+			}
+		}
+
 		// A radio contact held by a tank that is no longer boarding THIS
 		// craft would freeze every other poller on "standby" (VESSEL.CPP:
 		// 1546-1570) and even blocks the unload door (VESSEL.CPP:1890 - the
@@ -5618,8 +5655,8 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 					if (u->Mission == MISSION_ENTER && u->ArchiveTarget == lstTgt) enRoute++;
 				}
 				TechnoClass* rp = lst->In_Radio_Contact() ? lst->Contact_With_Whom() : NULL;
-				StratLogTransport("AmphibOp: house=%d GATHER-state LST(%d,%d) cargo=%d gate=%d mission=%d queue=%d drive=%d rot=%d door(closed=%d open=%d opening=%d closing=%d) navcomLegal=%d radio=%d partner(rtti=%d mission=%d tethered=%d) entering=%d candDist=%d freeCell=%d homeDist=%d atShore=%d",
-					house->ID, lx, ly, cargo[w], gate, (int)lst->Mission, (int)lst->MissionQueue,
+				StratLogTransport("AmphibOp: house=%d GATHER-state LST(%d,%d) id=%d cargo=%d gate=%d mission=%d queue=%d drive=%d rot=%d door(closed=%d open=%d opening=%d closing=%d) navcomLegal=%d radio=%d partner(rtti=%d mission=%d tethered=%d) entering=%d candDist=%d freeCell=%d homeDist=%d atShore=%d",
+					house->ID, lx, ly, lst->ID, cargo[w], gate, (int)lst->Mission, (int)lst->MissionQueue,
 					lst->IsDriving ? 1 : 0, lst->IsRotating ? 1 : 0,
 					lst->Is_Door_Closed() ? 1 : 0, lst->Is_Door_Open() ? 1 : 0,
 					lst->Is_Door_Opening() ? 1 : 0, lst->Is_Door_Closing() ? 1 : 0,
@@ -5746,9 +5783,10 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 				st.unloadDiagMs[w] = now;
 				CELL dldCell = 0;
 				lst->Desired_Load_Dir(NULL, dldCell);
-				StratLogTransport("AmphibOp: house=%d UNLOAD-state LST(%d,%d) cargo=%d mission=%d queue=%d status=%d drive=%d rot=%d door(closed=%d open=%d opening=%d closing=%d) radio=%d freeCell=%d navcomLegal=%d team=%d",
-					house->ID, lx, ly, cargo[w], (int)lst->Mission, (int)lst->MissionQueue,
-					(int)lst->Status, lstDriving ? 1 : 0, lst->IsRotating ? 1 : 0,
+				StratLogTransport("AmphibOp: house=%d UNLOAD-state LST(%d,%d) id=%d cargo=%d mission=%d queue=%d status=%d height=%d str=%d drive=%d rot=%d door(closed=%d open=%d opening=%d closing=%d) radio=%d freeCell=%d navcomLegal=%d team=%d",
+					house->ID, lx, ly, lst->ID, cargo[w], (int)lst->Mission, (int)lst->MissionQueue,
+					(int)lst->Status, (int)lst->Height, lst->Strength,
+					lstDriving ? 1 : 0, lst->IsRotating ? 1 : 0,
 					doorClosed ? 1 : 0, lst->Is_Door_Open() ? 1 : 0,
 					lst->Is_Door_Opening() ? 1 : 0, lst->Is_Door_Closing() ? 1 : 0,
 					lst->In_Radio_Contact() ? 1 : 0, dldCell != 0 ? 1 : 0,
@@ -5760,21 +5798,45 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 				lst->LST_Close_Door();
 			}
 			if (!lstDriving && lst->Mission != MISSION_UNLOAD) {
-				// AIBoost 29.12.2026: capture the pre-order mission state. The
-				// wave kept flipping out of UNLOAD (cargo=1 re-attach flap) and
-				// mission/queue/status/radio/NavCom at re-order time are what
-				// will identify the flipper in aiboost-transport.log.
+				// AIBoost 29.12.2026 (round 7): full post-flip snapshot. The 19:30
+				// test showed mission=5 queue=-1 cargo=2 door closed freeCell=1
+				// every 1-2 s - a state Mission_Unload cannot legitimately leave
+				// from (both GUARD paths need How_Many()==0). This line fires every
+				// tick while the craft sits at the landing cell OUT of UNLOAD, so it
+				// IS the flip snapshot at 1-2 s resolution: Height/Strength rule out
+				// the MissionClass::AI early-return (MISSION.CPP:221) and the
+				// Strength gate; Status/door/rot show whether the VesselClass::AI
+				// Commence gate (!IsDriving && Is_Door_Closed, VESSEL.CPP:654/720)
+				// could fire; the partner exposes a lingering discharged/tethered
+				// tank; freeCell re-confirms Desired_Load_Dir at order time.
 				int navX = -1, navY = -1;
 				if (lst->NavCom != TARGET_NONE) {
 					CELL nc = As_Cell(lst->NavCom);
 					navX = Cell_X(nc);
 					navY = Cell_Y(nc);
 				}
-				StratLogTransport("AmphibOp: house=%d LST(%d,%d) at landing cell (%d,%d), ordering UNLOAD (cargo=%d) pre: mission=%d queue=%d status=%d radio=%d navcom=(%d,%d)",
-					house->ID, lx, ly, Cell_X(As_Cell(landTgt)), Cell_Y(As_Cell(landTgt)), cargo[w],
-					(int)lst->Mission, (int)lst->MissionQueue, lst->Status,
-					lst->In_Radio_Contact() ? 1 : 0, navX, navY);
+				TechnoClass* op = lst->In_Radio_Contact() ? lst->Contact_With_Whom() : NULL;
+				CELL dldOrd = 0;
+				lst->Desired_Load_Dir(NULL, dldOrd);
+				StratLogTransport("AmphibOp: house=%d LST(%d,%d) id=%d at landing cell (%d,%d), ordering UNLOAD (cargo=%d) pre: mission=%d queue=%d status=%d height=%d str=%d drive=%d rot=%d door(closed=%d open=%d opening=%d closing=%d) radio=%d partner(rtti=%d mission=%d tethered=%d) freeCell=%d navcom=(%d,%d)",
+					house->ID, lx, ly, lst->ID, Cell_X(As_Cell(landTgt)), Cell_Y(As_Cell(landTgt)), cargo[w],
+					(int)lst->Mission, (int)lst->MissionQueue, (int)lst->Status,
+					(int)lst->Height, lst->Strength, lstDriving ? 1 : 0, lst->IsRotating ? 1 : 0,
+					doorClosed ? 1 : 0, lst->Is_Door_Open() ? 1 : 0,
+					lst->Is_Door_Opening() ? 1 : 0, lst->Is_Door_Closing() ? 1 : 0,
+					lst->In_Radio_Contact() ? 1 : 0,
+					op != NULL ? (int)op->What_Am_I() : -1,
+					op != NULL ? (int)op->Mission : -1,
+					(op != NULL && op->IsTethered) ? 1 : 0,
+					dldOrd != 0 ? 1 : 0, navX, navY);
 				lst->Assign_Mission(MISSION_UNLOAD);
+				st.orderedUnloadMs[w] = now;
+				// Post-order confirmation: the queue MUST read MISSION_UNLOAD here.
+				// If it does not, Assign_Mission was a no-op or the queue was
+				// overwritten inside this same tick - the flipper is then in our own
+				// code path, not the engine's.
+				StratLogTransport("AmphibOp: house=%d LST id=%d post-order UNLOAD queue=%d mission=%d",
+					house->ID, lst->ID, (int)lst->MissionQueue, (int)lst->Mission);
 			}
 		}
 	}
