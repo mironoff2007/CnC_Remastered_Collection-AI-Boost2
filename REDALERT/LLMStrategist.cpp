@@ -230,6 +230,16 @@ struct StratAmphibOpState {
 	DWORD sailMs[STRAT_AMPH_MAX];    // when the craft started failing to reach sailTgt (0 = none)
 	TARGET landT[STRAT_AMPH_MAX];    // per-LST landing cell (TARGET_NONE = st.landing)
 	TARGET landWho[STRAT_AMPH_MAX];  // craft target landT was assigned for
+	// AIBoost 29.12.2026 dead-handshake relocate bounce guard: the 29.12 log
+	// shows two stuck LSTs swapping the SAME two adjacent pool cells forever
+	// ((41,70)->(42,70) then back, (32,67)<->(32,68), (40,63)<->(41,63)) while
+	// cargo stayed frozen - the nearest-free-cell pick walks a craft straight
+	// back to the cell it was just pushed out of. relocFromT / relocToT remember
+	// the previous origin / destination cell (excluded from the next pick) and
+	// relocN caps the relocations per craft per gather.
+	TARGET relocFromT[STRAT_AMPH_MAX];
+	TARGET relocToT[STRAT_AMPH_MAX];
+	int relocN[STRAT_AMPH_MAX];
 	bool hadLst;              // the op ever had a live LST (gate: first-LST vs loss)
 	bool waveCommitted;       // the wave is in TRANSIT / UNLOAD (false = gathering)
 	StratAmphibOpState() : landing(TARGET_NONE), lastLogMs(0), loadSinceMs(0),
@@ -242,6 +252,7 @@ struct StratAmphibOpState {
 			homeT[i] = TARGET_NONE; homeWho[i] = TARGET_NONE;
 			sailTgt[i] = TARGET_NONE; sailMs[i] = 0;
 			landT[i] = TARGET_NONE; landWho[i] = TARGET_NONE;
+			relocFromT[i] = TARGET_NONE; relocToT[i] = TARGET_NONE; relocN[i] = 0;
 		}
 	}
 };
@@ -4597,10 +4608,20 @@ static int StratAmphibRepositionBoarders(HouseClass* house, VesselClass* const* 
 		CELL lc = Coord_Cell(lst->Center_Coord());
 		int cx = Cell_X(lc);
 		int cy = Cell_Y(lc);
+		// AIBoost 29.12.2026: never move the craft's current radio partner - it
+		// is mid-docking (the LST just issued it a staging cell). Yanking it out
+		// of ENTER aborts the docking and restarts the whole handshake; that
+		// churn is what froze the 29.12 gather (22 boarders repositioned every
+		// ~35 s with zero cargo gain, attempts 8-10).
+		TARGET dockTgt = TARGET_NONE;
+		if (lst->In_Radio_Contact() && lst->Contact_With_Whom() != NULL) {
+			dockTgt = lst->Contact_With_Whom()->As_Target();
+		}
 		for (int i = 0; i < Units.Count(); i++) {
 			UnitClass* u = Units.Ptr(i);
 			if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
 			if (u->Mission != MISSION_ENTER || u->ArchiveTarget != lstTgt) continue;
+			if (u->As_Target() == dockTgt) continue;	// mid-docking partner: leave it be
 			CELL uc = Coord_Cell(u->Center_Coord());
 			int ux = Cell_X(uc);
 			int uy = Cell_Y(uc);
@@ -4617,7 +4638,11 @@ static int StratAmphibRepositionBoarders(HouseClass* house, VesselClass* const* 
 				for (int j = 0; j < Units.Count(); j++) {
 					UnitClass* v = Units.Ptr(j);
 					if (v == u || !StratObjectAlive(v) || StratHouseOf(v) != house) continue;
-					if (v->Mission != MISSION_ENTER || v->ArchiveTarget != lstTgt) continue;
+					// 29.12.2026: count EVERY unit on the candidate cell, not just
+					// same-LST boarders - repositioned tanks are no longer in ENTER,
+					// so the old count saw every side as empty and sent all boarders
+					// to the same adjacent cell: they piled up, paths failed and the
+					// mission was given up (the 29.12 "entering 0" flap).
 					CELL vc = Coord_Cell(v->Center_Coord());
 					if (Cell_X(vc) == nx && Cell_Y(vc) == ny) cnt++;
 				}
@@ -4669,6 +4694,16 @@ static int StratAmphibRelocateStuckLSTs(HouseClass* house, VesselClass* const* w
 		}
 		if (enRoute == 0) continue;	// nobody trying to board - not a dead handshake
 
+		// AIBoost 29.12.2026 bounce guard (29.12 log: two stuck LSTs swapping
+		// the SAME two adjacent pool cells forever - (41,70)->(42,70) then
+		// back, (32,67)<->(32,68), (40,63)<->(41,63) - while cargo stayed
+		// frozen): the spread rule only checks the distance to the OTHER craft,
+		// so the cell a craft was just pushed out of stays "free" and the
+		// nearest-cell pick walks it straight back. Exclude the previous origin
+		// and destination cells and cap the relocations per craft per gather -
+		// a craft still stuck after 3 moves is not fixed by moving; the commit
+		// watchdog (repositionFails >= 2) sails the wave instead.
+		if (st.relocN[w] >= 3) continue;
 		CELL lc = Coord_Cell(lst->Center_Coord());
 		CELL best = 0;
 		bool found = false;
@@ -4676,6 +4711,10 @@ static int StratAmphibRelocateStuckLSTs(HouseClass* house, VesselClass* const* w
 		for (int p = 0; p < poolN; p++) {
 			CELL c = pool[p];
 			if (Cell_X(c) == Cell_X(lc) && Cell_Y(c) == Cell_Y(lc)) continue;
+			if (Target_Legal(st.relocFromT[w]) && Cell_X(c) == Cell_X(As_Cell(st.relocFromT[w]))
+				&& Cell_Y(c) == Cell_Y(As_Cell(st.relocFromT[w]))) continue;
+			if (Target_Legal(st.relocToT[w]) && Cell_X(c) == Cell_X(As_Cell(st.relocToT[w]))
+				&& Cell_Y(c) == Cell_Y(As_Cell(st.relocToT[w]))) continue;
 			bool ok = true;
 			for (int v = 0; v < waveN; v++) {
 				if (v == w) continue;
@@ -4692,6 +4731,9 @@ static int StratAmphibRelocateStuckLSTs(HouseClass* house, VesselClass* const* w
 		st.homeWho[w] = lst->As_Target();
 		st.stuckTgt[w] = TARGET_NONE;	// fresh 20 s pin window at the new slot
 		st.stuckMs[w] = 0;
+		st.relocFromT[w] = ::As_Target(lc);
+		st.relocToT[w] = ::As_Target(best);
+		st.relocN[w]++;
 		lst->Assign_Destination(st.homeT[w]);
 		lst->Assign_Mission(MISSION_MOVE);
 		StratLogTransport("AmphibOp: house=%d LST(%d,%d) dead handshake (%d boarders en route) - relocating to free slot (%d,%d)",
@@ -4853,6 +4895,18 @@ static int StratAmphibGatherGate(HouseClass* house, StratAmphibOpState& st, int 
 	st.sailMs[w] = 0;
 	st.sailTgt[w] = TARGET_NONE;
 	if (atHome || (!Target_Legal(lst->NavCom) && !lst->IsDriving)) {
+		// AIBoost 29.12.2026 (user: "высаживаются, но тупят" - discharge is
+		// fast now, the GATHER stalls): a craft on / next to its mooring slot
+		// can still hold a legal NavCom - the engine only clears NavCom on an
+		// exact cell pass (DRIVE.CPP:862-864) and VesselClass::Enter_Idle_Mode
+		// keeps a MOVE order alive while the NavCom is legal (VESSEL.CPP:1418-
+		// 1419). Such a craft answers RADIO_NEGATIVE to EVERY boarding poll
+		// (VESSEL.CPP:1535) and the tank gives up (FOOT.CPP:1827-1829) - the
+		// dead handshake seen on 29.12: home crafts with navcomLegal=1 while
+		// zero boarders attach for minutes. Pin the craft here so docking polls
+		// get ROGER. Runs even during the 8 s reposition grace (the clear in
+		// StratAmphibLoadLST is gated by graceActive and freeSlots).
+		if (Target_Legal(lst->NavCom)) lst->Assign_Destination(TARGET_NONE);
 		return STRAT_AMPH_BOARD;			// moored, on the slot or one cell off it
 	}
 	if (lst->IsDriving) {
@@ -5003,6 +5057,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			st.homeT[i] = TARGET_NONE; st.homeWho[i] = TARGET_NONE;
 			st.sailTgt[i] = TARGET_NONE; st.sailMs[i] = 0;
 			st.landT[i] = TARGET_NONE; st.landWho[i] = TARGET_NONE;
+			st.relocFromT[i] = TARGET_NONE; st.relocToT[i] = TARGET_NONE; st.relocN[i] = 0;
 		}
 		return;
 	}
@@ -5168,6 +5223,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 				st.homeT[i] = TARGET_NONE; st.homeWho[i] = TARGET_NONE;
 				st.sailTgt[i] = TARGET_NONE; st.sailMs[i] = 0;
 				st.landT[i] = TARGET_NONE; st.landWho[i] = TARGET_NONE;
+			st.relocFromT[i] = TARGET_NONE; st.relocToT[i] = TARGET_NONE; st.relocN[i] = 0;
 			}
 			StratLogTransport("AmphibOp: house=%d wave %s - %d LST(s), cargo %d/%d, board orders %ld, candidates %d (combat %d: harv %d attached %d entering %d attacking %d)",
 				house->ID,
@@ -5516,6 +5572,18 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 				StratLogTransport("AmphibOp: house=%d wave idle (cargo %d/%d, no boarders en route, board orders %ld; combat %d: clean %d harv %d attached %d entering %d attacking %d)",
 					house->ID, totalCargo, totalMax, (long)st.gatherOrders, funnel.combat,
 					funnel.clean, funnel.harv, funnel.attached, funnel.entering, funnel.attacking);
+				// AIBoost 29.12.2026: per-LST readiness snapshot - "orders flow but
+				// entering 0" needs to say WHICH craft eats them: a moored craft
+				// with free slots and a legal NavCom answers RADIO_NEGATIVE to every
+				// poll (the 29.12 dead-handshake signature), a full craft just
+				// rejects. free=0 everywhere with entering 0 = orders went elsewhere.
+				for (int w = 0; w < waveN; w++) {
+					CELL lc3 = Coord_Cell(wave[w]->Center_Coord());
+					StratLogTransport("AmphibOp: house=%d   idle LST#%d pos(%d,%d) free=%d navcomLegal=%d mission=%d cargo=%d",
+						house->ID, w, Cell_X(lc3), Cell_Y(lc3),
+						wave[w]->Class->Max_Passengers() - cargo[w],
+						Target_Legal(wave[w]->NavCom) ? 1 : 0, (int)wave[w]->Mission, cargo[w]);
+				}
 			}
 		}
 		st.lastCargo = totalCargo;
@@ -5572,6 +5640,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			st.homeT[i] = TARGET_NONE; st.homeWho[i] = TARGET_NONE;
 			st.sailTgt[i] = TARGET_NONE; st.sailMs[i] = 0;
 			st.landT[i] = TARGET_NONE; st.landWho[i] = TARGET_NONE;
+			st.relocFromT[i] = TARGET_NONE; st.relocToT[i] = TARGET_NONE; st.relocN[i] = 0;
 		}
 		StratLogTransport("AmphibOp: house=%d wave discharged (%d LSTs) - fleet sailing home to reload",
 			house->ID, waveN);
