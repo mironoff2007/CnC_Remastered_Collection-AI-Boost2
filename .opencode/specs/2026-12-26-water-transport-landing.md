@@ -310,3 +310,134 @@ per-house состояние не больше нескольких сотен �
 
 *Спека написана в PLAN MODE. Реализация начнётся только после явного утверждения
 пользователем ("approved"/"proceed").*
+---
+
+## Decision log - 29.12.2026 round 3 (build 9323b78b): gather dead-handshake fixes
+
+User feedback on 9cc2290f: "высаживаются, но тупят" - discharge fast (confirmed
+fixed), GATHER still slow. Evidence: aiboost-transport.log 29.12 09:56-10:11.
+
+Root causes found (engine-verified):
+
+1. NavCom zombie at home: VESSEL.CPP:1535 answers RADIO_NEGATIVE to every
+   boarding poll while IsDriving || Target_Legal(NavCom); the engine clears
+   NavCom only on an exact cell pass (DRIVE.CPP:862-864) and
+   VesselClass::Enter_Idle_Mode keeps a MOVE order alive while NavCom is legal
+   (VESSEL.CPP:1418-1419). Log: home crafts homeDist=0 navcomLegal=1 while
+   22 boarders flap and cargo freezes (attempts 8-10, "entering 0").
+   Fix: StratAmphibGatherGate BOARD path pins the craft
+   (Assign_Destination(TARGET_NONE)) - runs even during the 8 s reposition
+   grace (the LoadLST clear is grace-gated).
+
+2. Relocate ping-pong: (41,70)<->(42,70), (32,67)<->(32,68), (40,63)<->(41,63)
+   swapped forever - the spread rule only checks OTHER craft distance, so the
+   cell a craft was pushed out of stays "free" and the nearest-cell pick walks
+   it back. Fix: exclude previous origin/destination cells (st.relocFromT /
+   st.relocToT), cap 3 relocations per craft per gather (st.relocN), reset on
+   commit/release/wave-loss.
+
+3. Reposition churn: all boarders (incl. the mid-docking radio partner) were
+   moved to MISSION_MOVE every ~35 s and piled onto one cell (old crowding
+   count only saw same-LST ENTER boarders). Fix: skip the craft's current
+   radio partner; count EVERY unit on the candidate approach cell.
+
+4. Diagnostics: wave-idle log now dumps per-LST free/navcomLegal/mission/cargo
+   to pinpoint any remaining "orders flow but entering 0".
+
+Verified: build Release Win32 OK, DLL+PDB deployed to AIBoost2\Data,
+MD5 DD6E2E71B429707FE1709D8743852424 (build == mod folder), committed
+source-only 9323b78b, pushed origin/lmstudio. Pending: user retest on island
+map - expect FULL 40/40 well under the 240 s cap, no slot ping-pong in
+aiboost-transport.log.
+
+
+---
+
+## Decision log - 29.12.2026 round 4 (build f2871e70): Soviet-side LST gate
+
+User feedback: the USSR AI built zero transports. Evidence:
+aiboost-action.log 29.12 10:52-10:57 (AI house=13 faction=USSR, island map):
+bases_water_separated=1, useNavy=use_navy, SPEN (sub pen) queued 10:53:47 and
+producing VESSEL=SS by 10:53:55 - but zero force-building LST / VESSEL=TRAN
+lines.
+
+Root cause: LLMStrategist_AmphibOpArmed (dock check) and StratOrderAmphibOp
+(mooring anchor) only accepted STRUCT_SHIP_YARD. Allies build a shipyard,
+Soviets build a sub pen (STRUCT_SUB_PEN) - so the entire LST pipeline was
+invisible to the Soviet house. The engine itself is faction-neutral here:
+Can_Build returns true for AI houses (HOUSE.CPP:895), Has_Live_Producer and
+the generic BUILDING.CPP factory path treat both docks as RTTI_VESSELTYPE
+producers, and HOUSE.CPP already pairs them (AI_Vessel BQuantity check,
+naval_dock_type = soviet ? SUB_PEN : SHIP_YARD).
+
+Fix: new StratFindNavalDock() (shipyard OR sub pen) used by the force-build
+gate and by StratOrderAmphibOp's dock anchor.
+
+Verified: build Release Win32 OK, DLL+PDB deployed to AIBoost2\Data, MD5
+1313EF1B897CCD67776BC3D6F86FEFA6 (build == mod folder), committed source-only
+f2871e70, pushed origin/lmstudio. Pending: user retest as USSR - expect
+force-building LST lines in aiboost-action.log once the sub pen is up, then
+the normal gather/commit/discharge cycle in aiboost-transport.log.
+
+---
+
+## Decision log - 29.12.2026 round 5 (build 48abd2ef): unload/gather diagnostics + 3-tier spread
+
+User feedback on f2871e70: "плохо грузит, не высаживает" - the 11:45 test
+loaded only 20/30 in 240 s and ordered UNLOAD repeatedly without ever
+discharging cargo. Evidence: aiboost-transport.log 11:41-11:45.
+
+Analysis (engine-verified):
+
+1. UNLOAD splits into two distinct stalls:
+   - Mode A (LSTs at (17,63)/(17,65)/(19,65): mission stays UNLOAD(15),
+     cargo never drops): Mission_Unload UNLOADING detaches a passenger,
+     finds NO placeable adjacent cell and re-attaches it - Status stays
+     UNLOADING because the CLOSING_DOOR transition is commented out
+     (VESSEL.CPP:1923-1937,1936) -> infinite re-attach flap while the
+     landing cells are contested.
+   - Mode B (LSTs at (16,63)/(20,63): snap back to GUARD(5), re-ordered
+     every 1-3 s, queue=-1): Commence only runs when !IsDriving &&
+     Is_Door_Closed() (VESSEL.CPP:654/720) and Is_Door_Closed() is strictly
+     IS_CLOSED - a door left mid-cycle or a craft still driving freezes the
+     queued UNLOAD while we re-order.
+   - RULED OUT: zombie flip via Take_Damage (MissionControlClass::
+     Read_INI has no caller -> IsNoThreat=false everywhere) and the
+     FootClass Enter_Idle_Mode calls (only inside Mission_Move/Capture/
+     Attack handlers, never while Mission==UNLOAD).
+
+2. Loading: cargo trickled 0->2->10->19->20 while boarders dwindled
+   18->10->1->0 and 760 orders were issued with entering == 0 at every
+   sample. The idle dump (pos/navcomLegal/mission/cargo) cannot say WHY
+   boarders drop out. Engine facts established: navcomLegal=0 actually
+   PASSES the RADIO_DOCKING gate (NEGATIVE only when IsDriving ||
+   Target_Legal(NavCom), VESSEL.CPP:1535); the tank-side RADIO_OVER_OUT
+   handler does NOT drop ENTER (UNIT.CPP:1126-1131); the only engine
+   give-up is FOOT.CPP:1827 (DOCKING != ROGER && !IsTethered).
+
+3. Stacking: real positions show distance-1 sister stacks that VIOLATE the
+   >=2 spread rule via its nearest fallback - home (35,69)+(35,70) and
+   landing (16,63)+(17,63). Stacked craft contest the same
+   Desired_Load_Dir staging cells: at home every boarder gets OVER_OUT
+   (VESSEL.CPP:1595), at landing the discharge placement flaps (Mode A).
+
+Fixes:
+- Per-LST 5 s UNLOAD-state engine dump (committed phase): mission/queue/
+  status/drive/rot/door 4-state/radio/freeCell/navcomLegal/team - one run
+  splits Mode A (status=UNLOADING, freeCell=0) from Mode B (door states
+  blocking Commence).
+- Force-close a stray open door before ordering UNLOAD (Mission !=
+  UNLOAD only) and hold the order while IsDriving.
+- Per-LST 5 s GATHER-state engine dump: gate verdict, mission/queue/
+  drive/rot, door states, navcomLegal, radio partner (rtti/mission/
+  tethered), entering count toward THIS LST, Desired_Load_Dir cell for the
+  nearest board candidate (freeCell), homeDist/atShore.
+- Three-tier spread (>=3 -> >=2 -> nearest) for the home mooring pool AND
+  the landing spots; narrow coves keep the old nearest fallback.
+
+Verified: build Release Win32 OK, DLL+PDB deployed to AIBoost2\Data, MD5
+5878C372E3699806B7EF0C111FA3FD76 (build == mod folder), committed
+source-only 48abd2ef, pushed origin/lmstudio. Pending: user retest -
+expect GATHER-state/UNLOAD-state dump lines pinpointing any remaining
+stall, no distance-1 stacks in the commit/landing lines, FULL load well
+under the 240 s cap and "wave discharged" with cargo -> 0.
