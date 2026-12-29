@@ -670,3 +670,80 @@ Release Win32 OK, DLL+PDB deployed to AIBoost2\Data with MD5 match
 pushed). Pending: user retest - transport log must show (1) per-craft cargo
 attribution consistent with doors/missions, (2) board orders while candidates
 stand adjacent, (3) LST prod state dumps naming the production blocker.
+
+---
+
+## Round 9 (29.12.2026, 22:45 test) - slot ownership + production deadlock
+
+User: `опять затык` / `два транспорта отошли, третий не загружается`.
+22:45-22:48 session (round-8 DLL): id=2 (83,66) filled 0->5 fine; id=4 (82,62)
+frozen at cargo=4/5 and id=5 (84,62) at cargo=1/5 for 2 min - 231 board orders
+issued, entering=0 / radio=0 in EVERY dump, candDist constant 3/5, 46 clean
+tanks idle. Zero commits all session.
+
+### Root cause 1 - cross-craft slot hold (the frozen third LST)
+
+The staged-slot scan held a craft's serial-pipeline slot on ANY house MOVE
+walker with NavCom within 1 of it. id=4 and id=5 moored 2 cells apart
+((82,62)/(84,62)) and SHARE the adjacency ring - cell (83,62) is within 1 of
+both. id=4's staged walker held id=5's slot (and vice versa): neither
+designated again while a sister filled. The wave-level 30 s stall watchdog
+never fired because id=2's cargo increases masked the freeze (wave-total
+window, not per-craft).
+
+FIX: per-slot ownership - stagedT[w]/stagedMs[w] in StratAmphibOpState record
+the tank THIS craft designated (both designation branches: committed-boarder
+re-stage and far-candidate MOVE). The scan only holds for stagedT[w]; stale
+records dropped on fall-through. Staged walkers (MOVE + NavCom within 1 of ANY
+wave craft) are excluded from StratAmphibIsBoardCandidate - no cross-craft
+re-designation churn.
+
+### Root cause 1b - blocked walker holds the slot forever
+
+The engine keeps a blocked walker's NavCom set forever (round-8 finding); the
+occupancy escape only fired when the approach CELL was taken. A walker jammed
+by terrain / a moving crowd held its craft's slot with zero orders. FIX: 20 s
+staged-tank timeout - NavCom cleared, slot freed, tank re-designated from its
+current cell (logged: `staged tank blocked 20 s`). Known residual: if the
+approach cell is truly unreachable, nearest-first re-picks the same tank every
+20 s - visible in the log now; round 10 can add per-tank fail memory or a
+craft relocate if the line repeats.
+
+### Root cause 2 - LST production deadlock (the selectors)
+
+Prod-state diagnostics (22:45 session): buildVessel=3 armed, inProd=0,
+money=1063-3014, cost=700, canBuild=1, subs=1, ships=0 - and ZERO
+Production_Begun: VESSEL all session. Mechanism: the sub pen only starts
+production when AIThisIsPrimaryFactory (BUILDING.CPP:6502), which the
+"Primary stuff" loop sets ONLY for the dock whose index ==
+AICurrentSelectedSubPen/ShipYard. Both selectors START AT 0 and advance ONLY
+in AI_Vessel's non-forced tail - which the BuildVessel early-out (HOUSE.CPP
+L9060) skips forever once the force-build order is armed. Island maps starve
+the tail anyway (90 % naval-war skip / AIMaxNavalNr / AverageEnemyVessels
+gates). With selectors=0 NO dock was primary -> the armed order starved with
+money to burn. (The round-8 bankruptcy hypothesis was wrong for this session:
+money was plentiful; FactoryClass::Set has no rules gate - Create_One_Of only.)
+
+FIX: clamp both selectors into [1, live count] the moment the order is armed
+(force-build branch) so the first dock is primary immediately; the tail's
+rotation still cycles them normally once the order clears. Prod-state dump now
+carries selSub=%d/%d selYard=%d/%d - a repeat starvation shows the selector
+state directly.
+
+### Stacking note
+
+id=4+id=5 sat ON THE SAME CELL (79,64) 22:45:43-22:46:26 (vessels do not
+collide in RA, so it is legal but ugly); resolved itself via the relocate
+(22:46:31: (82,62)/(84,62) distinct). The mooring spread still avoids rest
+stacks; transient pass-through overlap accepted.
+
+### Verified
+
+Encoding intact (LLMStrategist.cpp: UTF-8 no BOM, 7442 CRLF, 0 bare LF, 2032
+Cyrillic; HOUSE.CPP: 13352 CRLF, 0 bare LF, 934 Cyrillic incl. the quoted
+complaint), build Release Win32 OK, DLL+PDB deployed (RedAlert.dll
+58B4892100644BBFAEDA98C0C03A8D26), committed 64d8f199 on lmstudio (not
+pushed). Next test must show: (1) each LST designates its OWN walker (no
+cross-hold: id=5-style freezes gone), (2) `staged tank blocked 20 s` lines
+only for genuinely jammed cells, (3) Production_Begun: VESSEL within ~2 min of
+force-building with selSub=1/N.
