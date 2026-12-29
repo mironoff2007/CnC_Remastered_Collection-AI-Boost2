@@ -7276,9 +7276,30 @@ int HouseClass::AI_Building(void)
 
 		level = Control.TechLevel;
 
-		if (enemy != NULL && enemy->AScan != 0) {
-			airthreat = true;
-			airthreat_quantity = enemy->CurAircraft;
+		// AIBoost 30.12 (user): air threat from ANY house, not just the designated
+		// Enemy. Vanilla only looked at `Enemy` here (AI_CalcDynamics scans allies
+		// separately), so in FFA / multi-enemy games the bot sat under planes because
+		// the "real" enemy had none. Any other house owning aircraft now triggers the
+		// air-defense response (SAM sites / AA guns + rocket soldiers). AScan bits are
+		// rebuilt from live aircraft objects every scan pass, so this is as fresh as
+		// the vanilla detection.
+		{
+			bool prev_airthreat = airthreat;
+			int anyair = 0;
+			for (HousesType h = HOUSE_FIRST; h < HOUSE_COUNT; h++) {
+				HouseClass const * hptr = HouseClass::As_Pointer(h);
+				if (hptr == NULL || h == ID) continue;
+				if (hptr->AScan != 0) {
+					airthreat = true;
+					anyair += hptr->CurAircraft;
+				}
+			}
+			airthreat_quantity = anyair;
+			if (airthreat && !prev_airthreat && AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+					"AI_Building: AIR THREAT from any house (total aircraft=%d) -> SAM/AAGUN + rocket soldiers, house=%d",
+					airthreat_quantity, (int)ID);
+			}
 		}
 
 		//Lets do the build stuff:
@@ -7973,9 +7994,17 @@ int HouseClass::AI_Building(void)
 			if (airthreat_quantity > AIAirdefenseLimit && Rule.AIAllowDynamicBaseGrow) {
 				prio = airthreat_quantity; // enemy has more than limit and we are allowed to use dynamic, so grow more
 			}
+			// AIBoost 30.12 (user): an active air threat must always produce at least
+			// ONE AA structure - the dynamic limit can collapse to 0 in some strategy
+			// modes (AIAirdefenseLimit=0) and then `BQuantity < prio` was never true,
+			// so the bot never answered the planes at all.
+			if (airthreat && prio < 1) {
+				prio = 1;
+			}
 
-			// AIBoost rigid build order: AA waits for the whole ordered buildout (DONE).
-			if (BQuantity[STRUCT_SAM] < prio && !AI_BuildOrderBlocked(STRUCT_SAM)) {
+			// AIBoost 30.12 (user): with an active air threat AA must NOT wait for the
+			// rigid build order (DONE phase) - planes overhead are an emergency.
+			if (BQuantity[STRUCT_SAM] < prio && (airthreat || !AI_BuildOrderBlocked(STRUCT_SAM))) {
 				b = &BuildingTypeClass::As_Reference(STRUCT_SAM);
 				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 				// if (Can_Build(b, ActLike) && (b->Cost_Of() < money)) {
@@ -7985,8 +8014,8 @@ int HouseClass::AI_Building(void)
 					}
 				}
 			}
-			// AIBoost rigid build order: AA waits for the whole ordered buildout (DONE).
-			if (BQuantity[STRUCT_AAGUN] < prio && !AI_BuildOrderBlocked(STRUCT_AAGUN)) {
+			// AIBoost 30.12 (user): same air-threat bypass for the AA gun.
+			if (BQuantity[STRUCT_AAGUN] < prio && (airthreat || !AI_BuildOrderBlocked(STRUCT_AAGUN))) {
 				b = &BuildingTypeClass::As_Reference(STRUCT_AAGUN);
 				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 				// if (Can_Build(b, ActLike) && (b->Cost_Of() < money)) {
@@ -9549,9 +9578,15 @@ int HouseClass::AI_Infantry(void)
 #ifdef FIXIT_CSII	//	checked - ajw 9/28/98 This looks like a potential bug. It is prob. for save game format compatibility.
 				int clipindex = index;
 				if (clipindex >= INFANTRY_RA_COUNT) clipindex -= INFANTRY_RA_COUNT;
-				if ((enemy != NULL && enemy->IQuantity[clipindex] > IQuantity[clipindex]) || Available_Money() > Rule.InfantryReserve || CurInfantry < CurBuildings * Rule.InfantryBaseMult) {
+				if ((enemy != NULL && enemy->IQuantity[clipindex] > IQuantity[clipindex]) || Available_Money() > Rule.InfantryReserve || CurInfantry < CurBuildings * Rule.InfantryBaseMult
+					// AIBoost 30.12 (user): rocket soldiers answer ANY air threat even
+					// when the economic gate below would otherwise silence the barracks.
+					|| (airthreat && index == INFANTRY_E3)) {
 #else
-				if ((enemy != NULL && enemy->IQuantity[index] > IQuantity[index]) || Available_Money() > Rule.InfantryReserve || CurInfantry < CurBuildings * Rule.InfantryBaseMult) {
+				if ((enemy != NULL && enemy->IQuantity[index] > IQuantity[index]) || Available_Money() > Rule.InfantryReserve || CurInfantry < CurBuildings * Rule.InfantryBaseMult
+					// AIBoost 30.12 (user): rocket soldiers answer ANY air threat even
+					// when the economic gate below would otherwise silence the barracks.
+					|| (airthreat && index == INFANTRY_E3)) {
 #endif
 
 					// AIBoost 26.12 (user): AIInfantryRush flag (AIBOOST.INI [AIBoost], default OFF).
@@ -9586,12 +9621,17 @@ int HouseClass::AI_Infantry(void)
 
 					case INFANTRY_E3:// rocket soldier
 						// Garrison: maintain up to 4 rocket soldiers (user: 3-5).
+						// AIBoost 30.12 (user): with an air threat (any house has planes)
+						// rocket soldiers are the cheap mobile AA - raise the garrison cap
+						// to 8 and the weight so the barracks actually answers the planes.
 						if (aibGarrison) {
-							if ((int)IQuantity[INFANTRY_E3] < 4) {
-								typetrack[count].Value = 1;
+							int e3cap = airthreat ? 8 : 4;
+							int e3weight = airthreat ? 4 : 1;
+							if ((int)IQuantity[INFANTRY_E3] < e3cap) {
+								typetrack[count].Value = e3weight;
 							}
 						} else {
-							typetrack[count].Value = 3;
+							typetrack[count].Value = airthreat ? 5 : 3;
 						}
 						break;
 
