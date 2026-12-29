@@ -552,3 +552,121 @@ AIBoost2\Data with MD5 match (832FC8FB022F9E62DF186DFAF4DABE61), committed
 97820044 on lmstudio (not pushed). Pending: user retest - aiboost-transport.log
 must show CARGO-CHANGE lines and the post-order queue confirmation for every
 UNLOAD order.
+
+---
+
+## Round 8 (29.12.2026, 21:15 test) - root cause CONFIRMED, fixes shipped
+
+User complaints (21:21): `не загружает следующую волну, танков огромное
+количество. иногда транспорт друг на друга встает. транспорт не добавляется`.
+
+### Root cause 1 - cargo[] / wave[] order divergence (THE flip + stall)
+
+cargo[] is filled in Vessels-heap (ActivePointers) order at collection, but the
+wave insertion sort reorders ONLY wave[] by target. Heap order diverges from ID
+order after any LST destruction + rebuild (freed ID slot recycled, new craft
+APPENDED to ActivePointers). Every consumer of cargo[w] then reads the WRONG
+craft's How_Many().
+
+Log proof (21:19:34-21:21:46): id=2 at (17,63), door CLOSED, mission=5,
+queue=15 - ordered UNLOAD every 1-2 s for 90+ s. Impossible CARGO-CHANGE drops
+(5->2->1 with door closed) - only id=4 2->0 mission=15 door(open=1) is a legit
+discharge. The sum of cargo[] is permutation-invariant (10/15 was correct), so
+only per-craft attribution was wrong.
+
+Two failure modes from the same divergence:
+- EMPTY craft misread as loaded -> ordered UNLOAD -> Mission_Unload INITIAL_CHECK
+  (VESSEL.CPP:1850-1860, How_Many()==0 -> Assign_Mission(GUARD)) flips to GUARD
+  without opening the door. The "UNLOAD flip".
+- Misattributed cargo made a craft read FULL (cargo=5, freeSlots=0) ->
+  StratAmphibLoadLST early-out -> ZERO board orders while candidates stood
+  adjacent (candDist=1, entering=0, radio=0 for 60+ s). The boarding stall /
+  "не загружает следующую волну".
+
+FIX (a): lockstep sort - cargo[] travels with wave[] inside the insertion sort
+("round 8 - CRITICAL FIX" at the sort loop). All sorting stays manual insertion
+sort (std::sort's swap() is an ambiguous game-wide ADL overload in this TU).
+
+### Root cause 2 - staged tank holds the serial-pipeline slot forever
+
+A staged tank (MISSION_MOVE, NavCom within 1 of the LST) holds the craft's
+serial-pipeline slot. StratAmphibApproachCell used to return the least-contested
+cell even when EVERY standable side was occupied (bestCount > 0); a tank sent
+there can never arrive (the engine keeps NavCom set while it is blocked), so the
+slot never frees. Secondary deadlock confirmed by the 21:16-21:18 log.
+
+FIX (e):
+- StratAmphibApproachCell returns 0 when bestCount > 0 (every side occupied)
+  instead of staging onto an occupied cell.
+- StratAmphibLoadLST staged-slot scan: if the staged tank's NavCom cell is
+  occupied by another unit, clear its NavCom (Assign_Destination(TARGET_NONE))
+  and continue - frees the slot, tank re-designated next tick. Same escape in
+  the committed-pax staging branch (NavCom-within-1 "staging walk under way"
+  early-out).
+- StratAmphibRepositionBoarders: bestCount > 0 -> leave the order alone.
+
+### FIX (b) - queued UNLOAD never overwritten by MOVE
+
+Both sail-branch re-destine guards (Assign_Destination/Assign_Mission(MISSION_MOVE)
+and the 10 s stall branch) now also require lst->MissionQueue != MISSION_UNLOAD,
+so a queued UNLOAD is never clobbered by MOVE (round-7 log: UNLOAD ordered every
+1-2 s, yet dumps showed mission=5 queue=-1).
+
+### FIX (c) - committed-wave cargo-stall rescue
+
+The release gate requires EVERY craft empty (allEmpty); one craft stuck on the
+enemy bank with cargo > 0 blocks the release forever and the NEXT wave never
+loads. New rescue: if a craft is within 2 cells of st.landing and the wave's
+total cargo has not moved for 90 s, force the release anyway (stranded tanks
+ordered to attack, craft sails home to reload). rescueCargo / rescueSinceMs in
+StratAmphibOpState; window only counts after arrival (reset while in transit),
+re-baselined at commit. SKIPPED the planned homeDist <= 2 guard on the
+committed cargo<=0 LoadLST branch - StratAmphibGatherGate already returns SAIL
+on the enemy bank.
+
+### Item (f) - production gate: WHY zero LST builds (diagnostics shipped)
+
+Log evidence (21:15 session, house=13 USSR):
+- 21:15:30.734 force-building LST (live=2, target=3) - the ONLY one all session;
+  money=1682 at that moment.
+- 21:15:31.321 Production_Begun: UNIT=3TNK - the tank doctrine spent the money.
+- AI_Building trace shows credits=1 for the rest of the session (money=150/1294
+  blips); ZERO `Production_Begun: VESSEL` lines for 6.5 min while 70+ combat
+  vehicles stranded (want=8, live=3).
+- id=5 already existed at 21:15:49 (pre-placed / limbo-exit), so the 21:15:30
+  order NEVER produced a craft.
+
+Mechanism: the sub pen only starts production when Available_Money() > 10
+(BUILDING.CPP:6502) and Factory->Start() needs Available_Money() >=
+Cost_Per_Tick() (FACTORY.CPP:444). With credits=1 the dock never even attempts;
+the tank/structure doctrine (AI_Unit 3TNK + AI_Building WEAP/PROC) consumes
+every credit before the dock can save up. BuildVessel stays VESSEL_TRANSPORT
+(the watchdog only clears it when no live producer exists), so the order is not
+lost - it just starves. MaxVessel=16 (Rule.VesselMax/6), not the blocker;
+armed=true (live=3 != 0, conditional-defer branch not taken); no build ban.
+
+Decision: diagnostics-only this round. Throttled 30 s per-house
+`LST prod state` dump in HouseClass::AI_Vessel (BEFORE the BuildVessel
+early-out - a dock stuck on another build is a prime suspect): live/want/armed/
+banned/buildVessel/inProd/ships/subs/vessels/MaxVessel/canBuild/money/cost.
+Next test pinpoints the starving condition; an economy fix (reserve money for
+the op when armed) is a separate decision for round 9.
+
+### Stacking ("иногда транспорт друг на друга встает")
+
+Round-7 session shows NO stacking (3 LSTs at distinct cells (79,64)/(82,62)/
+(83,66)); mooring uses slotUsed (no dupes), relocate keeps >= 2 separation,
+landing spread uses spotUsed. The 19:29:43 stacking (LST#1/LST#2 both (79,64))
+predates the round-7 spread code. Residual risk only via the documented
+fallbacks ("too few cells: share st.landing", "more LSTs than pool slots: share
+slot 0") - accepted, no code change.
+
+### Verified
+
+Encoding intact both files (LLMStrategist.cpp: UTF-8 no BOM, 7362 CRLF, 0 bare
+LF, 2032 Cyrillic; HOUSE.CPP: 13321 CRLF, 0 bare LF, 912 Cyrillic), build
+Release Win32 OK, DLL+PDB deployed to AIBoost2\Data with MD5 match
+(RedAlert.dll B6D4A71FBFDE6F009C0CF7F8E28A8CC8), committed on lmstudio (not
+pushed). Pending: user retest - transport log must show (1) per-craft cargo
+attribution consistent with doors/missions, (2) board orders while candidates
+stand adjacent, (3) LST prod state dumps naming the production blocker.
