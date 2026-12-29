@@ -224,6 +224,16 @@ struct StratAmphibOpState {
 	int lastCargo;            // last observed total wave cargo (progress detection)
 	int repositionFails;      // consecutive repositions with no cargo gain (dead-handshake escalation)
 	int lastRepositionCargo;  // wave cargo baseline for the reposition-gain check
+	// AIBoost 29.12.2026 (round 8): committed-wave cargo-stall rescue. The
+	// release gate requires EVERY craft empty (allEmpty); one craft stuck on the
+	// enemy bank with cargo > 0 (discharge placement blocked by a sister's tanks,
+	// or the engine UNLOAD->GUARD flip) blocks the release forever and the NEXT
+	// wave never loads (user 21:21 "не загружает следующую волну, танков огромное
+	// количество"). rescueCargo / rescueSinceMs track when the committed wave's
+	// total cargo last moved; once a craft is already at the landing cell and the
+	// cargo has not moved for RESCUE_STALL_MS the wave is force-released anyway.
+	int rescueCargo;          // committed-wave total cargo at rescueSinceMs
+	DWORD rescueSinceMs;      // when that cargo level was reached (0 = none)
 	TARGET homeT[STRAT_AMPH_MAX];    // sticky per-slot mooring target (relocation; TARGET_NONE = pool slot)
 	TARGET homeWho[STRAT_AMPH_MAX];  // craft target homeT was assigned for
 	TARGET sailTgt[STRAT_AMPH_MAX];  // mooring/landing target of the current sail attempt
@@ -261,6 +271,7 @@ struct StratAmphibOpState {
 		loadAttempts(0), transitSinceMs(0),
 		noProgressMs(0), gatherSinceMs(0), gatherOrders(0), stuckSinceMs(0), repositionMs(0),
 		lastCargo(0), repositionFails(0), lastRepositionCargo(0),
+		rescueCargo(0), rescueSinceMs(0),
 		hadLst(false), waveCommitted(false) {
 		for (int i = 0; i < STRAT_AMPH_MAX; i++) {
 			stuckTgt[i] = TARGET_NONE; stuckMs[i] = 0;
@@ -4495,9 +4506,17 @@ static StratBoardFunnel StratCountBoardFunnel(HouseClass* house, VesselClass* co
 //----------------------------------------------------------------------------
 // AIBoost 29.12.2026 (round 6): a free approach cell adjacent to the LST that
 // a tank can stand on - the staging spot the engine's docking handshake needs
-// before it will tether a passenger aboard. Prefers the side with the fewest
-// units already standing on it; returns 0 when every side is contested or
-// unstandable.
+// before it will tether a passenger aboard. Returns the side with the fewest
+// units already standing on it ONLY while that side is truly free; returns 0
+// when every side is contested or unstandable.
+// AIBoost 29.12.2026 (round 8): the old version returned the least-contested
+// side even when EVERY side had a unit standing on it - a tank sent to an
+// occupied cell can never arrive (the engine leaves NavCom set while the tank
+// is blocked), so it held its craft's serial-pipeline slot forever with zero
+// orders flowing (21:21 test: entering=0 / radio=0 / no board orders for 60 s
+// with candDist=1). Refusing an occupied cell hands the case to the 30 s stall
+// watchdog (reposition / relocate), which is the only thing that can actually
+// unblock a fully contested beach.
 //----------------------------------------------------------------------------
 static CELL StratAmphibApproachCell(VesselClass* lst, UnitClass* exclude)
 {
@@ -4525,7 +4544,8 @@ static CELL StratAmphibApproachCell(VesselClass* lst, UnitClass* exclude)
 		}
 		if (cnt < bestCount) { bestCount = cnt; bestK = k; }
 	}
-	return bestK >= 0 ? XY_Cell(cx + dx8[bestK], cy + dy8[bestK]) : 0;
+	if (bestK < 0 || bestCount > 0) return 0;	// every side occupied: watchdog's job
+	return XY_Cell(cx + dx8[bestK], cy + dy8[bestK]);
 }
 
 // Designates boarders for the LST, ONE tank at a time (round 6, 29.12.2026:
@@ -4619,7 +4639,20 @@ static int StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlots
 		if (pax->Mission == MISSION_MOVE && Target_Legal(pax->NavCom)) {
 			CELL nc = As_Cell(pax->NavCom);
 			if (StratCellGridDist(Cell_X(nc), Cell_Y(nc), Cell_X(lc), Cell_Y(lc)) <= 1) {
-				return 0;			// staging walk under way
+				// AIBoost 29.12.2026 (round 8): staging walk under way - but
+				// only while its approach cell is still FREE. A cell taken by
+				// another unit can never be reached (the engine keeps NavCom
+				// set while the tank is blocked), so clear the stale NavCom
+				// and fall through to the fresh-approach re-stage below.
+				bool ncFree = true;
+				for (int j = 0; j < Units.Count(); j++) {
+					UnitClass* v = Units.Ptr(j);
+					if (v == pax || !StratObjectAlive(v)) continue;
+					CELL vc = Coord_Cell(v->Center_Coord());
+					if (Cell_X(vc) == Cell_X(nc) && Cell_Y(vc) == Cell_Y(nc)) { ncFree = false; break; }
+				}
+				if (ncFree) return 0;		// staging walk under way
+				pax->Assign_Destination(TARGET_NONE);	// blocked: re-stage below
 			}
 		}
 		CELL ap = StratAmphibApproachCell(lst, pax);
@@ -4635,12 +4668,25 @@ static int StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlots
 	// (An ARRIVED staged tank has its NavCom cleared by the engine on arrival,
 	// so it falls through to the designation below and gets the ENTER handshake
 	// from an idle position.)
+	// AIBoost 29.12.2026 (round 8): a staged tank whose approach cell is
+	// OCCUPIED by another unit can never arrive and would hold this craft's
+	// slot forever (21:21 test: 60 s with entering=0 / radio=0 / candDist=1
+	// and zero board orders). Clear the stale NavCom so the tank goes idle and
+	// is re-designated on the next tick.
 	for (int i = 0; i < Units.Count(); i++) {
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
 		if (u->Mission != MISSION_MOVE || !Target_Legal(u->NavCom)) continue;
 		CELL nc = As_Cell(u->NavCom);
 		if (StratCellGridDist(Cell_X(nc), Cell_Y(nc), Cell_X(lc), Cell_Y(lc)) <= 1) {
+			bool ncFree = true;
+			for (int j = 0; j < Units.Count(); j++) {
+				UnitClass* v = Units.Ptr(j);
+				if (v == u || !StratObjectAlive(v)) continue;
+				CELL vc = Coord_Cell(v->Center_Coord());
+				if (Cell_X(vc) == Cell_X(nc) && Cell_Y(vc) == Cell_Y(nc)) { ncFree = false; break; }
+			}
+			if (!ncFree) { u->Assign_Destination(TARGET_NONE); continue; }	// blocked: free the slot
 			return 0;
 		}
 	}
@@ -4795,7 +4841,12 @@ static int StratAmphibRepositionBoarders(HouseClass* house, VesselClass* const* 
 				}
 				if (cnt < bestCount) { bestCount = cnt; bestK = k; }
 			}
-			if (bestK < 0) continue;	// no free approach side - leave the order alone
+			if (bestK < 0 || bestCount > 0) continue;	// no FREE approach side - leave the order alone
+			// AIBoost 29.12.2026 (round 8): bestCount > 0 means every standable
+			// side has a unit standing on it - a tank sent there can never
+			// arrive (NavCom stays set while it is blocked) and would hold its
+			// craft's serial-pipeline slot forever. Leave the order alone; the
+			// craft-relocation / commit watchdogs unblock a contested beach.
 			if (u->Team) u->Team->Remove(u);	// same detach the board order does
 			u->Assign_Destination(::As_Target(XY_Cell(cx + dx8[bestK], cy + dy8[bestK])));
 			u->Assign_Mission(MISSION_MOVE);
@@ -5233,14 +5284,31 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 	// Stable slot assignment: sort the wave by target so each LST keeps its
 	// nearest free slot across ticks (insertion sort - std::sort's swap() is an
 	// ambiguous overload in this TU, see StratAmphibLoadLST).
+	// AIBoost 29.12.2026 (round 8) - CRITICAL FIX: cargo[] MUST travel with
+	// wave[]. cargo[] is filled in Vessels-heap (ActivePointers) order at
+	// collection (L5187), but the heap order diverges from object-ID order
+	// whenever an LST is destroyed and a replacement is built (the freed ID slot
+	// is recycled and the new craft is APPENDED to ActivePointers). This sort
+	// reorders wave[] by ID; without moving cargo[] in lockstep every consumer
+	// of cargo[w] (the committed cargo<=0 branch, the CARGO-CHANGE tracker, the
+	// stale-contact breaker gate, the board gate, seedLst, anyUnloading) reads
+	// the WRONG craft's How_Many(). 21:29 test proof: a craft with a CLOSED door
+	// and mission MOVE/GUARD "lost" cargo (5->2->1) - impossible via the engine -
+	// because the logged cargo belonged to a different LST; and an EMPTY craft
+	// misread as loaded was ordered to UNLOAD, where Mission_Unload's INITIAL_CHECK
+	// (VESSEL.CPP:1857, How_Many()==0 -> Assign_Mission(GUARD)) flipped it to
+	// GUARD without ever opening the door - the "UNLOAD flip" root cause.
 	for (int a = 1; a < waveN; a++) {
 		VesselClass* key = wave[a];
+		int keyCargo = cargo[a];
 		int b = a;
 		while (b > 0 && wave[b - 1]->As_Target() > key->As_Target()) {
 			wave[b] = wave[b - 1];
+			cargo[b] = cargo[b - 1];
 			b--;
 		}
 		wave[b] = key;
+		cargo[b] = keyCargo;
 	}
 	bool slotUsed[STRAT_AMPH_MAX] = { false };
 	CELL usedCells[STRAT_AMPH_MAX];
@@ -5402,6 +5470,8 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			st.gatherSinceMs = 0;
 			st.repositionFails = 0;
 			st.lastRepositionCargo = 0;
+			st.rescueCargo = totalCargo;		// round 8: committed cargo-stall rescue window
+			st.rescueSinceMs = now;
 			for (int i = 0; i < STRAT_AMPH_MAX; i++) {
 				st.stuckTgt[i] = TARGET_NONE; st.stuckMs[i] = 0;
 				st.homeT[i] = TARGET_NONE; st.homeWho[i] = TARGET_NONE;
@@ -5712,13 +5782,22 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 				st.sailTgt[w] = landTgt;
 				st.sailMs[w] = now;
 			}
-			if (lst->Mission != MISSION_UNLOAD && lst->NavCom != landTgt) {
+			// AIBoost 29.12.2026 (round 8): also hold off while an UNLOAD is
+			// ALREADY QUEUED (MissionQueue == UNLOAD). Assign_Mission is a
+			// single-slot queue overwrite: with Mission == GUARD/MOVE a fresh
+			// Assign_Mission(MISSION_MOVE) here would replace the queued UNLOAD
+			// with MOVE and the craft would sail on without ever unloading. The
+			// UNLOAD branch re-queues the order the moment the craft is at the
+			// bank again, so skipping the re-task loses nothing.
+			if (lst->Mission != MISSION_UNLOAD && lst->MissionQueue != MISSION_UNLOAD
+				&& lst->NavCom != landTgt) {
 				lst->Assign_Destination(landTgt);
 				lst->Assign_Mission(MISSION_MOVE);
 			}
 			if (lst->IsDriving) {
 				st.sailMs[w] = now;			// under way = progress
-			} else if (lst->Mission != MISSION_UNLOAD && (LONG)(now - st.sailMs[w]) >= 10000) {
+			} else if (lst->Mission != MISSION_UNLOAD && lst->MissionQueue != MISSION_UNLOAD
+				&& (LONG)(now - st.sailMs[w]) >= 10000) {
 				// Stopped short of the enemy-bank cell (occupied by another ship
 				// / unreachable): try another reachable shore cell near the
 				// shared landing instead of sitting there forever.
@@ -5946,7 +6025,41 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 	for (int w = 0; w < waveN; w++) {
 		if (cargo[w] > 0) { allEmpty = false; break; }
 	}
-	if (allEmpty) {
+	// AIBoost 29.12.2026 (round 8): cargo-stall rescue. A committed craft that
+	// cannot discharge (every standable neighbour taken by a sister's tanks, or
+	// the UNLOAD->GUARD flip) keeps cargo > 0 forever; allEmpty then never fires
+	// and the NEXT wave never loads (user 21:21 "не загружает следующую волну,
+	// танков огромное количество"). If a craft is already within 2 cells of the
+	// landing cell and the wave's total cargo has not moved for 90 s, force the
+	// release anyway: the stranded tanks are ordered to attack (they are behind
+	// enemy lines regardless) and the craft sails home to reload next cycle. The
+	// window only counts once a craft has ARRIVED at the landing, so a wave still
+	// in transit is never abandoned.
+	bool forceRescue = false;
+	if (st.waveCommitted && totalCargo > 0 && Target_Legal(st.landing)) {
+		CELL landCellR = As_Cell(st.landing);
+		bool craftAtLanding = false;
+		for (int w = 0; w < waveN; w++) {
+			CELL wc = Coord_Cell(wave[w]->Center_Coord());
+			if (StratCellGridDist(Cell_X(wc), Cell_Y(wc), Cell_X(landCellR), Cell_Y(landCellR)) <= 2) {
+				craftAtLanding = true; break;
+			}
+		}
+		if (craftAtLanding) {
+			if (totalCargo != st.rescueCargo) {
+				st.rescueCargo = totalCargo;
+				st.rescueSinceMs = now;
+			} else if (st.rescueSinceMs != 0 && (LONG)(now - st.rescueSinceMs) >= 90000) {
+				forceRescue = true;
+			}
+		} else {
+			st.rescueSinceMs = 0;			// still in transit: do not count the window
+		}
+	} else {
+		st.rescueSinceMs = 0;
+		st.rescueCargo = totalCargo;
+	}
+	if (allEmpty || forceRescue) {
 		if (Target_Legal(st.landing)) {
 			CELL landCell = As_Cell(st.landing);
 			for (int w = 0; w < waveN; w++) {

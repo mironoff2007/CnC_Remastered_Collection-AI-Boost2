@@ -9024,6 +9024,39 @@ int HouseClass::AI_Vessel(void)
 		}
 	}
 
+	// AIBoost 29.12.2026 (round 8): amphib-op LST production diagnostics.
+	// The 21:21 test force-built its 3rd LST at 21:15:30 and then NEVER built
+	// another one while 70+ combat vehicles stranded on the home island
+	// (user: "транспорт не добавляется") - every blocking path (dock busy with
+	// another build, stuck VesselInProduction, money, Can_Build, MaxVessel,
+	// production ban) returns silently, so the blocker stayed unknown.
+	// Throttled 30 s per house: dump the FULL production state whenever the op
+	// wants more LSTs than are alive, so the next test shows exactly which
+	// condition starves the fleet. Placed BEFORE the BuildVessel early-out on
+	// purpose - a dock stuck on another build is a prime suspect.
+	if (!IsHuman && Rule.AIUseLLM && LLMStrategist_BasesWaterSeparated(this)) {
+		static DWORD lastLstDiagMs[HOUSE_COUNT];
+		int liveT = LLMStrategist_CountLiveTransports(this);
+		int wantT = LLMStrategist_DesiredTransports(this);
+		if (liveT < wantT) {
+			DWORD nowT = GetTickCount();
+			if (lastLstDiagMs[ID] == 0 || (LONG)(nowT - lastLstDiagMs[ID]) >= 30000) {
+				lastLstDiagMs[ID] = nowT;
+				AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+					"AmphibOp: house=%d LST prod state (live=%d want=%d armed=%d banned=%d buildVessel=%d inProd=%d ships=%d subs=%d vessels=%d/%d canBuild=%d money=%d cost=%d)",
+					(int)ID, liveT, wantT,
+					LLMStrategist_AmphibOpArmed(this) ? 1 : 0,
+					Is_Vessel_Build_Banned(VESSEL_TRANSPORT) ? 1 : 0,
+					(int)BuildVessel, VesselInProduction ? 1 : 0,
+					(int)BQuantity[STRUCT_SHIP_YARD], (int)BQuantity[STRUCT_SUB_PEN],
+					(int)CurVessels, (int)Control.MaxVessel,
+					Can_Build(&VesselTypeClass::As_Reference(VESSEL_TRANSPORT), ActLike) ? 1 : 0,
+					(int)Available_Money(),
+					(int)VesselTypeClass::As_Reference(VESSEL_TRANSPORT).Cost_Of());
+			}
+		}
+	}
+
 	if (BuildVessel != VESSEL_NONE) return(TICKS_PER_SECOND);
 
 	//If vessel is in production, skip - Mini Franki
