@@ -441,3 +441,62 @@ source-only 48abd2ef, pushed origin/lmstudio. Pending: user retest -
 expect GATHER-state/UNLOAD-state dump lines pinpointing any remaining
 stall, no distance-1 stacks in the commit/landing lines, FULL load well
 under the 240 s cap and "wave discharged" with cargo -> 0.
+
+## Decision log - 29.12.2026 round 6: serial per-craft boarding pipeline + forced beach radio release
+
+User feedback on the 29.12 T33796 session: "все равно не очень высаживаются
+танки, не до конца грузятся" - evidence (aiboost-transport.log): 3 LSTs
+(target=3), cargo frozen 4/15 with 613 board orders, PARTIAL commit
+14:01:59; LST(18,63) unload flap cargo 1->2 with mission=GUARD;
+"stale radio contact released (partner mission=7)" every ~6 s during GATHER.
+
+Root causes (engine-verified):
+
+1. Loading: the engine coordinates only ONE docking tank at a time - its
+   radio partner - and answers every other polling tank with a "standby"
+   ROGER (VESSEL.CPP:1546-1570). The old scheme ordered ENTER to EVERY
+   candidate up to freeSlots -> contact races, breaker/reposition churn. An
+   ENTER issued while the tank is still driving far from the craft also
+   aborts (VESSEL.CPP:1614-1619 answers anything but RADIO_YEA_NOW_WHAT
+   with RADIO_OVER_OUT).
+2. Unloading: Mission_Unload returns early while In_Radio_Contact
+   (VESSEL.CPP:1890), and each discharge leaves the LST tethered to the
+   discharged tank via RADIO_HELLO/RADIO_TETHER (VESSEL.CPP:1909-1910) ->
+   one tank per radio cycle, GUARD<->UNLOAD flap.
+
+Fixes:
+- Serial per-craft pipeline (StratAmphibLoadLST rewrite + new
+  StratAmphibApproachCell): finish the committed boarder first (its radio
+  partner, or the nearest ENTER tank targeting the craft) - stage it via
+  MOVE to a free adjacent approach cell when > 2 cells away; only when NO
+  boarder is committed, designate the single nearest eligible tank (stage
+  when > 2 cells away, ENTER when adjacent). A tank already walking to an
+  approach cell (NavCom within 1 cell) holds the slot. Crafts still fill in
+  parallel with their sisters, but each craft carries exactly ONE tank in
+  the docking pipeline - no contact races, no reposition churn.
+- StratAmphibApproachCell: 8-dir scan for a free tank-standable cell
+  adjacent to the craft, preferring the side with the fewest units.
+- Forced beach release: StratAmphibBreakStaleContact(house, lst, beach) -
+  beach = waveCommitted && cargo > 0 (TRANSIT/UNLOAD on the enemy bank)
+  forces RADIO_OVER_OUT every tick (log deduped 5 s) so the next discharge
+  unblocks immediately. Near home a legit ENTER partner stays valid (an
+  empty craft re-boards stragglers there) and only stale contacts are cut.
+- Wave-machine boarder count now includes staged tanks (MISSION_MOVE with
+  NavCom within 1 cell of any wave LST) so the 60 s stall window does not
+  fire while the serial pipeline is still walking the designated tank in.
+
+Decisions:
+- SKIPPED the planned homeDist <= 2 guard on the LoadLST call in the
+  committed cargo <= 0 branch: StratAmphibGatherGate already returns SAIL
+  on the enemy bank when homeDist > 3, so an empty craft never gets BOARD
+  there; the guard would be redundant on normal maps and would partially
+  regress the 28.12 "board from 3 cells" pin feature. The gate call itself
+  is kept (it issues the sail-home MOVE).
+- Manual insertion sort preserved (std::sort broken in this TU - ambiguous
+  game-wide swap via ADL). Infantry never boards (26.12 user decision).
+
+Verified: encoding intact (UTF-8 no BOM, 7187 CRLF, 0 bare LF, 1934
+Cyrillic chars), build Release Win32 OK, DLL+PDB deployed to AIBoost2\Data
+with hash match. Pending: user retest - loading reaches FULL cargo with one
+tank docking at a time; unloading shows steady cargo decrease with no
+GUARD<->UNLOAD flap and no beach re-boarding.

@@ -4478,15 +4478,50 @@ static StratBoardFunnel StratCountBoardFunnel(HouseClass* house, VesselClass* co
 	return f;
 }
 
-// Orders the nearest idle combat vehicles to board the LST, up to the number of
-// slots still free AFTER accounting for tanks already walking aboard (the engine
-// only accepts Max_Passengers, so over-ordering would just waste RADIO_NEGATIVE
-// churn). Infantry is NEVER ordered aboard (user decision 26.12: "Пехоту не надо
-// сажать в этом смысла нет") - only StratIsCombatVehicle units. Harvesters guards,
-// units already attached as a passenger elsewhere, units already boarding ANY LST
-// of the wave (27.12.2026 wave loading: a tank committed to one craft must not be
-// double-ordered onto a sister - that flapping is part of the "дёргаются
-// туда-сюда" jitter) and units actively fighting a target are skipped.
+//----------------------------------------------------------------------------
+// AIBoost 29.12.2026 (round 6): a free approach cell adjacent to the LST that
+// a tank can stand on - the staging spot the engine's docking handshake needs
+// before it will tether a passenger aboard. Prefers the side with the fewest
+// units already standing on it; returns 0 when every side is contested or
+// unstandable.
+//----------------------------------------------------------------------------
+static CELL StratAmphibApproachCell(VesselClass* lst, UnitClass* exclude)
+{
+	static const int dx8[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+	static const int dy8[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+	CELL lc = Coord_Cell(lst->Center_Coord());
+	int cx = Cell_X(lc);
+	int cy = Cell_Y(lc);
+	CELL uc = exclude != NULL ? Coord_Cell(exclude->Center_Coord()) : 0;
+	int ux = Cell_X(uc);
+	int uy = Cell_Y(uc);
+	int bestK = -1;
+	int bestCount = 0x7FFFFFFF;
+	for (int k = 0; k < 8; k++) {
+		int nx = cx + dx8[k];
+		int ny = cy + dy8[k];
+		if (nx == ux && ny == uy) continue;
+		if (!StratAmphibCellTankStandable(nx, ny)) continue;
+		int cnt = 0;
+		for (int i = 0; i < Units.Count(); i++) {
+			UnitClass* v = Units.Ptr(i);
+			if (v == exclude || !StratObjectAlive(v)) continue;
+			CELL vc = Coord_Cell(v->Center_Coord());
+			if (Cell_X(vc) == nx && Cell_Y(vc) == ny) cnt++;
+		}
+		if (cnt < bestCount) { bestCount = cnt; bestK = k; }
+	}
+	return bestK >= 0 ? XY_Cell(cx + dx8[bestK], cy + dy8[bestK]) : 0;
+}
+
+// Designates boarders for the LST, ONE tank at a time (round 6, 29.12.2026:
+// the engine only ever coordinates the single tank it holds radio contact
+// with - VESSEL.CPP:1546-1570 - so ordering ENTER to every free slot just
+// created contact races and reposition churn). Infantry is NEVER ordered
+// aboard (user decision 26.12: "Пехоту не надо сажать в этом смысла нет") -
+// only StratIsCombatVehicle units. Harvesters guards, units already attached
+// as a passenger elsewhere, units already boarding ANY LST of the wave and
+// units actively fighting a target are skipped (StratAmphibIsBoardCandidate).
 // Nearest-first keeps the short walks first so the craft fills quickly.
 // Returns the number of board orders issued (caller accumulates the
 // GATHER-phase counter for the diagnostics).
@@ -4515,16 +4550,90 @@ static int StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlots
 	TARGET lstTgt = lst->As_Target();
 	CELL lc = Coord_Cell(lst->Center_Coord());
 
-	// Tanks already en route to board THIS LST (Mission ENTER, ArchiveTarget = it).
-	int enRoute = 0;
+	// AIBoost 29.12.2026 (round 6, user: "все равно не очень высаживаются
+	// танки, не до конца грузятся"): the engine coordinates ONE docking tank
+	// at a time - its radio-contact partner - and answers every other polling
+	// tank with a "standby" ROGER (VESSEL.CPP:1546-1570). The old scheme
+	// ordered ENTER to EVERY candidate up to freeSlots, so GATHER turned into
+	// a race: several tanks chased the same craft, fought over the single radio
+	// contact, the stale-contact breaker kept releasing "ENTER toward a
+	// sister" partners and the 30 s reposition cycle kept yanking walkers out
+	// of ENTER - 613 board orders in 3.5 min, cargo frozen at 4/15 (29.12
+	// 14:00). Round 6 runs GATHER serially per craft:
+	//   1. A boarder already committed to this craft (its radio partner, or
+	//      the nearest ENTER tank targeting it) gets to finish the handshake;
+	//      while it is still far the tank is walked to a free approach cell
+	//      adjacent to the craft FIRST - an ENTER order issued from 10+ cells
+	//      keeps the tank driving while the staging cell arrives and the craft
+	//      aborts the contact (VESSEL.CPP:1614-1619 answers anything but
+	//      RADIO_YEA_NOW_WHAT with RADIO_OVER_OUT).
+	//   2. Only when NO boarder is committed does it designate the single
+	//      nearest eligible tank: stage it (MOVE) when far, ENTER handshake
+	//      directly when it already stands next to the craft.
+	// Every craft still fills in parallel with its sisters, but each craft
+	// carries exactly ONE tank in the docking pipeline - no contact races, no
+	// reposition churn. Returns the number of board orders issued (the caller
+	// accumulates the GATHER-phase counter for the diagnostics).
+
+	// The tank currently coordinating with this craft: its radio partner when
+	// that is an own unit, else the nearest ENTER tank targeting it.
+	UnitClass* pax = NULL;
+	if (lst->In_Radio_Contact()) {
+		TechnoClass* rp = lst->Contact_With_Whom();
+		if (rp != NULL && rp->What_Am_I() == RTTI_UNIT && !rp->IsInLimbo &&
+			StratHouseOf((UnitClass*)rp) == house) {
+			pax = (UnitClass*)rp;
+		}
+	}
+	if (pax == NULL) {
+		int bestD = 0x7FFFFFFF;
+		for (int i = 0; i < Units.Count(); i++) {
+			UnitClass* u = Units.Ptr(i);
+			if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+			if (u->Mission != MISSION_ENTER || u->ArchiveTarget != lstTgt) continue;
+			CELL uc = Coord_Cell(u->Center_Coord());
+			int d = StratCellGridDist(Cell_X(uc), Cell_Y(uc), Cell_X(lc), Cell_Y(lc));
+			if (d < bestD) { bestD = d; pax = u; }
+		}
+	}
+	if (pax != NULL) {
+		// Boarder committed: stage it next to the craft when still far; when
+		// it is already adjacent (or mid-docking) leave the handshake alone.
+		CELL pc = Coord_Cell(pax->Center_Coord());
+		int pd = StratCellGridDist(Cell_X(pc), Cell_Y(pc), Cell_X(lc), Cell_Y(lc));
+		if (pd <= 2) return 0;
+		if (pax->Mission == MISSION_MOVE && Target_Legal(pax->NavCom)) {
+			CELL nc = As_Cell(pax->NavCom);
+			if (StratCellGridDist(Cell_X(nc), Cell_Y(nc), Cell_X(lc), Cell_Y(lc)) <= 1) {
+				return 0;			// staging walk under way
+			}
+		}
+		CELL ap = StratAmphibApproachCell(lst, pax);
+		if (ap == 0) return 0;		// every side contested: stall watchdog's job
+		if (pax->Team) pax->Team->Remove(pax);
+		pax->Assign_Destination(::As_Target(ap));
+		pax->Assign_Mission(MISSION_MOVE);
+		return 1;
+	}
+
+	// A tank already staged next to this craft (walking to its approach cell)
+	// holds the slot: do not designate another one - keep the pipeline serial.
+	// (An ARRIVED staged tank has its NavCom cleared by the engine on arrival,
+	// so it falls through to the designation below and gets the ENTER handshake
+	// from an idle position.)
 	for (int i = 0; i < Units.Count(); i++) {
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
-		if (u->Mission == MISSION_ENTER && u->ArchiveTarget == lstTgt) enRoute++;
+		if (u->Mission != MISSION_MOVE || !Target_Legal(u->NavCom)) continue;
+		CELL nc = As_Cell(u->NavCom);
+		if (StratCellGridDist(Cell_X(nc), Cell_Y(nc), Cell_X(lc), Cell_Y(lc)) <= 1) {
+			return 0;
+		}
 	}
-	int toOrder = freeSlots - enRoute;
-	if (toOrder <= 0) return 0;
 
+	// Designate the single nearest eligible tank (same candidate filter as
+	// before: combat vehicles only, no harv guards / attached / active
+	// boarders of any wave craft / committed attackers).
 	struct Cand { int dist; UnitClass* u; };
 	std::vector<Cand> cands;
 	for (int i = 0; i < Units.Count(); i++) {
@@ -4549,12 +4658,17 @@ static int StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlots
 		}
 		cands[b] = key;
 	}
-	int ordered = 0;
-	for (size_t k = 0; k < cands.size() && ordered < toOrder; k++) {
-		StratOrderLoadPassenger(cands[k].u, lst);
-		ordered++;
+	UnitClass* u = cands[0].u;
+	if (cands[0].dist > 2) {
+		CELL ap = StratAmphibApproachCell(lst, u);
+		if (ap == 0) return 0;		// every side contested: leave the order alone
+		if (u->Team) u->Team->Remove(u);
+		u->Assign_Destination(::As_Target(ap));
+		u->Assign_Mission(MISSION_MOVE);
+		return 1;
 	}
-	return ordered;
+	StratOrderLoadPassenger(u, lst);
+	return 1;
 }
 
 // After the LST has emptied onto the enemy bank, point the discharged tanks at
@@ -4775,7 +4889,7 @@ static int StratAmphibRelocateStuckLSTs(HouseClass* house, VesselClass* const* w
 // it is what actually clears the contact and unblocks the next discharge);
 // only the log is deduped per LST to 5 s so a held contact does not storm
 // aiboost-transport.log.
-static void StratAmphibBreakStaleContact(HouseClass* house, VesselClass* lst)
+static void StratAmphibBreakStaleContact(HouseClass* house, VesselClass* lst, bool beach)
 {
 	if (house == NULL || lst == NULL) return;
 	if (!lst->In_Radio_Contact()) return;
@@ -4800,6 +4914,15 @@ static void StratAmphibBreakStaleContact(HouseClass* house, VesselClass* lst)
 			}
 		}
 	}
+	// AIBoost 29.12.2026 (round 6, user: "не очень высаживаются"): on the
+	// ENEMY bank no contact may ever survive an unload - a discharged tank
+	// still tethered to the craft (RADIO_TETHER from the placement,
+	// VESSEL.CPP:1909-1910) or a straggler boarder that wandered over parks
+	// Mission_Unload in UNLOADING forever (VESSEL.CPP:1890 returns
+	// TICKS_PER_SECOND while In_Radio_Contact) and the wave trickles one tank
+	// per radio cycle. Near home the legit ENTER partner stays valid (an empty
+	// craft re-boards stragglers there), so the break is beach-only.
+	if (beach) valid = false;
 	if (!valid) {
 		// Per-LST 5 s log dedupe (the OVER_OUT itself stays per-tick).
 		TARGET lstTgt = lst->As_Target();
@@ -5159,13 +5282,29 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 
 	// Boarders en route across the WHOLE wave (Mission ENTER toward any of its
 	// LSTs) - drives the jitter diagnostics and the reposition trigger.
+	// AIBoost 29.12.2026 (round 6): staged boarders count too - a tank walking
+	// (MISSION_MOVE) to its fresh approach cell next to a wave LST is as good
+	// as en route; without them the 60 s stall window fires while the round-6
+	// serial pipeline is still walking the designated tank in.
 	int boarders = 0;
 	for (int i = 0; i < Units.Count(); i++) {
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
-		if (u->Mission != MISSION_ENTER) continue;
-		for (int w = 0; w < waveN; w++) {
-			if (u->ArchiveTarget == wave[w]->As_Target()) { boarders++; break; }
+		if (u->Mission == MISSION_ENTER) {
+			for (int w = 0; w < waveN; w++) {
+				if (u->ArchiveTarget == wave[w]->As_Target()) { boarders++; break; }
+			}
+		} else if (u->Mission == MISSION_MOVE && Target_Legal(u->NavCom)) {
+			CELL nc = As_Cell(u->NavCom);
+			int nx = Cell_X(nc);
+			int ny = Cell_Y(nc);
+			for (int w = 0; w < waveN; w++) {
+				CELL lcS = Coord_Cell(wave[w]->Center_Coord());
+				if (StratCellGridDist(nx, ny, Cell_X(lcS), Cell_Y(lcS)) <= 1) {
+					boarders++;
+					break;
+				}
+			}
 		}
 	}
 
@@ -5387,8 +5526,18 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 
 		// A radio contact held by a tank that is no longer boarding THIS
 		// craft would freeze every other poller on "standby" (VESSEL.CPP:
-		// 1546-1570) and even blocks the unload door (VESSEL.CPP:1890).
-		StratAmphibBreakStaleContact(house, lst);
+		// 1546-1570) and even blocks the unload door (VESSEL.CPP:1890 - the
+		// UNLOADING state returns TICKS_PER_SECOND while In_Radio_Contact).
+		// AIBoost 29.12.2026 (round 6, user: "все равно не очень высаживаются
+		// танки"): a craft out of the gather phase AND still carrying cargo is
+		// on TRANSIT / UNLOAD on the enemy bank, where a discharged tank stays
+		// tethered to the craft (RADIO_TETHER, VESSEL.CPP:1909-1910) and parks
+		// Mission_Unload in UNLOADING forever - the wave trickles one tank per
+		// radio cycle. Force EVERY contact open there (beach=true) so the next
+		// discharge unblocks immediately. At home (GATHER, or an empty craft
+		// re-boarding stragglers) a legit ENTER partner stays valid and only
+		// stale contacts are cut.
+		StratAmphibBreakStaleContact(house, lst, st.waveCommitted && cargo[w] > 0);
 
 		// AIBoost 29.12.2026 unload-speed fix (user: "podtuplivayut"): a
 		// discharged tank gets MISSION_MOVE to the cell it ALREADY stands on
