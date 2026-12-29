@@ -265,6 +265,20 @@ struct StratAmphibOpState {
 	TARGET relocFromT[STRAT_AMPH_MAX];
 	TARGET relocToT[STRAT_AMPH_MAX];
 	int relocN[STRAT_AMPH_MAX];
+	// AIBoost 29.12.2026 (round 9): per-slot staged-tank ownership. The engine
+	// keeps a MOVE walker's NavCom set while it is blocked, and the serial
+	// pipeline slot is held by that walker - but two LSTs moored 2 cells apart
+	// SHARE the adjacency ring (cell (83,62) is within 1 of both (82,62) and
+	// (84,62)), so the old "any MOVE tank with NavCom within 1" scan let craft
+	// B hold ITS slot with craft A's walker: B never designated again (22:45
+	// test: id=5 frozen at cargo=1/5 for 2 min with 4 free slots and 46 clean
+	// tanks, entering=0). stagedT[w] records the tank THIS craft designated;
+	// only that tank holds the slot. stagedMs[w] stamps the designation so a
+	// walker blocked > 20 s (the engine never clears NavCom while blocked, and
+	// the wave-level 30 s watchdog is masked while ANY sister keeps loading)
+	// is released instead of holding the slot forever.
+	TARGET stagedT[STRAT_AMPH_MAX];
+	DWORD stagedMs[STRAT_AMPH_MAX];
 	bool hadLst;              // the op ever had a live LST (gate: first-LST vs loss)
 	bool waveCommitted;       // the wave is in TRANSIT / UNLOAD (false = gathering)
 	StratAmphibOpState() : landing(TARGET_NONE), lastLogMs(0), loadSinceMs(0),
@@ -280,6 +294,7 @@ struct StratAmphibOpState {
 			landT[i] = TARGET_NONE; landWho[i] = TARGET_NONE;
 			seenCargo[i] = -1; seenWho[i] = TARGET_NONE; orderedUnloadMs[i] = 0;
 			relocFromT[i] = TARGET_NONE; relocToT[i] = TARGET_NONE; relocN[i] = 0;
+			stagedT[i] = TARGET_NONE; stagedMs[i] = 0;
 		}
 	}
 };
@@ -4451,6 +4466,22 @@ static bool StratAmphibIsBoardCandidate(HouseClass* house, UnitClass* u,
 		}
 	}
 	if (u->Mission == MISSION_ATTACK && Target_Legal(u->TarCom)) return false;
+	// AIBoost 29.12.2026 (round 9): a STAGED walker - MISSION_MOVE with a legal
+	// NavCom within 1 of ANY wave craft - is mid-handshake for that craft's
+	// serial pipeline (its own craft holds it via stagedT). Re-designating it
+	// yanked the walker out of the docking sequence (cross-craft churn when two
+	// LSTs moor near each other); a walker that gets blocked is freed by the
+	// 20 s staged-tank timeout in StratAmphibLoadLST, not by re-designation.
+	if (u->Mission == MISSION_MOVE && Target_Legal(u->NavCom)) {
+		CELL nc = As_Cell(u->NavCom);
+		int nx = Cell_X(nc);
+		int ny = Cell_Y(nc);
+		for (int w = 0; w < waveN; w++) {
+			if (wave[w] == NULL) continue;
+			CELL wc = Coord_Cell(wave[w]->Center_Coord());
+			if (StratCellGridDist(nx, ny, Cell_X(wc), Cell_Y(wc)) <= 1) return false;
+		}
+	}
 	return true;
 }
 
@@ -4559,8 +4590,10 @@ static CELL StratAmphibApproachCell(VesselClass* lst, UnitClass* exclude)
 // Nearest-first keeps the short walks first so the craft fills quickly.
 // Returns the number of board orders issued (caller accumulates the
 // GATHER-phase counter for the diagnostics).
-static int StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlots,
-	VesselClass* const* wave, int waveN)
+// AIBoost 29.12.2026 (round 9): st + w added for the per-slot staged-tank
+// ownership (stagedT/stagedMs) - see the staged-slot scan below.
+static int StratAmphibLoadLST(HouseClass* house, StratAmphibOpState& st, int w,
+	VesselClass* lst, int freeSlots, VesselClass* const* wave, int waveN)
 {
 	if (lst == NULL || freeSlots <= 0) return 0;
 	// The engine only accepts docking passengers while the transport is stationary
@@ -4583,6 +4616,10 @@ static int StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlots
 	if (Target_Legal(lst->NavCom)) lst->Assign_Destination(TARGET_NONE);
 	TARGET lstTgt = lst->As_Target();
 	CELL lc = Coord_Cell(lst->Center_Coord());
+	// AIBoost 29.12.2026 (round 9): tick stamp for the staged-tank ownership
+	// record / blocked-walker timeout used by both the committed-boarder
+	// staging order and the staged-slot scan below.
+	DWORD nowLoad = GetTickCount();
 
 	// AIBoost 29.12.2026 (round 6, user: "все равно не очень высаживаются
 	// танки, не до конца грузятся"): the engine coordinates ONE docking tank
@@ -4660,6 +4697,11 @@ static int StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlots
 		if (pax->Team) pax->Team->Remove(pax);
 		pax->Assign_Destination(::As_Target(ap));
 		pax->Assign_Mission(MISSION_MOVE);
+		// AIBoost 29.12.2026 (round 9): record the ownership - if the radio
+		// contact drops while this walker is en route, the staged-slot scan
+		// (below) still recognises it as THIS craft's pipeline tank.
+		st.stagedT[w] = pax->As_Target();
+		st.stagedMs[w] = nowLoad;
 		return 1;
 	}
 
@@ -4673,22 +4715,56 @@ static int StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlots
 	// slot forever (21:21 test: 60 s with entering=0 / radio=0 / candDist=1
 	// and zero board orders). Clear the stale NavCom so the tank goes idle and
 	// is re-designated on the next tick.
+	// AIBoost 29.12.2026 (round 9) - OWNERSHIP + BLOCKED-WALKER TIMEOUT:
+	// only the tank THIS craft designated (stagedT[w]) holds the slot. The old
+	// "any MOVE walker with NavCom within 1" scan let a sister craft's walker
+	// hold this slot when two LSTs moor 2 cells apart and share the adjacency
+	// ring ((83,62) is within 1 of both (82,62) and (84,62)): the sister's
+	// craft never designated again (22:45 test: id=5 frozen at cargo=1/5, 4
+	// free slots, 46 clean tanks, entering=0 for 2 min while a sister filled).
+	// And because the engine keeps a blocked walker's NavCom set forever, a
+	// walker that cannot reach its approach cell is released after 20 s here -
+	// the wave-level 30 s stall watchdog is masked while ANY sister keeps
+	// loading, so nothing else could free the slot (22:45 test: id=4/id=5
+	// frozen at cargo=4/1 with candDist constant at 3/5 for 2 min).
 	for (int i = 0; i < Units.Count(); i++) {
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
 		if (u->Mission != MISSION_MOVE || !Target_Legal(u->NavCom)) continue;
+		if (st.stagedT[w] != u->As_Target()) continue;	// not this craft's pipeline tank
 		CELL nc = As_Cell(u->NavCom);
-		if (StratCellGridDist(Cell_X(nc), Cell_Y(nc), Cell_X(lc), Cell_Y(lc)) <= 1) {
-			bool ncFree = true;
-			for (int j = 0; j < Units.Count(); j++) {
-				UnitClass* v = Units.Ptr(j);
-				if (v == u || !StratObjectAlive(v)) continue;
-				CELL vc = Coord_Cell(v->Center_Coord());
-				if (Cell_X(vc) == Cell_X(nc) && Cell_Y(vc) == Cell_Y(nc)) { ncFree = false; break; }
-			}
-			if (!ncFree) { u->Assign_Destination(TARGET_NONE); continue; }	// blocked: free the slot
-			return 0;
+		if (StratCellGridDist(Cell_X(nc), Cell_Y(nc), Cell_X(lc), Cell_Y(lc)) > 1) {
+			st.stagedT[w] = TARGET_NONE; st.stagedMs[w] = 0;	// walker left the ring: stale
+			continue;
 		}
+		if ((LONG)(nowLoad - st.stagedMs[w]) >= 20000) {
+			// Blocked > 20 s (approach cell unreachable / path jammed): free the
+			// tank and the slot; it is re-designated from its current cell.
+			u->Assign_Destination(TARGET_NONE);
+			st.stagedT[w] = TARGET_NONE; st.stagedMs[w] = 0;
+			CELL uc = Coord_Cell(u->Center_Coord());
+			StratLogTransport("AmphibOp: house=%d LST(%d,%d) id=%d staged tank blocked 20 s at (%d,%d) - NavCom cleared, slot freed",
+				house->ID, Cell_X(lc), Cell_Y(lc), lst->ID, Cell_X(uc), Cell_Y(uc));
+			continue;
+		}
+		bool ncFree = true;
+		for (int j = 0; j < Units.Count(); j++) {
+			UnitClass* v = Units.Ptr(j);
+			if (v == u || !StratObjectAlive(v)) continue;
+			CELL vc = Coord_Cell(v->Center_Coord());
+			if (Cell_X(vc) == Cell_X(nc) && Cell_Y(vc) == Cell_Y(nc)) { ncFree = false; break; }
+		}
+		if (!ncFree) {
+			u->Assign_Destination(TARGET_NONE);
+			st.stagedT[w] = TARGET_NONE; st.stagedMs[w] = 0;
+			continue;	// approach cell taken: free the slot (round 8 escape)
+		}
+		return 0;	// my walker is still walking: slot held
+	}
+	// No pipeline walker holds the slot: drop any stale record (arrived /
+	// boarded / dead tank) so the designation below starts from a clean state.
+	if (st.stagedT[w] != TARGET_NONE) {
+		st.stagedT[w] = TARGET_NONE; st.stagedMs[w] = 0;
 	}
 
 	// Designate the single nearest eligible tank (same candidate filter as
@@ -4725,6 +4801,10 @@ static int StratAmphibLoadLST(HouseClass* house, VesselClass* lst, int freeSlots
 		if (u->Team) u->Team->Remove(u);
 		u->Assign_Destination(::As_Target(ap));
 		u->Assign_Mission(MISSION_MOVE);
+		// AIBoost 29.12.2026 (round 9): record the ownership - this walker is
+		// THIS craft's pipeline tank; only it holds the slot (staged scan).
+		st.stagedT[w] = u->As_Target();
+		st.stagedMs[w] = nowLoad;
 		return 1;
 	}
 	StratOrderLoadPassenger(u, lst);
@@ -5739,7 +5819,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			}
 			if (gate == STRAT_AMPH_BOARD && cargo[w] < maxP && !graceActive) {
 				int freeSlots = maxP - cargo[w];
-				st.gatherOrders += StratAmphibLoadLST(house, lst, freeSlots, wave, waveN);
+				st.gatherOrders += StratAmphibLoadLST(house, st, w, lst, freeSlots, wave, waveN);
 			}
 			continue;
 		}
@@ -5757,7 +5837,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 				&& !graceActive) {
 				int freeSlots = maxP - cargo[w];
 				if (freeSlots > 0) {
-					StratAmphibLoadLST(house, lst, freeSlots, wave, waveN);
+					StratAmphibLoadLST(house, st, w, lst, freeSlots, wave, waveN);
 				}
 			}
 			continue;

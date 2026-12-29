@@ -9043,7 +9043,7 @@ int HouseClass::AI_Vessel(void)
 			if (lastLstDiagMs[ID] == 0 || (LONG)(nowT - lastLstDiagMs[ID]) >= 30000) {
 				lastLstDiagMs[ID] = nowT;
 				AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
-					"AmphibOp: house=%d LST prod state (live=%d want=%d armed=%d banned=%d buildVessel=%d inProd=%d ships=%d subs=%d vessels=%d/%d canBuild=%d money=%d cost=%d)",
+					"AmphibOp: house=%d LST prod state (live=%d want=%d armed=%d banned=%d buildVessel=%d inProd=%d ships=%d subs=%d vessels=%d/%d canBuild=%d money=%d cost=%d selSub=%d/%d selYard=%d/%d)",
 					(int)ID, liveT, wantT,
 					LLMStrategist_AmphibOpArmed(this) ? 1 : 0,
 					Is_Vessel_Build_Banned(VESSEL_TRANSPORT) ? 1 : 0,
@@ -9052,7 +9052,13 @@ int HouseClass::AI_Vessel(void)
 					(int)CurVessels, (int)Control.MaxVessel,
 					Can_Build(&VesselTypeClass::As_Reference(VESSEL_TRANSPORT), ActLike) ? 1 : 0,
 					(int)Available_Money(),
-					(int)VesselTypeClass::As_Reference(VESSEL_TRANSPORT).Cost_Of());
+					(int)VesselTypeClass::As_Reference(VESSEL_TRANSPORT).Cost_Of(),
+					// AIBoost 29.12.2026 (round 9): dock selectors - the primary-
+					// factory gate (BUILDING.CPP:6502) matches these against the
+					// live dock indices; selSub=0/N with buildVessel armed was the
+					// 22:45 starvation signature.
+					(int)AICurrentSelectedSubPen, (int)AICurrentNrOfSubPens,
+					(int)AICurrentSelectedShipYard, (int)AICurrentNrOfShipYards);
 			}
 		}
 	}
@@ -9087,6 +9093,31 @@ int HouseClass::AI_Vessel(void)
 		if (lstCount < lstTarget && (int)CurVessels < Control.MaxVessel &&
 			Can_Build(&VesselTypeClass::As_Reference(VESSEL_TRANSPORT), ActLike) &&
 			VesselTypeClass::As_Reference(VESSEL_TRANSPORT).Cost_Of() <= Available_Money()) {
+			// AIBoost 29.12.2026 (round 9): DOCK-SELECTOR INIT. A dock only
+			// starts production when AIThisIsPrimaryFactory (BUILDING.CPP:
+			// 6502), which the "Primary stuff" loop sets ONLY for the dock
+			// whose index == AICurrentSelectedSubPen / AICurrentSelectedShipYard
+			// - and both selectors START AT 0 and advance ONLY in AI_Vessel's
+			// non-forced tail (the "Primary stuff" increment below), which the
+			// BuildVessel early-out at the top of this function skips forever
+			// once the force-build order is armed. On island maps the tail is
+			// starved anyway (the 90 % naval-war skip and the AIMaxNavalNr /
+			// AverageEnemyVessels gates return before it), so NO dock was ever
+			// primary and the armed order starved with money to burn (22:45
+			// test: buildVessel=3, money=3014, cost=700, canBuild=1, subs=1,
+			// ZERO Production_Begun: VESSEL for the whole session - the user's
+			// "транспорт не добавляется"). Clamp the selectors into
+			// [1, live count] the moment the order is armed so the first dock
+			// is primary immediately; the tail's rotation still cycles them
+			// normally once the order clears.
+			int liveSubs = (int)BQuantity[STRUCT_SUB_PEN];
+			int liveYards = (int)BQuantity[STRUCT_SHIP_YARD];
+			if (AICurrentSelectedSubPen < 1 || AICurrentSelectedSubPen > liveSubs) {
+				AICurrentSelectedSubPen = 1;
+			}
+			if (AICurrentSelectedShipYard < 1 || AICurrentSelectedShipYard > liveYards) {
+				AICurrentSelectedShipYard = 1;
+			}
 			BuildVessel = VESSEL_TRANSPORT;
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
