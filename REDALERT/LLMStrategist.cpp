@@ -1003,6 +1003,23 @@ static BuildingClass* StratFindAnyBuilding(HouseClass* owner)
 	return NULL;
 }
 
+// AIBoost 29.12.2026 (user: the Soviet-side AI built zero LSTs): the naval dock
+// anchor for the amphibious op. The Allies build STRUCT_SHIP_YARD, the Soviets
+// STRUCT_SUB_PEN - both are RTTI_VESSELTYPE producers (Has_Live_Producer counts
+// both, and the generic factory path in BUILDING.CPP builds whatever
+// BuildVessel names, no per-structure vessel restriction). The 29.12 USSR test
+// left the whole LST pipeline invisible to the house because the force-build
+// gate (LLMStrategist_AmphibOpArmed) and StratOrderAmphibOp only looked for
+// STRUCT_SHIP_YARD - a sub-pen-only house never armed the op. HOUSE.CPP already
+// treats the two docks as equivalents (AI_Vessel BQuantity check, the naval
+// chain's naval_dock_type pick); this brings the strategist in line.
+static BuildingClass* StratFindNavalDock(HouseClass* owner)
+{
+	BuildingClass* b = StratFindBuildingOfType(owner, STRUCT_SHIP_YARD);
+	if (b == NULL) b = StratFindBuildingOfType(owner, STRUCT_SUB_PEN);
+	return b;
+}
+
 static BuildingClass* StratFindTargetBuilding(HouseClass* owner, const std::string& airTargetType)
 {
 	if (airTargetType == "SILOS_REF") {
@@ -5011,8 +5028,9 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 	StratAmphibOpState& st = g_AmphibOp[house->ID];
 
 	// Our dock - the LSTs moor next to it and (indirectly) the force-build gate
-	// in HouseClass::AI_Vessel needs it to exist.
-	BuildingClass* dock = StratFindBuildingOfType(house, STRUCT_SHIP_YARD);
+	// in HouseClass::AI_Vessel needs it to exist. Allies: STRUCT_SHIP_YARD,
+	// Soviets: STRUCT_SUB_PEN (StratFindNavalDock covers both - 29.12 USSR test).
+	BuildingClass* dock = StratFindNavalDock(house);
 	if (dock == NULL) return;
 	CELL dc = Coord_Cell(dock->Center_Coord());
 
@@ -5783,7 +5801,9 @@ bool LLMStrategist_AmphibOpArmed(HouseClass* house)
 	if (house == NULL || house->IsHuman) return false;
 	if (!Rule.AIUseLLM) return false;
 	if (!LLMStrategist_BasesWaterSeparated(house)) return false;
-	if (StratFindBuildingOfType(house, STRUCT_SHIP_YARD) == NULL) return false;
+	// 29.12.2026: naval dock = shipyard (Allies) OR sub pen (Soviets); the
+	// old SHIP_YARD-only check made the gate invisible to the whole USSR side.
+	if (StratFindNavalDock(house) == NULL) return false;
 	if (house->Is_Vessel_Build_Banned(VESSEL_TRANSPORT)) return false;
 
 	// Conditional defer: no live LST + op already had one -> keep building only
