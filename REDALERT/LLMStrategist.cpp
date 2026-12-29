@@ -228,6 +228,8 @@ struct StratAmphibOpState {
 	TARGET homeWho[STRAT_AMPH_MAX];  // craft target homeT was assigned for
 	TARGET sailTgt[STRAT_AMPH_MAX];  // mooring/landing target of the current sail attempt
 	DWORD sailMs[STRAT_AMPH_MAX];    // when the craft started failing to reach sailTgt (0 = none)
+	DWORD unloadDiagMs[STRAT_AMPH_MAX]; // last UNLOAD-state engine dump for this slot (0 = none)
+	DWORD gatherDiagMs[STRAT_AMPH_MAX]; // last GATHER-phase engine dump for this slot (0 = none)
 	TARGET landT[STRAT_AMPH_MAX];    // per-LST landing cell (TARGET_NONE = st.landing)
 	TARGET landWho[STRAT_AMPH_MAX];  // craft target landT was assigned for
 	// AIBoost 29.12.2026 dead-handshake relocate bounce guard: the 29.12 log
@@ -250,7 +252,7 @@ struct StratAmphibOpState {
 		for (int i = 0; i < STRAT_AMPH_MAX; i++) {
 			stuckTgt[i] = TARGET_NONE; stuckMs[i] = 0;
 			homeT[i] = TARGET_NONE; homeWho[i] = TARGET_NONE;
-			sailTgt[i] = TARGET_NONE; sailMs[i] = 0;
+			sailTgt[i] = TARGET_NONE; sailMs[i] = 0; unloadDiagMs[i] = 0; gatherDiagMs[i] = 0;
 			landT[i] = TARGET_NONE; landWho[i] = TARGET_NONE;
 			relocFromT[i] = TARGET_NONE; relocToT[i] = TARGET_NONE; relocN[i] = 0;
 		}
@@ -5119,24 +5121,34 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		int wx = Cell_X(wc);
 		int wy = Cell_Y(wc);
 		int best = -1;
-		int bestDist = 0x7FFFFFFF;
+		// AIBoost 29.12.2026 (round 5): THREE-tier separation. The 11:45 test
+		// still stacked sister LSTs one cell apart ((35,69)+(35,70) at home,
+		// (16,63)+(17,63) at the landing) because the old >=2 rule fell back
+		// to the plain nearest slot whenever no slot passed the separation -
+		// and stacked craft block each other's Desired_Load_Dir staging cells
+		// (the tank gets OVER_OUT instead of a load cell, VESSEL.CPP:1595;
+		// the UNLOAD placement flap, VESSEL.CPP:1923-1937). Prefer >=3 cells
+		// from every assigned slot, then >=2, then the plain nearest.
+		int best3 = -1, best3Dist = 0x7FFFFFFF;
+		int best2 = -1, best2Dist = 0x7FFFFFFF;
 		int fbBest = -1;
 		int fbDist = 0x7FFFFFFF;
 		for (int p = 0; p < poolN; p++) {
 			if (slotUsed[p]) continue;
 			int d = StratCellGridDist(wx, wy, Cell_X(pool[p]), Cell_Y(pool[p]));
 			if (d < fbDist) { fbDist = d; fbBest = p; }
-			bool farEnough = true;
+			int minSep = 0x7FFFFFFF;
 			for (int q = 0; q < usedN; q++) {
-				if (StratCellGridDist(Cell_X(pool[p]), Cell_Y(pool[p]),
-					Cell_X(usedCells[q]), Cell_Y(usedCells[q])) < 2) {
-					farEnough = false;
-					break;
-				}
+				int sep = StratCellGridDist(Cell_X(pool[p]), Cell_Y(pool[p]),
+					Cell_X(usedCells[q]), Cell_Y(usedCells[q]));
+				if (sep < minSep) minSep = sep;
 			}
-			if (farEnough && d < bestDist) { bestDist = d; best = p; }
+			if (minSep >= 3 && d < best3Dist) { best3Dist = d; best3 = p; }
+			if (minSep >= 2 && d < best2Dist) { best2Dist = d; best2 = p; }
 		}
-		if (best < 0) best = fbBest;
+		if (best3 >= 0) best = best3;
+		else if (best2 >= 0) best = best2;
+		else best = fbBest;
 		if (best < 0) best = 0;		// more LSTs than pool slots: share slot 0
 		slotUsed[best] = true;
 		usedCells[usedN++] = pool[best];
@@ -5241,6 +5253,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 				st.homeT[i] = TARGET_NONE; st.homeWho[i] = TARGET_NONE;
 				st.sailTgt[i] = TARGET_NONE; st.sailMs[i] = 0;
 				st.landT[i] = TARGET_NONE; st.landWho[i] = TARGET_NONE;
+				st.unloadDiagMs[i] = 0; st.gatherDiagMs[i] = 0;
 			st.relocFromT[i] = TARGET_NONE; st.relocToT[i] = TARGET_NONE; st.relocN[i] = 0;
 			}
 			StratLogTransport("AmphibOp: house=%d wave %s - %d LST(s), cargo %d/%d, board orders %ld, candidates %d (combat %d: harv %d attached %d entering %d attacking %d)",
@@ -5310,7 +5323,13 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 				st.landT[w] = TARGET_NONE;
 				st.landWho[w] = TARGET_NONE;
 				int pick = -1;
-				int pickDist = 0x7FFFFFFF;
+				// AIBoost 29.12.2026 (round 5): three-tier separation (>=3 ->
+				// >=2 -> nearest), same rule the home mooring pool uses - the
+				// 11:45 landing stacked (16,63)+(17,63) one cell apart and the
+				// sisters' discharge cells contested each other's tank placement
+				// (Mission_Unload re-attach flap, VESSEL.CPP:1923-1937).
+				int pick3 = -1, pick3Dist = 0x7FFFFFFF;
+				int pick2 = -1, pick2Dist = 0x7FFFFFFF;
 				int fb = -1;
 				int fbDist = 0x7FFFFFFF;
 				for (int p = 0; p < spotN; p++) {
@@ -5318,14 +5337,18 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 					int d = StratCellGridDist(Cell_X(spots[p]), Cell_Y(spots[p]),
 						Cell_X(landingCell), Cell_Y(landingCell));
 					if (d < fbDist) { fbDist = d; fb = p; }
-					bool farApart = true;
+					int minSep = 0x7FFFFFFF;
 					for (int q = 0; q < usedSpotN; q++) {
-						if (StratCellGridDist(Cell_X(spots[p]), Cell_Y(spots[p]),
-							Cell_X(usedSpots[q]), Cell_Y(usedSpots[q])) < 2) { farApart = false; break; }
+						int sep = StratCellGridDist(Cell_X(spots[p]), Cell_Y(spots[p]),
+							Cell_X(usedSpots[q]), Cell_Y(usedSpots[q]));
+						if (sep < minSep) minSep = sep;
 					}
-					if (farApart && d < pickDist) { pickDist = d; pick = p; }
+					if (minSep >= 3 && d < pick3Dist) { pick3Dist = d; pick3 = p; }
+					if (minSep >= 2 && d < pick2Dist) { pick2Dist = d; pick2 = p; }
 				}
-				if (pick < 0) pick = fb;
+				if (pick3 >= 0) pick = pick3;
+				else if (pick2 >= 0) pick = pick2;
+				else pick = fb;
 				if (pick < 0) continue;		// too few cells: share st.landing
 				spotUsed[pick] = true;
 				usedSpots[usedSpotN++] = spots[pick];
@@ -5413,9 +5436,52 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			// tanks and never double-order walkers. The 8 s reposition grace
 			// lets moved boarders walk to their fresh approach cell before the
 			// handshake retries.
-			if (StratAmphibGatherGate(house, st, w, wave, waveN, lst, homeTgt,
-					homeDist, atHome, atShore, now, Cell_X(dc), Cell_Y(dc)) == STRAT_AMPH_BOARD
-				&& cargo[w] < maxP && !graceActive) {
+			int gate = StratAmphibGatherGate(house, st, w, wave, waveN, lst, homeTgt,
+					homeDist, atHome, atShore, now, Cell_X(dc), Cell_Y(dc));
+			// AIBoost 29.12.2026 (round 5): the 11:45 test issued 760 board
+			// orders yet sampled entering == 0 with 220 clean tanks - boarders
+			// drop out of ENTER within seconds and the idle dump (pos /
+			// navcomLegal / mission only) cannot say WHY. Dump the full engine
+			// state per craft every 5 s during GATHER: door states / radio
+			// partner / entering count / the Desired_Load_Dir staging-cell
+			// result for the nearest candidate (freeCell == 0 = no tank can
+			// reach the craft, the OVER_OUT branch of VESSEL.CPP:1595) / the
+			// gate verdict - one run pinpoints the dead branch.
+			if (st.gatherDiagMs[w] == 0) {
+				st.gatherDiagMs[w] = now;
+			} else if ((LONG)(now - st.gatherDiagMs[w]) >= 5000) {
+				st.gatherDiagMs[w] = now;
+				UnitClass* cand = NULL;
+				int candDist = 0x7FFFFFFF;
+				for (int i = 0; i < Units.Count(); i++) {
+					UnitClass* u = Units.Ptr(i);
+					if (!StratAmphibIsBoardCandidate(house, u, wave, waveN)) continue;
+					CELL uc = Coord_Cell(u->Center_Coord());
+					int d = StratCellGridDist(Cell_X(uc), Cell_Y(uc), lx, ly);
+					if (d < candDist) { candDist = d; cand = u; }
+				}
+				CELL dldCell = 0;
+				lst->Desired_Load_Dir(cand, dldCell);
+				int enRoute = 0;
+				for (int i = 0; i < Units.Count(); i++) {
+					UnitClass* u = Units.Ptr(i);
+					if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+					if (u->Mission == MISSION_ENTER && u->ArchiveTarget == lstTgt) enRoute++;
+				}
+				TechnoClass* rp = lst->In_Radio_Contact() ? lst->Contact_With_Whom() : NULL;
+				StratLogTransport("AmphibOp: house=%d GATHER-state LST(%d,%d) cargo=%d gate=%d mission=%d queue=%d drive=%d rot=%d door(closed=%d open=%d opening=%d closing=%d) navcomLegal=%d radio=%d partner(rtti=%d mission=%d tethered=%d) entering=%d candDist=%d freeCell=%d homeDist=%d atShore=%d",
+					house->ID, lx, ly, cargo[w], gate, (int)lst->Mission, (int)lst->MissionQueue,
+					lst->IsDriving ? 1 : 0, lst->IsRotating ? 1 : 0,
+					lst->Is_Door_Closed() ? 1 : 0, lst->Is_Door_Open() ? 1 : 0,
+					lst->Is_Door_Opening() ? 1 : 0, lst->Is_Door_Closing() ? 1 : 0,
+					Target_Legal(lst->NavCom) ? 1 : 0, rp != NULL ? 1 : 0,
+					rp != NULL ? (int)rp->What_Am_I() : -1,
+					rp != NULL ? (int)rp->Mission : -1,
+					(rp != NULL && rp->IsTethered) ? 1 : 0,
+					enRoute, cand != NULL ? candDist : -1, dldCell != 0 ? 1 : 0,
+					homeDist, atShore ? 1 : 0);
+			}
+			if (gate == STRAT_AMPH_BOARD && cargo[w] < maxP && !graceActive) {
 				int freeSlots = maxP - cargo[w];
 				st.gatherOrders += StratAmphibLoadLST(house, lst, freeSlots, wave, waveN);
 			}
@@ -5508,7 +5574,43 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			// At the enemy bank, moored against standable land: unload. The
 			// vanilla engine owns the door / staging / re-attach state machine
 			// (VesselClass::Mission_Unload, VESSEL.CPP:1832).
-			if (lst->Mission != MISSION_UNLOAD) {
+			//
+			// AIBoost 29.12.2026 (round 5): the 11:45 test ordered UNLOAD every
+			// 1-3 s yet cargo never dropped, with two distinct stalls in the log:
+			// craft snapping back to GUARD(5) ((16,63)/(20,63)) and craft stuck in
+			// UNLOAD(15) without discharging ((17,63)/(17,65)/(19,65)). The engine
+			// only COMMENCEs a queued mission when !IsDriving && Is_Door_Closed()
+			// (VESSEL.CPP:654/720); a door left open by the boarding phase (the
+			// auto-close at 711 is vetoed by any lingering ENTER poller answering
+			// RADIO_TRYING_TO_LOAD) freezes the craft in GUARD while we re-order.
+			// Mission_Unload additionally parks on INITIAL_CHECK while
+			// Desired_Load_Dir finds no standable neighbour (1850-1861) and
+			// re-attaches a passenger it cannot place (1923-1937). None of that is
+			// visible from the mission field alone, so dump the full engine state
+			// per craft every 5 s while it sits here with cargo, shut a stray open
+			// door, and hold the order until the craft has actually stopped.
+			bool lstDriving = (lst->IsDriving != 0);
+			bool doorClosed = lst->Is_Door_Closed();
+			if (st.unloadDiagMs[w] == 0) {
+				st.unloadDiagMs[w] = now;
+			} else if ((LONG)(now - st.unloadDiagMs[w]) >= 5000) {
+				st.unloadDiagMs[w] = now;
+				CELL dldCell = 0;
+				lst->Desired_Load_Dir(NULL, dldCell);
+				StratLogTransport("AmphibOp: house=%d UNLOAD-state LST(%d,%d) cargo=%d mission=%d queue=%d status=%d drive=%d rot=%d door(closed=%d open=%d opening=%d closing=%d) radio=%d freeCell=%d navcomLegal=%d team=%d",
+					house->ID, lx, ly, cargo[w], (int)lst->Mission, (int)lst->MissionQueue,
+					(int)lst->Status, lstDriving ? 1 : 0, lst->IsRotating ? 1 : 0,
+					doorClosed ? 1 : 0, lst->Is_Door_Open() ? 1 : 0,
+					lst->Is_Door_Opening() ? 1 : 0, lst->Is_Door_Closing() ? 1 : 0,
+					lst->In_Radio_Contact() ? 1 : 0, dldCell != 0 ? 1 : 0,
+					Target_Legal(lst->NavCom) ? 1 : 0, lst->Team.Is_Valid() ? 1 : 0);
+			}
+			// Shut a stray open door so the Commence gate can fire; never touch a
+			// craft that is already unloading (its door is mid-cycle).
+			if (!doorClosed && lst->Mission != MISSION_UNLOAD) {
+				lst->LST_Close_Door();
+			}
+			if (!lstDriving && lst->Mission != MISSION_UNLOAD) {
 				// AIBoost 29.12.2026: capture the pre-order mission state. The
 				// wave kept flipping out of UNLOAD (cargo=1 re-attach flap) and
 				// mission/queue/status/radio/NavCom at re-order time are what
