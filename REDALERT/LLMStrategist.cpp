@@ -296,6 +296,37 @@ struct StratAmphibOpState {
 	DWORD stagedLogMs[STRAT_AMPH_MAX];
 	DWORD emptyStallMs;
 	DWORD emptyRelocMs;
+	// AIBoost 30.12.2026 (round 12, Fix A): persistent designation ownership.
+	// The 11:11 test root-caused the reload stall: clustered LSTs all take
+	// cands[0] (nearest tank), so 4 crafts designated the SAME tank every
+	// 90-frame tick (71 MOVE designations on id=145 in 3 min) and the
+	// conflicting Assign_Destination calls thrashed its NavCom (the engine
+	// cleared it on a failed path -> navcomLegal=0 samples) while the sweeps
+	// re-parked the tank on GUARD_AREA - MissionClass::Assign_Mission is a
+	// single-slot queue (MISSION.CPP:385-387), so the queued MOVE kept getting
+	// overwritten and never promoted (mission stuck at 10 for 3 min) and the
+	// staged scan (requires Mission==MOVE) could not hold the slot. The
+	// round-11 state checks (queue/NavCom/radio) go false exactly in the
+	// NavCom-cleared window, which is when the protection is needed most.
+	// desTank[w] / desId[w] / desMs[w] / desWho[w] record the tank THIS slot
+	// designated: the picker skips tanks a DIFFERENT slot owns (contention),
+	// IsAmphibBoarder treats a fresh record as owned regardless of the
+	// transient mission / NavCom state, and the sweep drops records on death /
+	// recycling / slot loss / TTL. desMs is stamped ONCE per tank (a re-
+	// designation of the same tank keeps it) so a tank that never became a
+	// walker pins its craft for at most STRAT_AMPH_DES_PIN_MS before the
+	// picker moves on to the next candidate.
+	UnitClass* desTank[STRAT_AMPH_MAX];
+	int desId[STRAT_AMPH_MAX];
+	DWORD desMs[STRAT_AMPH_MAX];
+	TARGET desWho[STRAT_AMPH_MAX];
+	// Round 12, Fix B: per-slot UNLOAD-jam window - a craft sitting at its
+	// landing cell with cargo whose Desired_Load_Dir finds no free adjacent
+	// cell (freeCell=0; the beachhead clogged with wave-1 landed tanks) is
+	// re-destined to a fresh shore cell with a standable AND unoccupied
+	// adjacent cell after STRAT_AMPH_UNLOAD_JAM_MS instead of waiting for the
+	// 90 s force-rescue.
+	DWORD unloadJamMs[STRAT_AMPH_MAX];
 	bool hadLst;              // the op ever had a live LST (gate: first-LST vs loss)
 	bool waveCommitted;       // the wave is in TRANSIT / UNLOAD (false = gathering)
 	StratAmphibOpState() : landing(TARGET_NONE), lastLogMs(0), loadSinceMs(0),
@@ -313,10 +344,68 @@ struct StratAmphibOpState {
 			seenCargo[i] = -1; seenWho[i] = TARGET_NONE; orderedUnloadMs[i] = 0;
 			relocFromT[i] = TARGET_NONE; relocToT[i] = TARGET_NONE; relocN[i] = 0;
 			stagedT[i] = TARGET_NONE; stagedMs[i] = 0; stagedLogMs[i] = 0;
+			desTank[i] = NULL; desId[i] = 0; desMs[i] = 0; desWho[i] = TARGET_NONE;
+			unloadJamMs[i] = 0;
 		}
 	}
 };
 static StratAmphibOpState g_AmphibOp[HOUSE_COUNT];
+
+//----------------------------------------------------------------------------
+// AIBoost 30.12.2026 (round 12, Fix A): designation-table helpers - persistent
+// per-slot ownership of a designated boarder (see the StratAmphibOpState
+// comment). A record is FRESH while the tank pointer is still the same live
+// unit (engine objects are recycled through limbo, so the id guards against
+// pointer reuse), the slot still holds the craft it was recorded for, and the
+// record has not expired (STRAT_AMPH_DES_TTL_MS). desMs is stamped once per
+// tank: re-designating the SAME tank keeps the original stamp so the pin
+// timer (STRAT_AMPH_DES_PIN_MS) measures the FIRST failed designation.
+//----------------------------------------------------------------------------
+#define STRAT_AMPH_DES_TTL_MS 120000
+#define STRAT_AMPH_DES_PIN_MS 60000
+
+static void StratAmphibDesRecord(StratAmphibOpState& st, int w, UnitClass* tank,
+	TARGET lstTgt, DWORD nowMs)
+{
+	if (st.desTank[w] == tank && st.desId[w] == (tank != NULL ? tank->ID : 0)) return;
+	st.desTank[w] = tank;
+	st.desId[w] = tank != NULL ? tank->ID : 0;
+	st.desMs[w] = nowMs;
+	st.desWho[w] = lstTgt;
+}
+
+static bool StratAmphibDesFresh(const StratAmphibOpState& st, int w, UnitClass* tank, DWORD nowMs)
+{
+	if (st.desTank[w] == NULL || st.desMs[w] == 0 || tank == NULL) return false;
+	if ((LONG)(nowMs - st.desMs[w]) >= STRAT_AMPH_DES_TTL_MS) return false;
+	return st.desTank[w] == tank && st.desId[w] == tank->ID;
+}
+
+// True when a DIFFERENT slot of this wave holds a fresh designation on tank -
+// the picker must not fight its sister for the same boarder (11:11 test: 4
+// clustered LSTs on one tank).
+static bool StratAmphibDesOwnedElsewhere(const StratAmphibOpState& st, int w,
+	UnitClass* tank, DWORD nowMs)
+{
+	for (int s = 0; s < STRAT_AMPH_MAX; s++) {
+		if (s == w) continue;
+		if (StratAmphibDesFresh(st, s, tank, nowMs)) return true;
+	}
+	return false;
+}
+
+// True when THIS slot's own designation of tank has failed to produce any
+// boarding state for STRAT_AMPH_DES_PIN_MS (never became a MOVE walker /
+// ENTER poller): the picker stops re-picking it as a FAR candidate so one
+// zombie tank cannot pin the craft forever. Arrived walkers (dist <= 2,
+// awaiting the ENTER handshake from an idle position) are exempt - the caller
+// applies the dist > 2 guard.
+static bool StratAmphibDesPinned(const StratAmphibOpState& st, int w,
+	UnitClass* tank, DWORD nowMs)
+{
+	if (!StratAmphibDesFresh(st, w, tank, nowMs)) return false;
+	return (LONG)(nowMs - st.desMs[w]) >= STRAT_AMPH_DES_PIN_MS;
+}
 
 // CHRONOSPHERE trap script (per house). When the Chronosphere is charged but
 // the enemy has no MCV on the field and owns a repair depot, the enemy can
@@ -5078,6 +5167,7 @@ static int StratAmphibLoadLST(HouseClass* house, StratAmphibOpState& st, int w,
 		// (below) still recognises it as THIS craft's pipeline tank.
 		st.stagedT[w] = pax->As_Target();
 		st.stagedMs[w] = nowLoad;
+		StratAmphibDesRecord(st, w, pax, lstTgt, nowLoad);	// round 12: persistent ownership
 		return 1;
 	}
 
@@ -5165,8 +5255,20 @@ static int StratAmphibLoadLST(HouseClass* house, StratAmphibOpState& st, int w,
 		UnitClass* u = Units.Ptr(i);
 		if (!StratAmphibIsBoardCandidate(house, u, wave, waveN)) continue;
 		CELL uc = Coord_Cell(u->Center_Coord());
+		int dist = StratCellGridDist(Cell_X(uc), Cell_Y(uc), Cell_X(lc), Cell_Y(lc));
+		// AIBoost 30.12.2026 (round 12, Fix A): ownership filters. A tank a
+		// DIFFERENT slot of this wave already designated is off the table -
+		// clustered LSTs all take cands[0] and the 11:11 test froze 4 crafts
+		// on one tank (71 designations / 3 min, NavCom thrashed, queue never
+		// promoted). A tank THIS slot designated but that never became a
+		// walker within STRAT_AMPH_DES_PIN_MS is skipped as a FAR candidate
+		// (dist > 2) so one zombie cannot pin the craft forever; arrived
+		// walkers (dist <= 2, awaiting ENTER from an idle position) stay
+		// pickable - the ENTER handshake below is exactly their next step.
+		if (StratAmphibDesOwnedElsewhere(st, w, u, nowLoad)) continue;
+		if (dist > 2 && StratAmphibDesPinned(st, w, u, nowLoad)) continue;
 		Cand c;
-		c.dist = StratCellGridDist(Cell_X(uc), Cell_Y(uc), Cell_X(lc), Cell_Y(lc));
+		c.dist = dist;
 		c.u = u;
 		cands.push_back(c);
 	}
@@ -5194,6 +5296,7 @@ static int StratAmphibLoadLST(HouseClass* house, StratAmphibOpState& st, int w,
 		// THIS craft's pipeline tank; only it holds the slot (staged scan).
 		st.stagedT[w] = u->As_Target();
 		st.stagedMs[w] = nowLoad;
+		StratAmphibDesRecord(st, w, u, lstTgt, nowLoad);	// round 12: persistent ownership
 		// AIBoost 30.12.2026 (round 10): designation read-back (10 s per
 		// craft). The 23:38 freeze counted 259 board orders with zero
 		// per-order traces - this line says what state the designated tank is
@@ -5213,6 +5316,7 @@ static int StratAmphibLoadLST(HouseClass* house, StratAmphibOpState& st, int w,
 		}
 		return 1;
 	}
+	StratAmphibDesRecord(st, w, u, lstTgt, nowLoad);	// round 12: persistent ownership
 	StratOrderLoadPassenger(u, lst);
 	// AIBoost 30.12.2026 (round 10): ENTER read-back (same 10 s throttle).
 	// radio=1 here proves the order-time handshake (UNIT.CPP:5358-5416)
@@ -5751,6 +5855,20 @@ bool LLMStrategist_IsAmphibBoarder(UnitClass* u)
 		}
 	}
 	if (u->Mission == MISSION_MOVE && !Target_Legal(u->NavCom)) return true;
+	// AIBoost 30.12.2026 (round 12, Fix A): the per-slot designation table
+	// protects the tank even when every transient state above went false -
+	// the 11:11 test froze 4 LSTs on one tank whose queued MOVE never
+	// promoted (mission stuck at GUARD_AREA, NavCom thrashed by the
+	// conflicting Assign_Destination calls of 4 sister designations). A
+	// fresh record means THIS op still owns the tank: keep the vanilla
+	// sweeps and AI_Attack loops away from it until the record dies.
+	{
+		StratAmphibOpState& stOwned = g_AmphibOp[h->ID];
+		DWORD nowMs = GetTickCount();
+		for (int w = 0; w < STRAT_AMPH_MAX; w++) {
+			if (StratAmphibDesFresh(stOwned, w, u, nowMs)) return true;
+		}
+	}
 	return false;
 }
 
@@ -5777,6 +5895,12 @@ static void StratAmphibResetWaveState(StratAmphibOpState& st)
 		st.landT[i] = TARGET_NONE; st.landWho[i] = TARGET_NONE;
 		st.seenCargo[i] = -1; st.seenWho[i] = TARGET_NONE; st.orderedUnloadMs[i] = 0;
 		st.relocFromT[i] = TARGET_NONE; st.relocToT[i] = TARGET_NONE; st.relocN[i] = 0;
+		// AIBoost 30.12.2026 (round 12): the designation table and the
+		// unload-jam window die with the wave state - a reset (no live LST /
+		// unreachable far shore) must not leave a tank "owned" by a wave
+		// that no longer exists.
+		st.desTank[i] = NULL; st.desId[i] = 0; st.desMs[i] = 0; st.desWho[i] = TARGET_NONE;
+		st.unloadJamMs[i] = 0;
 	}
 }
 
@@ -5924,6 +6048,21 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 	}
 
 	DWORD now = GetTickCount();
+
+	// AIBoost 30.12.2026 (round 12, Fix A): sweep the designation table. A
+	// record dies when its tank is gone (engine recycles objects through
+	// limbo - the stored id catches pointer reuse), when the craft it was
+	// recorded for is destroyed / out of the wave, or when the TTL expires.
+	// Without this a dead tank's record would keep blocking the picker (and
+	// IsAmphibBoarder) until the next reset.
+	for (int w = 0; w < STRAT_AMPH_MAX; w++) {
+		if (st.desTank[w] == NULL || st.desMs[w] == 0) continue;
+		bool dead = !StratObjectAlive(st.desTank[w]) || st.desId[w] != st.desTank[w]->ID;
+		bool lstGone = st.desWho[w] != TARGET_NONE && !Target_Legal(st.desWho[w]);
+		if (dead || lstGone || (LONG)(now - st.desMs[w]) >= STRAT_AMPH_DES_TTL_MS) {
+			st.desTank[w] = NULL; st.desId[w] = 0; st.desMs[w] = 0; st.desWho[w] = TARGET_NONE;
+		}
+	}
 
 	// Boarders en route across the WHOLE wave (Mission ENTER toward any of its
 	// LSTs) - drives the jitter diagnostics and the reposition trigger.
@@ -6082,6 +6221,13 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 				// discharge reset had the same hole) and the 20 s blocked-walker
 				// timer could fire against a tank that is no longer designated.
 				st.stagedT[i] = TARGET_NONE; st.stagedMs[i] = 0; st.stagedLogMs[i] = 0;
+				// AIBoost 30.12.2026 (round 12): the wave departs - every
+				// designation dies with it. Tanks left on the home shore are
+				// free agents again (the next wave re-designates them), and
+				// IsAmphibBoarder stops shielding them from the vanilla
+				// sweeps while the fleet is at sea.
+				st.desTank[i] = NULL; st.desId[i] = 0; st.desMs[i] = 0; st.desWho[i] = TARGET_NONE;
+				st.unloadJamMs[i] = 0;
 			}
 			StratLogTransport("AmphibOp: house=%d wave %s - %d LST(s), cargo %d/%d, board orders %ld, candidates %d (combat %d: harv %d attached %d entering %d attacking %d)",
 				house->ID,
@@ -6475,6 +6621,69 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 					lst->In_Radio_Contact() ? 1 : 0, dldCell != 0 ? 1 : 0,
 					Target_Legal(lst->NavCom) ? 1 : 0, lst->Team.Is_Valid() ? 1 : 0);
 			}
+			// AIBoost 30.12.2026 (round 12, Fix B): UNLOAD-jam re-destine. The
+			// 11:11 test froze LST id=5 at the landing cell with cargo=5 and
+			// freeCell=0 for minutes: Desired_Load_Dir finds no free adjacent
+			// land cell (the beachhead clogged with wave-1 landed tanks), the
+			// engine parks Mission_Unload on INITIAL_CHECK and NOTHING re-destines
+			// the craft - only the 90 s force-rescue (below) would save it. After
+			// 20 s with no free adjacent cell and the craft stationary, move it to
+			// a fresh reachable shore cell that has a standable AND unoccupied
+			// neighbour; the arrival re-issues UNLOAD from there.
+			if (cargo[w] > 0 && !lstDriving && Target_Legal(st.landing)) {
+				CELL dldJam = 0;
+				lst->Desired_Load_Dir(NULL, dldJam);
+				if (dldJam != 0) {
+					st.unloadJamMs[w] = 0;		// unloadable: not jammed
+				} else if (st.unloadJamMs[w] == 0) {
+					st.unloadJamMs[w] = now;		// start the jam window
+				} else if ((LONG)(now - st.unloadJamMs[w]) >= 20000) {
+					static const int dx8j[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+					static const int dy8j[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+					CELL spots[STRAT_AMPH_MAX];
+					int spotN = StratCollectReachableShoreCells(As_Cell(st.landing), 10, spots,
+						STRAT_AMPH_MAX, wave, waveN);
+					CELL curLand = As_Cell(st.landing);
+					int best = -1;
+					for (int p = 0; p < spotN; p++) {
+						int px = Cell_X(spots[p]);
+						int py = Cell_Y(spots[p]);
+						if (px == Cell_X(curLand) && py == Cell_Y(curLand)) continue;	// the jammed cell itself
+						bool sisterTaken = false;
+						for (int v = 0; v < waveN; v++) {	// a sister's fresh discharge cell
+							if (v == w || !Target_Legal(st.landT[v])) continue;
+							CELL vc = As_Cell(st.landT[v]);
+							if (Cell_X(vc) == px && Cell_Y(vc) == py) { sisterTaken = true; break; }
+						}
+						if (sisterTaken) continue;
+						if (!StratAmphibLandingCellOnFarSide(house, px, py)) continue;
+						bool freeStand = false;
+						for (int k = 0; k < 8; k++) {
+							int nx = px + dx8j[k];
+							int ny = py + dy8j[k];
+							if (!StratAmphibCellTankStandable(nx, ny)) continue;
+							if (Map[XY_Cell(nx, ny)].Cell_Techno() != NULL) continue;	// tank parked there
+							freeStand = true;
+							break;
+						}
+						if (freeStand) { best = p; break; }
+					}
+					if (best >= 0) {
+						st.landT[w] = spots[best];
+						st.landWho[w] = lstTgt;
+						st.sailTgt[w] = TARGET_NONE;		// sail branch re-destines to the new cell
+						st.unloadJamMs[w] = 0;
+						lst->Assign_Destination(st.landT[w]);
+						lst->Assign_Mission(MISSION_MOVE);
+						StratLogTransport("AmphibOp: house=%d LST(%d,%d) id=%d UNLOAD jammed 20 s (freeCell=0, cargo=%d) - re-destined to fresh shore cell (%d,%d)",
+							house->ID, lx, ly, lst->ID, cargo[w], Cell_X(spots[best]), Cell_Y(spots[best]));
+					} else {
+						st.unloadJamMs[w] = now;			// nothing free in range: restart the window
+					}
+				}
+			} else {
+				st.unloadJamMs[w] = 0;
+			}
 			// Shut a stray open door so the Commence gate can fire; never touch a
 			// craft that is already unloading (its door is mid-cycle).
 			if (!doorClosed && lst->Mission != MISSION_UNLOAD) {
@@ -6718,6 +6927,12 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			// that craft's slot until the 20 s timer or a ringDeparture cleared
 			// it). Clear it with the rest.
 			st.stagedT[i] = TARGET_NONE; st.stagedMs[i] = 0; st.stagedLogMs[i] = 0;
+			// AIBoost 30.12.2026 (round 12): same hole for the round-12
+			// designation table and the unload-jam window - the discharged
+			// wave's records must not shield tanks from the vanilla sweeps
+			// during the home voyage / fresh gather.
+			st.desTank[i] = NULL; st.desId[i] = 0; st.desMs[i] = 0; st.desWho[i] = TARGET_NONE;
+			st.unloadJamMs[i] = 0;
 		}
 		StratLogTransport("AmphibOp: house=%d wave discharged (%d LSTs) - fleet sailing home to reload",
 			house->ID, waveN);
