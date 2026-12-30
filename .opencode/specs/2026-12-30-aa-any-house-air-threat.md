@@ -1,6 +1,6 @@
 # SPEC: Бот строит ПВО и ракетчиков при авиации ЛЮБОГО дома
 
-- **Status:** IMPLEMENTED (30.12.2026, rev.2) — код написан, DLL собрана (Release|Win32) и задеплоена в папку мода; эмпирическая проверка в игре — следующий шаг.
+- **Status:** IMPLEMENTED (30.12.2026, rev.3) — код написан, DLL собрана (Release|Win32) и задеплоена в папку мода; эмпирическая проверка в игре — следующий шаг.
 - **Rev.2 (30.12.2026):** тест «helipad за альянс» НЕ сработал по ожидаемой причине — `AScan` видят только ЖИВЫЕ самолёты, здание helipad его не ставит (см. §7). По решению пользователя триггер расширен: чужой **helipad / Airfield** (`BScan & (STRUCTF_HELIPAD|STRUCTF_AIRSTRIP)`) тоже включает `airthreat` как РАННЮЮ угрозу.
 - **Date:** 2026-12-30
 - **Repo:** CnC_Remastered_Collection-AI-Boost2 (мод AIBoost, RedAlert.dll)
@@ -164,3 +164,74 @@ if (hptr->BScan & (STRUCTF_HELIPAD | STRUCTF_AIRSTRIP)) { airthreat = true; anyp
    `STRUCT_SAM` / `STRUCT_AAGUN` / `Production_Begun: INFANTRY=E3`.
 3. Если и с helipad'ом строки нет — проверять, кому реально принадлежит
    helipad (нейтралы/`As_Pointer==NULL` не считаются) и не дом ли это бота.
+
+## 8. Раунд-3: тест 11:11 — ПВО ПОСТРОИЛО, но лог молчал (30.12.2026)
+
+### 8.1 Что показала сессия T65324 (30.12 11:11–11:17)
+
+- Пользователь: «longbow построил, а пво не ставит».
+- Фактически бот **отреагировал**: 4× `AI_Building DECISION: house=13,
+  building=15 (SAM), urgency=HIGH` + 4× `Production_Begun: BUILDING=SAM,
+  house=13` в 11:14:41–11:15:55 — сразу после того, как глобальный счётчик
+  Aircraft пошёл вверх (7→8→9→10→12 за 11:14–11:17).
+- Строка `AIR THREAT` при этом не появилась НИ РАЗУ — это баг телеметрии, а
+  не функции.
+
+### 8.2 Корневая причина молчания лога
+
+Ванильный `AI_CalcDynamics` (HOUSE.CPP:12751-12754) ставит ТОТ ЖЕ член
+`airthreat`: `if (!airthreat) { if (!Is_Ally(h) && hptr->AScan != 0)
+airthreat = true; }` — и вызывается ДО нашего скана (AI_Building:7227-7230,
+10% тиков + на старте матча). Rising-edge условие `airthreat &&
+!prev_airthreat` в скане поэтому никогда не срабатывало: `prev` уже был true.
+Функция работала, лог врал.
+
+### 8.3 Открытые вопросы (нет телеметрии)
+
+- Завершились ли 4 SAM (построены ли на карте)? `BQuantity[SAM]` не логировался;
+  4 повторных DECISION за 75 с совместимы и с «SAM ещё не достроились»
+  (prio=1, BQuantity[SAM]=0 всё ещё), и с «prio рос».
+- Чьи самолёты 3→12? Дом 12 ничего не строит (Production_Begun нет,
+  cur_units=40 константа); у бота (дом 13) longbow=0 mig=0 hind=0 (AirStrike
+  трес). Production_Begun не логирует постройку авиации (только Factory-путь,
+  BUILDING.CPP:6524). Нужен снапшот владельow.
+
+### 8.4 rev.3 — исправления
+
+1. **One-shot объявление** (`HOUSE.H`: новый член `airthreat_announced`):
+   срабатывает при первом `airthreat == true`, НЕЗАВИСИМО от того, кто выставил
+   флаг раньше (ваниль или скан). Печатает `AIR THREAT ACTIVE (one-shot):
+   aircraft=N pads=M qty=Q` + разбивку по ВСЕМ домам:
+   `house=%d%s AScan=%08lX pad=%d CurAircraft=%d ally=%d` (SELF помечен;
+   `ally=` отвечает на вопрос, считается ли авиация самого бота угрозой
+   через `Is_Ally(self)` в ванильной проверке 12752).
+2. **Снапшот `AI_AirScan snapshot`** каждые 15 с, когда у ЛЮБОГО дома (включая
+   SELF — он печатается всегда как базовая строка) есть AScan/pad: чей самолёт
+   и чей pad на карте — прямой ответ на «чьи 12 самолётов».
+3. **Состояние ПВО `AI_AirDefense state`** каждые 15 с при активном триггере:
+   `SAM=%d AAGUN=%d prio=%d limit=%d qty=%d money=%d canSAM=%d canAAGUN=%d` —
+   видно, достраиваются ли SAM (BQuantity растёт) и что гейтит очередь
+   (prio vs BQuantity, деньги, Can_Build).
+4. Неиспользуемая `prev_airthreat` удалена.
+
+### 8.5 Сборка и деплой rev.3
+
+- `MSBuild Release|Win32` — success (13:46), без ошибок.
+- DLL+PDB задеплоены; MD5 `ADC975E0DE8908912082ECD21688ED02`, 1566720 байт,
+  совпадает у build-output и папки мода; строки `AIR THREAT ACTIVE (one-shot)`,
+  `AI_AirScan snapshot:`, `AI_AirDefense state:` присутствуют в DLL.
+
+### 8.6 Проверка rev.3 в игре
+
+1. Дать альянсу (дом 12) helipad + реальный Longbow (или заспавнить самолёт
+   любому чужому дому). `AITESTFLAGS.INI`: `DisableAlliedHelicopters=0`,
+   `DisableSovietPlanes=0`, если нужен тест авиации через постройку.
+2. В `aiboost-action.log` ждать:
+   - `AIR THREAT ACTIVE (one-shot)` + разбивка по домам (кто виновник);
+   - `AI_AirScan snapshot` каждые 15 с (чей самолёт/pad, вкл. SELF-строку —
+     ответы на «чьи 12 самолётов» и «считается ли своя авиация угрозой»);
+   - `AI_AirDefense state` каждые 15 с (SAM/AAGUN count, prio, money,
+     Can_Build — достраиваются ли SAM);
+   - `Production_Begun: BUILDING=SAM` и рост `SAM=` в строках состояния.
+3. Если `SAM=` в состоянии не растёт после Production_Begun — отдельный баг
+   достройки/размещения (как LST-jam раунда 12), копать тогда placement.

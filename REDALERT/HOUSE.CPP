@@ -7284,7 +7284,6 @@ int HouseClass::AI_Building(void)
 		// rebuilt from live aircraft objects every scan pass, so this is as fresh as
 		// the vanilla detection.
 		{
-			bool prev_airthreat = airthreat;
 			int anyair = 0;
 			int anypad = 0;	// helipads / airstrips of OTHER houses = air CAPABILITY
 			for (HousesType h = HOUSE_FIRST; h < HOUSE_COUNT; h++) {
@@ -7309,10 +7308,64 @@ int HouseClass::AI_Building(void)
 				}
 			}
 			airthreat_quantity = anyair;
-			if (airthreat && !prev_airthreat && AILog.IsEnabled()) {
-				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
-					"AI_Building: AIR THREAT from any house (aircraft=%d, pads=%d) -> SAM/AAGUN + rocket soldiers, house=%d",
-					anyair, anypad, (int)ID);
+			// AIBoost 30.12 rev.3 (user test 11:11): the OLD rising-edge log
+			// (airthreat && !prev_airthreat) NEVER fired in the real test even though
+			// the bot DID react (4x SAM Site DECISION/Production_Begun at 11:14-11:15,
+			// right after the global Aircraft counter started climbing): vanilla
+			// AI_CalcDynamics (~line 12753, "!Is_Ally(h) && hptr->AScan != 0") sets
+			// the SAME airthreat member BEFORE this scan runs, so prev_airthreat was
+			// already true and the announcement stayed silent - the test looked like a
+			// non-trigger. Fix: one-shot sticky announcement that survives vanilla
+			// having set the flag first, plus a per-house breakdown showing WHICH
+			// house owns aircraft / pads (and whether the bot's OWN aircraft count,
+			// via Is_Ally(self), which the 11:11 log could not answer).
+			if (airthreat && !airthreat_announced) {
+				airthreat_announced = true;
+				if (AILog.IsEnabled()) {
+					AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+						"AI_Building: AIR THREAT ACTIVE (one-shot): aircraft=%d pads=%d qty=%d house=%d",
+						anyair, anypad, airthreat_quantity, (int)ID);
+					for (HousesType h = HOUSE_FIRST; h < HOUSE_COUNT; h++) {
+						HouseClass const * hp = HouseClass::As_Pointer(h);
+						if (hp == NULL) continue;
+						AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+							"AI_Building:   house=%d%s AScan=%08lX pad=%d CurAircraft=%d ally=%d",
+							(int)h, (h == ID) ? " (SELF)" : "", hp->AScan,
+							((hp->BScan & (STRUCTF_HELIPAD | STRUCTF_AIRSTRIP)) != 0) ? 1 : 0,
+							(int)hp->CurAircraft, Is_Ally(h) ? 1 : 0);
+					}
+				}
+			}
+			// AIBoost 30.12 rev.3: throttled ground-truth snapshot (every 15 s) whenever
+			// ANY house (self included) has aircraft or air pads. The 11:11 test ended
+			// with the global Aircraft counter climbing 3->12 while no house logged
+			// aircraft production and no AIR THREAT line appeared - this snapshot says
+			// whose aircraft / pads those are on the next test (SELF line is always
+			// logged as the baseline).
+			static unsigned long last_air_snapshot = 0;
+			unsigned long air_now = GetTickCount();
+			if ((unsigned long)(air_now - last_air_snapshot) >= 15000u) {
+				last_air_snapshot = air_now;
+				bool air_relevant = airthreat;
+				for (HousesType h = HOUSE_FIRST; h < HOUSE_COUNT && !air_relevant; h++) {
+					HouseClass const * hp = HouseClass::As_Pointer(h);
+					if (hp != NULL && (hp->AScan != 0 || (hp->BScan & (STRUCTF_HELIPAD | STRUCTF_AIRSTRIP)) != 0)) {
+						air_relevant = true;
+					}
+				}
+				if (air_relevant && AILog.IsEnabled()) {
+					for (HousesType h = HOUSE_FIRST; h < HOUSE_COUNT; h++) {
+						HouseClass const * hp = HouseClass::As_Pointer(h);
+						if (hp == NULL) continue;
+						bool hasair = (hp->AScan != 0 || (hp->BScan & (STRUCTF_HELIPAD | STRUCTF_AIRSTRIP)) != 0);
+						if (h != ID && !hasair) continue;
+						AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+							"AI_AirScan snapshot: house=%d%s AScan=%08lX pad=%d CurAircraft=%d ally=%d airthreat=%d",
+							(int)h, (h == ID) ? " (SELF)" : "", hp->AScan,
+							((hp->BScan & (STRUCTF_HELIPAD | STRUCTF_AIRSTRIP)) != 0) ? 1 : 0,
+							(int)hp->CurAircraft, Is_Ally(h) ? 1 : 0, airthreat ? 1 : 0);
+					}
+				}
 			}
 		}
 
@@ -8014,6 +8067,25 @@ int HouseClass::AI_Building(void)
 			// so the bot never answered the planes at all.
 			if (airthreat && prio < 1) {
 				prio = 1;
+			}
+
+			// AIBoost 30.12 rev.3: throttled AA-state line (every 15 s while the threat
+			// is active). The 11:11 test queued 4x SAM Site but the log could not tell
+			// whether any of them COMPLETED - BQuantity[SAM]/[AAGUN] count every
+			// created building of this type (mature + rising + in production, see
+			// HouseClass::Production_Begun / Set_Building), so this line shows both the
+			// completion progress and the exact gating values (prio vs BQuantity,
+			// money, Can_Build) whenever the bot is / is not queueing AA.
+			static unsigned long last_aa_state = 0;
+			unsigned long aa_now = GetTickCount();
+			if ((unsigned long)(aa_now - last_aa_state) >= 15000u && AILog.IsEnabled()) {
+				last_aa_state = aa_now;
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+					"AI_AirDefense state: house=%d SAM=%d AAGUN=%d prio=%d limit=%d qty=%d money=%d canSAM=%d canAAGUN=%d",
+					(int)ID, (int)BQuantity[STRUCT_SAM], (int)BQuantity[STRUCT_AAGUN], prio,
+					(int)AIAirdefenseLimit, airthreat_quantity, money,
+					(int)Can_Build(&BuildingTypeClass::As_Reference(STRUCT_SAM), ActLike),
+					(int)Can_Build(&BuildingTypeClass::As_Reference(STRUCT_AAGUN), ActLike));
 			}
 
 			// AIBoost 30.12 (user): with an active air threat AA must NOT wait for the

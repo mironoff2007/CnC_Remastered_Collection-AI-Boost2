@@ -435,6 +435,12 @@ class HouseClass {
 		//check air-threat
 		bool airthreat = false;
 		int airthreat_quantity = 0;
+		// AIBoost 30.12 rev.3: one-shot AIR THREAT announcement flag. The old
+		// rising-edge log (airthreat && !prev_airthreat inside the AI_Building scan)
+		// never fired in the 11:11 user test even though the bot DID build 4x SAM:
+		// vanilla AI_CalcDynamics sets the SAME airthreat member before the scan
+		// runs, so prev was always true. This flag survives that race.
+		bool airthreat_announced = false;
 
 		int AIDogKennelLimit = 1;
 		int AIBarracksLimit = 1;
