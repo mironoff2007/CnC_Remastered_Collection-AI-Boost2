@@ -838,3 +838,65 @@ read-back lines exposing the freeze state (which field is wrong right after
 the order), (3) if the freeze persists: the 45 s `reload freeze escape`
 relocation + 120 s `committed EMPTY` cycle instead of an endless freeze,
 (4) no cross-craft slot hold.
+
+## Round 11 (30.12.2026) - amphib boarder ownership predicate
+
+### Test evidence (09:20-09:24, island map, TANYA_DROP / AIR_STRIKE directive)
+- 6 LSTs froze at 0-2/5 cargo while the 10 s designation read-back repeated
+  the SAME tank ids with 	ank mission=10 queue=7 navcomLegal=0 radio=1
+  lstRadio=1 (GUARD_AREA mission with ENTER only QUEUED).
+- The one tank that DID board (id=66) was in mission=14 (HUNT) with
+  queue=7 radio=1 at dist=1.
+- TANK_RUSH / DEFEND were never applied in that session, so the strategist
+  ground sweeps were not involved: the only tank churn under TANYA_DROP /
+  AIR_STRIKE is the vanilla tank loop of HouseClass::AI_Attack
+  (HOUSE.CPP:6632, runs whenever !llmOwnsVehicles).
+
+### Root cause
+- LLMStrategist_IsAmphibBoarder (round-10 predicate) returned true only
+  for Mission == MISSION_ENTER with ArchiveTarget on an own LST.
+- A tank whose mission is GUARD_AREA gets Assign_Mission(MISSION_ENTER)
+  QUEUED only (MISSION.CPP:385: queue when Mission != order). Commence()
+  promotes the queue only when the unit STOPS (UNIT.CPP:441/583:
+  !IsDumping && !IsDriving && Is_Door_Closed()).
+- Every AI_Attack cycle vanilla ran u->Scatter(false,true,true) (random
+  NavCom + Start_Of_Move) and for GUARD_AREA tanks also the 40% guard
+  shuffle ArchiveTarget = Where_To_Go(u) (HOUSE.CPP:6657/6718-6722). The
+  predicate did not match them, so they were scattered/shuffled forever,
+  never stopped, the ENTER queue never promoted and the radio handshake
+  never tethered. The HUNT tank only escaped by timing luck.
+- Same blind spot in the strategist sweeps: harvester-guard picker /
+  order loop, TankRush readyCount / HOLD / wave loops and Defend skipped
+  only Mission == ENTER, so a queued-ENTER / staged walker could be
+  re-ordered GUARD_AREA / MOVE / ATTACK over the op.
+
+### Fix (LLMStrategist.cpp)
+- LLMStrategist_IsAmphibBoarder(u) now also owns:
+  * Mission == ENTER || MissionQueue == ENTER;
+  * radio contact with one of our wave LSTs (handshake running);
+  * MOVE / queued MOVE with a legal NavCom within 1 cell of a wave LST
+    (staged walker);
+  * Mission == MOVE && !Target_Legal(NavCom) (arrived walker between
+    Commence and the next op tick).
+  Gate kept: own non-human AI house, Rule.AIUseLLM,
+  LLMStrategist_BasesWaterSeparated(house).
+- Ground sweeps now skip LLMStrategist_IsAmphibBoarder:
+  HarvGuard picker + order loop (a released guard frees its slot),
+  TankRush readyCount / HOLD / wave dispatch, Defend, ChronoTrap anchor
+  picker + shoot loop. HouseClass::AI_Attack vanilla tank loop already
+  calls the predicate (now widened) - no HOUSE.CPP change needed.
+- Designation read-back telemetry (10 s per craft) extended with
+  drv= / 	et= / ht= / rch= (IsDriving / IsTethered / Height /
+  ArchiveTarget == this LST) for the next test.
+
+### Verified
+Encoding: LLMStrategist.cpp UTF-8 no BOM, 8037 CRLF, 0 bare LF, 2055
+Cyrillic. Build Release|Win32 OK, DLL+PDB deployed 30.12 09:35, MD5
+E065A5B09C6BE7224137D9110FEA84B4. Committed on lmstudio (not pushed).
+
+### Next test must show
+- Under TANYA_DROP / AIR_STRIKE non-rush directives: LSTs fill to 5/5,
+  no tank frozen at mission=10 queue=7; designation read-back shows
+  drv=0 on the next tick then mission=7; waves commit and unload.
+- HarvGuard / TankRush / Defend under a non-amphib directive still work
+  on land maps (predicate is OFF there: !BasesWaterSeparated).
