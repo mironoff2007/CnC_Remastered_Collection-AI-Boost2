@@ -8163,7 +8163,26 @@ int HouseClass::AI_Building(void)
 		}
 
 		//Chronosphere
-		if (BQuantity[STRUCT_CHRONOSPHERE] < AIChronosphereLimit) {
+		// AIBoost 30.12: throttled state line (every 15 s per house while the
+		// Chronosphere is still owed) so the next test shows exactly why it is / is
+		// not queued. The generic block allocates it at URGENCY_HIGH, but it used to
+		// lose every HIGH tie to the war factory / SAM / tech-centre entries and was
+		// never built; the chrono-strategy tie rule in the pick section below now lets
+		// it win when a chrono directive (CHRONOSPHERE / CHRONO_FLANK) is active.
+		if ((int)BQuantity[STRUCT_CHRONOSPHERE] < AIChronosphereLimit) {
+			static unsigned long last_chrono_state[HOUSE_COUNT] = { 0 };
+			unsigned long chrono_now = GetTickCount();
+			int chrono_hid = ID;
+			if (chrono_hid >= 0 && chrono_hid < (int)HOUSE_COUNT
+				&& (unsigned long)(chrono_now - last_chrono_state[chrono_hid]) >= 15000u && AILog.IsEnabled()) {
+				last_chrono_state[chrono_hid] = chrono_now;
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+					"AI_Chrono state: house=%d qty=%d limit=%d money=%d hasincome=%d power=%d drain=%d canBuild=%d chronoStrat=%d",
+					(int)ID, (int)BQuantity[STRUCT_CHRONOSPHERE], (int)AIChronosphereLimit, money,
+					(int)hasincome, (int)Power, (int)Drain,
+					(int)Can_Build(&BuildingTypeClass::As_Reference(STRUCT_CHRONOSPHERE), ActLike),
+					(LLMStrategist_StrategyIs(LLM_STRAT_CHRONOSPHERE) || LLMStrategist_StrategyIs(LLM_STRAT_CHRONO_FLANK)) ? 1 : 0);
+			}
 			b = &BuildingTypeClass::As_Reference(STRUCT_CHRONOSPHERE);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome) && Power_Fraction() >= 1) {
 				choiceptr = BuildChoice.Alloc();
@@ -8573,6 +8592,40 @@ int HouseClass::AI_Building(void)
 			}
 			else if (best == URGENCY_HIGH) {
 				bool llmPick = false;
+				// AIBoost 30.12: the CHRONOSPHERE / CHRONO_FLANK strategies live and die
+				// by the Chronosphere. The generic queue allocates it at URGENCY_HIGH (the
+				// Chronosphere block above), but it sits behind the war factory / SAM / tech
+				// centre entries in the pick order and lost every tie - so it was never built
+				// and both chrono strategies were dead weight (user: the AI never builds the
+				// Chronosphere, the strategies do not work). The Chronosphere wins the HIGH
+				// tie outright when:
+				//   - the house is Allied (the Chronosphere is an Allied superweapon -
+				//     mirrors the WantsChronosphere / StratFireChronoTrap gates), AND
+				//   - either a chrono directive is active (CHRONOSPHERE / CHRONO_FLANK), OR
+				//     it is a late-game moment (build order DONE + healthy economy) - the
+				//     signature Allied superweapon the generic queue already owes, so it is
+				//     built even without an explicit directive ("never builds it in the late
+				//     game with a good economy"), AND
+				//   - the Chronosphere is queued and unbanned.
+				// This sits ahead of the air-threat AA rule below; the AA queue stays capped
+				// by `BQuantity < prio` and resumes the moment the one-off Chronosphere
+				// lands. CRITICAL needs (factory loss, brownout, economy floor) still win
+				// because this rule only runs in the URGENCY_HIGH branch.
+				bool chronoAllied = !(ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
+				bool chronoDirective = LLMStrategist_StrategyIs(LLM_STRAT_CHRONOSPHERE)
+					|| LLMStrategist_StrategyIs(LLM_STRAT_CHRONO_FLANK);
+				bool chronoLateGame = AI_Build_Order_Phase() >= AI_BUILD_ORDER_DONE
+					&& LLMStrategist_EconomyHealthy(this);
+				if (chronoAllied && (chronoDirective || chronoLateGame)) {
+					for (int index = 0; index < BuildChoice.Count(); index++) {
+						if (BuildChoice.Ptr(index)->Structure == STRUCT_CHRONOSPHERE &&
+							!Is_Build_Banned(STRUCT_CHRONOSPHERE) && BuildChoice.Ptr(index)->Urgency == best) {
+							bestindex = index;
+							llmPick = true;
+							break;
+						}
+					}
+				}
 				// AIBoost 30.12 rev.3.2: ACTIVE AIR THREAT outranks every other HIGH
 				// tie. The SAM / AA-gun choices are allocated URGENCY_HIGH by the
 				// air-defense block, but the default scan above keeps the FIRST
