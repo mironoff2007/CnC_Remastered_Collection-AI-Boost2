@@ -8346,6 +8346,22 @@ int HouseClass::AI_Building(void)
 				int limit = 1;
 				if (st == STRUCT_WEAP || st == STRUCT_BARRACKS || st == STRUCT_TENT) limit = 2;
 				else if (st == STRUCT_TESLA || st == STRUCT_TURRET || st == STRUCT_FLAME_TURRET || st == STRUCT_PILLBOX || st == STRUCT_SAM || st == STRUCT_AAGUN) limit = 4;
+				// AIBOOST 31.12 (user): the house's OWN caps win over the hard
+				// limits above. The 31.12 00:12 game: house 13 was in INFANTRY
+				// RUSH (mode 5, AIWarFactoryLimit=0), yet the LLM TANK_RUSH
+				// directive "preferred" STRUCT_WEAP and this loop's hard limit
+				// of 2 queued a war factory at URGENCY_HIGH - and the tank
+				// doctrine then bought a 3TNK plus a repair bay, draining the
+				// rush budget ("бот пошёл в танки и тд... не спускать деньги").
+				// limit=0 makes the BQuantity check below skip the structure.
+				if (st == STRUCT_WEAP && limit > AIWarFactoryLimit) limit = AIWarFactoryLimit;
+				if ((st == STRUCT_BARRACKS || st == STRUCT_TENT) && limit > AIBarracksLimit) limit = AIBarracksLimit;
+				if ((st == STRUCT_SHIP_YARD || st == STRUCT_SUB_PEN) && limit > AINavalLimit) limit = AINavalLimit;
+				if (st == STRUCT_HELIPAD) {
+					bool aibSoviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
+					int hlim = aibSoviet ? AIHelipadSovietLimit : AIHelipadAlliedLimit;
+					if (limit > hlim) limit = hlim;
+				}
 				if ((int)BQuantity[st] >= limit) continue;
 				b = &BuildingTypeClass::As_Reference(st);
 				bool needsPower = (st == STRUCT_TESLA || st == STRUCT_SAM || st == STRUCT_AAGUN || st == STRUCT_CHRONOSPHERE || st == STRUCT_ADVANCED_TECH || st == STRUCT_SOVIET_TECH);
@@ -9131,7 +9147,14 @@ int HouseClass::AI_Unit(void)
 		// which still covers the next main tank. While the main tank is not
 		// affordable, the AI holds the queue and saves for it instead of
 		// draining credits on anything else.
+		// AIBOOST 31.12 (user): the infantry rush (mode 5) never buys tanks -
+		// "бот пошёл в танки и тд, надо продавить пехотой и не спускать деньги".
+		// The building side already blocks WEAP (AIWarFactoryLimit=0 + the
+		// preferred-structures clamp), so this gate is defence in depth for a
+		// pre-placed / captured factory: mode 5 falls through to the weighted
+		// pick, which can only reach infantry while no factory stands.
 		if (!IsHuman && Session.Type != GAME_NORMAL && AILLMNavyDecision != LLM_NAVY_ONLY
+			&& AIPersonalStrategyMode != 5
 			&& Has_Live_Producer(RTTI_UNITTYPE)) {
 			UnitType mainTank = AI_MainTankType();
 			// AIBOOST 26.12: if the main tank type is banned after repeated
@@ -13524,7 +13547,10 @@ void HouseClass::AI_CalcDynamics(void)
 			AITeslaGunLimit = 0;
 			AIGapLimit = 0;
 			AINukeLimit = 0;
-			AIRepairBayLimit = 1;
+			// AIBOOST 31.12 (user): NO repair bay in the infantry rush - every
+			// credit goes into infantry ("не спускать деньги, а он уже поставил
+			// ремонтный завод"). The 31.12 00:12 game built FIX at 00:13:55.
+			AIRepairBayLimit = 0;
 			AIMaxBuildings = 20; // constr yard, some refs and power and the required building
 			AIMaxTanksNr = 0;
 			AIMaxNavalNr = 0;
