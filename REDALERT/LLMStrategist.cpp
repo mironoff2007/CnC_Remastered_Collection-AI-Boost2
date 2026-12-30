@@ -1205,8 +1205,12 @@ static bool StratGetHouseBaseCell(HouseClass* h, int& wx, int& wy)
 // base. When NO land path exists the two bases sit on separate land masses
 // and a ground wave can NEVER reach the enemy - tanks alone cannot win such
 // a match. Water definition matches the map-stats scan (LAND_WATER +
-// LAND_RIVER); rock and walls also block ground movement. The scan is
-// O(mapW*mapH) and runs once per match (result cached).
+// LAND_RIVER); rock and walls also block ground movement. BRIDGES count as
+// land (AIBoost 30.12.2026, SPEC 2026-12-29-no-recall-commit-push R1): on a
+// river map with a bridge the bases are CONNECTED - the 28.12 game scored
+// land_path=BLOCKED on such a map, switched the ground doctrine off and
+// armed a pointless LST op while the tanks walked over the bridge. The scan
+// is O(mapW*mapH) and runs once per match (result cached).
 //----------------------------------------------------------------------------
 static bool StratLandPathExists(int sx, int sy, int tx, int ty)
 {
@@ -1218,9 +1222,11 @@ static bool StratLandPathExists(int sx, int sy, int tx, int ty)
 
 	auto passable = [&](int x, int y) -> bool {
 		if (x < ox || y < oy || x >= ox + (int)mapW || y >= oy + (int)mapH) return false;
-		LandType land = Map[XY_Cell(x, y)].Land_Type();
-		return land != LAND_WATER && land != LAND_RIVER &&
+		CellClass& cc = Map[XY_Cell(x, y)];
+		LandType land = cc.Land_Type();
+		bool landOk = land != LAND_WATER && land != LAND_RIVER &&
 			land != LAND_ROCK && land != LAND_WALL && land != LAND_NONE;
+		return landOk || cc.Is_Bridge_Here();
 	};
 
 	int sxr = sx - ox, syr = sy - oy;
@@ -1256,6 +1262,139 @@ static bool StratLandPathExists(int sx, int sy, int tx, int ty)
 	}
 	return false;
 }
+
+//============================================================================
+// AIBoost 30.12.2026 (SPEC 2026-12-29-no-recall-commit-push R1): side map -
+// WHICH SHORE IS OURS. Two ground-BFS passes per AI house, built once per
+// match (match-id cache, g_SeparatedMatchId pattern): HOME from our own base,
+// FAR from the enemy base; HOME WINS - a cell reached by both passes keeps
+// HOME, so a land-bridge map leaves everything HOME (the ground doctrine runs,
+// no recalls, and BasesWaterSeparated is false there anyway). Passability is
+// the SAME bridge-aware rule as StratLandPathExists above (water / river /
+// rock / wall / none block; Is_Bridge_Here cells pass). Everything else
+// (water pockets, rock, cells neither pass reached) = UNKNOWN.
+//
+// Consumers: the no-recall gate (R2 - a unit on FAR/UNKNOWN is never pulled
+// home) and the landing-cell filter (R4 - a beach serving our own HOME shore
+// is rejected). While the map is not built (bases not placed yet) every cell
+// reads HOME - the gates stay OFF and the old behaviour is byte-identical.
+//============================================================================
+enum StratSideLabel {
+	SIDE_UNKNOWN = 0,
+	SIDE_HOME = 1,
+	SIDE_FAR = 2,
+};
+
+static unsigned char g_SideMap[HOUSE_COUNT][MAP_CELL_W * MAP_CELL_H];
+static long g_SideMapMatchId[HOUSE_COUNT] = {};
+
+static bool StratSideMapReady(HouseClass* house)
+{
+	if (house == NULL) return false;
+	int id = house->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return false;
+	// Match ids start at 1 (NewMatch increments); 0 would falsely match the
+	// zero-initialized cache slots before the first match of the session.
+	long cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	if (cur <= 0) return false;
+	return g_SideMapMatchId[id] == cur;
+}
+
+static void StratBuildSides(HouseClass* house)
+{
+	if (house == NULL) return;
+	int id = house->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return;
+	long cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	if (cur <= 0) return;
+	if (g_SideMapMatchId[id] == cur) return;
+
+	int mx = 0, my = 0, ex = 0, ey = 0;
+	HouseClass* enemy = StratFindEnemyHouse(house);
+	// Bases not placed yet - retry on the next call, do NOT mark the map built.
+	if (!StratGetHouseBaseCell(house, mx, my) || enemy == NULL ||
+		!StratGetHouseBaseCell(enemy, ex, ey)) {
+		return;
+	}
+
+	long mapW = (Map.MapCellWidth > 0) ? (long)Map.MapCellWidth : 0L;
+	long mapH = (Map.MapCellHeight > 0) ? (long)Map.MapCellHeight : 0L;
+	if (mapW <= 0 || mapH <= 0) return;
+	int ox = (int)Map.MapCellX;
+	int oy = (int)Map.MapCellY;
+
+	auto passable = [&](int x, int y) -> bool {
+		if (x < ox || y < oy || x >= ox + (int)mapW || y >= oy + (int)mapH) return false;
+		CellClass& cc = Map[XY_Cell(x, y)];
+		LandType land = cc.Land_Type();
+		bool landOk = land != LAND_WATER && land != LAND_RIVER &&
+			land != LAND_ROCK && land != LAND_WALL && land != LAND_NONE;
+		return landOk || cc.Is_Bridge_Here();
+	};
+
+	unsigned char* side = g_SideMap[id];
+	for (size_t i = 0; i < sizeof(g_SideMap[id]); i++) side[i] = SIDE_UNKNOWN;
+
+	static const int dx4[4] = { 1, -1, 0, 0 };
+	static const int dy4[4] = { 0, 0, 1, -1 };
+
+	// HOME pass first; the FAR pass only labels cells HOME did not reach (the
+	// "side[idx] != SIDE_UNKNOWN" guard doubles as visited-set and HOME-wins
+	// rule), so a connected map keeps every cell HOME.
+	auto bfs = [&](int sx, int sy, unsigned char label) {
+		if (!passable(sx, sy)) return;
+		std::vector<int> q;
+		q.reserve((size_t)mapW * (size_t)mapH);
+		int idx0 = (sx - ox) + (sy - oy) * MAP_CELL_W;
+		if (label == SIDE_HOME || side[idx0] == SIDE_UNKNOWN) side[idx0] = label;
+		q.push_back(sx);
+		q.push_back(sy);
+		for (size_t h = 0; h < q.size(); h += 2) {
+			int cx = q[h];
+			int cy = q[h + 1];
+			for (int k = 0; k < 4; k++) {
+				int nx = cx + dx4[k];
+				int ny = cy + dy4[k];
+				if (!passable(nx, ny)) continue;
+				int idx = (nx - ox) + (ny - oy) * MAP_CELL_W;
+				if (side[idx] != SIDE_UNKNOWN) continue;
+				side[idx] = label;
+				q.push_back(nx);
+				q.push_back(ny);
+			}
+		}
+	};
+
+	bfs(mx, my, SIDE_HOME);
+	bfs(ex, ey, SIDE_FAR);
+	g_SideMapMatchId[id] = cur;
+}
+
+// Side label of a map cell. Gate OFF (map not built for this match yet) reads
+// HOME everywhere - callers must treat that as "no opinion", never as a fact.
+static int StratCellSide(HouseClass* house, int x, int y)
+{
+	if (!StratSideMapReady(house)) return SIDE_HOME;
+	if (!StratCellInBounds(x, y)) return SIDE_UNKNOWN;
+	int id = house->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return SIDE_UNKNOWN;
+	return g_SideMap[id][(x - Map.MapCellX) + (y - Map.MapCellY) * MAP_CELL_W];
+}
+
+// Side label of a unit's centre cell (builds the map on first use).
+static int StratUnitSide(HouseClass* house, UnitClass* u)
+{
+	if (u == NULL) return SIDE_UNKNOWN;
+	StratBuildSides(house);
+	CELL c = Coord_Cell(u->Center_Coord());
+	return StratCellSide(house, Cell_X(c), Cell_Y(c));
+}
+
+// AIBoost 30.12 (SPEC 2026-12-29 R3): the sticky attack side, per match -
+// latched by StratOrderTankRush on the first rush directive, reset by
+// LLMStrategist_NewMatch. Declared up here because NewMatch (above) resets it.
+static std::string g_RushSide[HOUSE_COUNT];
+static bool g_RushSideFlipLogged[HOUSE_COUNT] = {};
 
 static long g_SeparatedMatchId = -1;
 static bool g_SeparatedCached = false;
@@ -2633,6 +2772,9 @@ void LLMStrategist_NewMatch(void)
 		g_AirWave[i].phase = STRAT_WAVE_DIRECT;
 		g_AirWave[i].stageCell = 0;
 		g_AmphibOp[i] = StratAmphibOpState();
+		// AIBoost 30.12 (SPEC 2026-12-29 R3): the sticky attack side is per match.
+		g_RushSide[i].clear();
+		g_RushSideFlipLogged[i] = false;
 	}
 	{
 		std::lock_guard<std::mutex> lock(g_MailboxMutex);
@@ -3148,6 +3290,11 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 	}
 	int slots = (harvCount < 3) ? harvCount : 3;
 	int picked = 0;
+	// AIBoost 30.12 (SPEC 2026-12-29 R2): a tank that already crossed the water
+	// barrier is NEVER pulled back to guard harvesters - it keeps pushing (the
+	// 28.12 log: the picker grabbed bridgehead marchers under every non-rush
+	// directive and walked them home while the wave starved).
+	int acrossSkips = 0;
 	for (int i = 0; i < Units.Count() && picked < slots; i++) {
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
@@ -3157,10 +3304,23 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 		if (StratIsHarvGuard(house, u)) continue;
 		// Never pull a tank that is already attacking something.
 		if (u->Mission == MISSION_ATTACK) continue;
+		if (StratUnitSide(house, u) != SIDE_HOME) {
+			acrossSkips++;
+			continue;
+		}
 		g_HarvGuard[id][picked] = u;
 		picked++;
 	}
 	for (int k = picked; k < 3; k++) g_HarvGuard[id][k] = NULL;
+	if (acrossSkips > 0) {
+		static ULONG lastAcrossSkipLogMs[HOUSE_COUNT] = {};
+		ULONG nowSkipMs = GetTickCount();
+		if ((long)(nowSkipMs - lastAcrossSkipLogMs[id]) >= 30000L) {
+			lastAcrossSkipLogMs[id] = nowSkipMs;
+			StratLogInfo("HarvGuards: house=%d skipped %d across-the-barrier candidate(s) - bridgehead not recalled",
+				(int)id, acrossSkips);
+		}
+	}
 
 	// Threat: nearest enemy combat vehicle close to any of our harvesters.
 	UnitClass* threat = NULL;
@@ -3186,6 +3346,13 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 	for (int k = 0; k < slots; k++) {
 		UnitClass* g = g_HarvGuard[id][k];
 		if (g == NULL) continue;
+		// AIBoost 30.12 (SPEC 2026-12-29 R2): the side map may have been built
+		// AFTER this guard was picked - release any guard that now sits across
+		// the barrier instead of marching it home (it rejoins the push).
+		if (StratUnitSide(house, g) != SIDE_HOME) {
+			g_HarvGuard[id][k] = NULL;
+			continue;
+		}
 		if (underThreat) {
 			TARGET tt = threat->As_Target();
 			if (g->Mission != MISSION_ATTACK || g->TarCom != tt) {
@@ -3212,6 +3379,14 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 // The strike target comes from the directive's ground_target (HARVESTERS /
 // BUILDINGS / UNITS); HARVESTERS keeps the previous exposed-harvester-first
 // behaviour as the default.
+// AIBoost 30.12 (SPEC 2026-12-29 R3): the attack SIDE is sticky per match -
+// g_RushSide latches the first side the house applies and g_RushSideFlipLogged
+// marks the one-per-match "directive flipped the side" log. Both reset in
+// LLMStrategist_NewMatch. The 28.12 log shows attack_side flipping
+// NORTH->WEST->EAST->WEST every ~13 s: every flip moved the waypoint and the
+// dispatch MOVE dragged the whole front rank away from the fight. The
+// g_RushSide / g_RushSideFlipLogged declarations live next to the side map
+// (NewMatch resets them and sits above this function).
 //----------------------------------------------------------------------------
 static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const StrategicDirective& d)
 {
@@ -3233,49 +3408,34 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 		readyCount++;
 	}
 
-	// Wave not ready yet: hold the free vehicles at our base so they mass
-	// instead of feeding into the enemy one by one. Units already committed to
-	// an attack keep fighting - no pointless recall mid-duel.
-	int waveMin = (Rule.AITankWaveMin > 1) ? Rule.AITankWaveMin : 1;
-	if (readyCount < waveMin) {
-		int hx = 0, hy = 0;
-		TARGET holdTgt = TARGET_NONE;
-		if (StratGetHouseBaseCell(house, hx, hy)) {
-			holdTgt = ::As_Target(XY_Cell(hx, hy));
-		}
-		for (int i = 0; i < Units.Count(); i++) {
-			UnitClass* u = Units.Ptr(i);
-			if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
-			if (u->Team) continue;
-			if (StratIsHarvGuard(house, u)) continue;
-			UnitType type = u->Class->Type;
-			if (type == UNIT_HARVESTER || type == UNIT_MCV || type == UNIT_MINELAYER ||
-				type == UNIT_MRJ || type == UNIT_MGG || type == UNIT_TRUCK) continue;
-			if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
-			if (u->Mission == MISSION_ENTER) continue;	// boarding an LST (amphib op)
-			if (u->Mission == MISSION_ATTACK) continue;
-			if (holdTgt != TARGET_NONE) {
-				if (u->Mission == MISSION_GUARD_AREA && u->NavCom == holdTgt) continue;
-				u->Assign_Destination(holdTgt);
-			}
-			if (u->Mission != MISSION_GUARD_AREA) {
-				u->Assign_Mission(MISSION_GUARD_AREA);
+	// AIBoost 30.12 (SPEC 2026-12-29 R3): the attack side is sticky per match -
+	// latch the first side this house applied; a later directive flip is ignored
+	// and logged once (g_RushSide). The 28.12 log shows attack_side flipping
+	// NORTH->WEST->EAST->WEST every ~13 s: every flip moved the waypoint and
+	// the dispatch MOVE dragged the whole front rank away from the fight.
+	int hid = house->ID;
+	std::string rushSide = d.attack_side;
+	if (hid >= 0 && hid < (int)HOUSE_COUNT) {
+		if (g_RushSide[hid].empty()) {
+			g_RushSide[hid] = d.attack_side;
+		} else if (g_RushSide[hid] != d.attack_side) {
+			if (!g_RushSideFlipLogged[hid]) {
+				g_RushSideFlipLogged[hid] = true;
+				StratLogInfo("TankRush: house=%d attack side sticky - keeping %s (directive now says %s)",
+					hid, g_RushSide[hid].c_str(), d.attack_side.c_str());
 			}
 		}
-		static ULONG lastHoldLogMs = 0;
-		ULONG nowMs = GetTickCount();
-		if ((long)(nowMs - lastHoldLogMs) >= 30000L) {
-			lastHoldLogMs = nowMs;
-			StratLogInfo("TankRush: house=%d holding the wave - %d/%d tanks ready", (int)house->ID, readyCount, waveMin);
-		}
-		return;
+		rushSide = g_RushSide[hid];
 	}
 
+	// The rush target / waypoint are computed BEFORE the hold branch too: units
+	// already across the water barrier need the target to push through while
+	// the wave masses at home (SPEC 2026-12-29 R2).
 	BuildingClass* target = StratFindTargetBuilding(enemy, d.air_target_type);
 	TARGET tgt = (target != NULL) ? target->As_Target() : TARGET_NONE;
 
 	int wx = 0, wy = 0;
-	StratComputeFlankWaypoint(d.attack_side, ex, ey, wx, wy);
+	StratComputeFlankWaypoint(rushSide, ex, ey, wx, wy);
 	CELL waypointCell = XY_Cell(wx, wy);
 	TARGET waypointTgt = ::As_Target(waypointCell);
 
@@ -3303,6 +3463,66 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 		if (enemyHarv != NULL) rushTgt = enemyHarv->As_Target();
 	}
 
+	// Wave not ready yet: hold the FREE home-side vehicles at our base so they
+	// mass instead of feeding into the enemy one by one. Units already committed
+	// to an attack keep fighting - no pointless recall mid-duel.
+	// AIBoost 30.12 (SPEC 2026-12-29 R2): units ACROSS the water barrier are
+	// never recalled - they push through on the rush target while the wave
+	// masses (the 28.12 log: the hold branch walked bridgehead marchers back
+	// home on every directive tick).
+	int waveMin = (Rule.AITankWaveMin > 1) ? Rule.AITankWaveMin : 1;
+	if (readyCount < waveMin) {
+		int hx = 0, hy = 0;
+		TARGET holdTgt = TARGET_NONE;
+		if (StratGetHouseBaseCell(house, hx, hy)) {
+			holdTgt = ::As_Target(XY_Cell(hx, hy));
+		}
+		int across = 0;
+		for (int i = 0; i < Units.Count(); i++) {
+			UnitClass* u = Units.Ptr(i);
+			if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+			if (u->Team) continue;
+			if (StratIsHarvGuard(house, u)) continue;
+			UnitType type = u->Class->Type;
+			if (type == UNIT_HARVESTER || type == UNIT_MCV || type == UNIT_MINELAYER ||
+				type == UNIT_MRJ || type == UNIT_MGG || type == UNIT_TRUCK) continue;
+			if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
+			if (u->Mission == MISSION_ENTER) continue;	// boarding an LST (amphib op)
+			if (u->Mission == MISSION_ATTACK) continue;
+			if (StratUnitSide(house, u) != SIDE_HOME) {
+				// Across the barrier: keep pushing, never walk back home.
+				across++;
+				if (rushTgt != TARGET_NONE) {
+					u->Assign_Target(rushTgt);
+					u->Assign_Mission(MISSION_ATTACK);
+				}
+				continue;
+			}
+			if (holdTgt != TARGET_NONE) {
+				if (u->Mission == MISSION_GUARD_AREA && u->NavCom == holdTgt) continue;
+				u->Assign_Destination(holdTgt);
+			}
+			if (u->Mission != MISSION_GUARD_AREA) {
+				u->Assign_Mission(MISSION_GUARD_AREA);
+			}
+		}
+		static ULONG lastHoldLogMs = 0;
+		ULONG nowMs = GetTickCount();
+		if ((long)(nowMs - lastHoldLogMs) >= 30000L) {
+			lastHoldLogMs = nowMs;
+			StratLogInfo("TankRush: house=%d holding the wave - %d/%d tanks ready", (int)house->ID, readyCount, waveMin);
+		}
+		if (across > 0) {
+			static ULONG lastAcrossLogMs = 0;
+			if ((long)(nowMs - lastAcrossLogMs) >= 30000L) {
+				lastAcrossLogMs = nowMs;
+				StratLogInfo("TankRush: bridgehead commit - %d across, pushing (wave %d/%d)",
+					across, readyCount, waveMin);
+			}
+		}
+		return;
+	}
+
 	static ULONG lastTgtLogMs = 0;
 	ULONG nowMs = GetTickCount();
 	if ((long)(nowMs - lastTgtLogMs) >= 30000L) {
@@ -3324,6 +3544,10 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 		CELL uc = Coord_Cell(u->Center_Coord());
 		int distToWaypoint = StratCellGridDist(Cell_X(uc), Cell_Y(uc), wx, wy);
 		if (distToWaypoint > 10) {
+			// AIBoost 30.12 (SPEC 2026-12-29 R3): an engaged tank keeps fighting.
+			// The waypoint MOVE used to overwrite MISSION_ATTACK whenever the
+			// waypoint moved, dragging the front rank away from the fight.
+			if (u->Mission == MISSION_ATTACK && Target_Legal(u->TarCom)) continue;
 			if (u->Mission != MISSION_MOVE || u->NavCom != waypointTgt) {
 				u->Assign_Destination(waypointTgt);
 				u->Assign_Mission(MISSION_MOVE);
@@ -4156,7 +4380,31 @@ static bool StratAmphibCellBlockedByOther(CELL c, VesselClass* const* wave, int 
 // tank-standable land cell. The LST parks ON the water cell and boards /
 // discharges across the adjacent land. Ring-iterates outward so the closest
 // shore wins. Returns 0 when nothing suitable is in range.
-static CELL StratFindAmphibShoreCell(int cx, int cy, int maxRadius)
+// AIBoost 30.12 (SPEC 2026-12-29 R4): a landing water cell is only valid when
+// the land it serves is NOT our own shore. The 28.12 river game flood-filled
+// the water network, found nothing across the LAND_RIVER strip and "landed"
+// the whole wave on the south bank - our own doorstep (every landing cell of
+// that log sat on the HOME side). Rule (side map R1): reject the cell when any
+// tank-standable neighbour is HOME-side; accept when at least one standable
+// neighbour is FAR/UNKNOWN. Gate OFF (side map not built yet) -> accept, the
+// old behaviour stays byte-identical.
+static bool StratAmphibLandingCellOnFarSide(HouseClass* house, int x, int y)
+{
+	if (!StratSideMapReady(house)) return true;
+	static const int dx8[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+	static const int dy8[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+	bool anyStand = false;
+	for (int k = 0; k < 8; k++) {
+		int nx = x + dx8[k];
+		int ny = y + dy8[k];
+		if (!StratAmphibCellTankStandable(nx, ny)) continue;
+		anyStand = true;
+		if (StratCellSide(house, nx, ny) == SIDE_HOME) return false;
+	}
+	return anyStand;
+}
+
+static CELL StratFindAmphibShoreCell(int cx, int cy, int maxRadius, HouseClass* house)
 {
 	if (!StratCellInBounds(cx, cy)) return 0;
 	static const int dx[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
@@ -4173,7 +4421,8 @@ static CELL StratFindAmphibShoreCell(int cx, int cy, int maxRadius)
 				for (int k = 0; k < 8; k++) {
 					if (StratAmphibCellTankStandable(x + dx[k], y + dy[k])) { hasStand = true; break; }
 				}
-				if (hasStand) return XY_Cell(x, y);
+				// R4: the cell must serve the FAR shore, not our own doorstep.
+				if (hasStand && StratAmphibLandingCellOnFarSide(house, x, y)) return XY_Cell(x, y);
 			}
 		}
 	}
@@ -4250,6 +4499,10 @@ static CELL StratFindReachableLandingCell(VesselClass* lst, int ex, int ey, TARG
 {
 	if (lst == NULL) return 0;
 	if (!StratCellInBounds(ex, ey)) return 0;
+	// AIBoost 30.12 (SPEC 2026-12-29 R4): only FAR-shore beaches count - the
+	// water flood below cannot cross a LAND_RIVER strip, so without the side
+	// filter every "reachable" cell it finds is on OUR bank (28.12 log).
+	HouseClass* ownHouse = StratHouseOf(lst);
 
 	// The fallback beachhead must strictly beat the home shore's distance to
 	// the enemy base, otherwise the "landing" is our own doorstep.
@@ -4298,7 +4551,7 @@ static CELL StratFindReachableLandingCell(VesselClass* lst, int ex, int ey, TARG
 		for (int k = 0; k < 8; k++) {
 			if (StratAmphibCellTankStandable(x + dx8[k], y + dy8[k])) { hasStand = true; break; }
 		}
-		if (hasStand) {
+		if (hasStand && StratAmphibLandingCellOnFarSide(ownHouse, x, y)) {
 			int d = StratCellGridDist(x, y, ex, ey);
 			if (d < bestDist && d < homeDist) {
 				bestDist = d;
@@ -4318,6 +4571,96 @@ static CELL StratFindReachableLandingCell(VesselClass* lst, int ex, int ey, TARG
 		}
 	}
 	return best;
+}
+
+//----------------------------------------------------------------------------
+// AIBoost 30.12 (SPEC 2026-12-29 R4): can the fleet ACTUALLY reach the enemy
+// shore by water? Water BFS from our dock's shore cells (LAND_WATER only -
+// the same network StratFindReachableLandingCell floods above); a reachable
+// water cell touching FAR/UNKNOWN-side standable land = yes. On a river map
+// with no water crossing the flood never leaves our bank and the answer is
+// NO - the LST op would only beach the wave on our own doorstep (28.12 log:
+// every landing cell on the south bank, enemy base on the north), so the
+// AmphibOpArmed gate disarms it instead of force-building LSTs. Cached once
+// per match (the water network is static); NOT cached while the bases / side
+// map are not placed yet - that is a retry, not an answer.
+//----------------------------------------------------------------------------
+static long g_FarShoreMatchId = -1;
+static bool g_FarShoreCached = false;
+
+static bool StratFarShoreWaterReachable(HouseClass* house)
+{
+	if (house == NULL) return false;
+	long cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	if (g_FarShoreMatchId == cur) return g_FarShoreCached;
+
+	HouseClass* enemy = StratFindEnemyHouse(house);
+	BuildingClass* dock = StratFindNavalDock(house);
+	int ex = 0, ey = 0;
+	// Bases / dock / side map not ready - retry next tick, do NOT cache.
+	if (enemy == NULL || dock == NULL || !StratGetHouseBaseCell(enemy, ex, ey)) return false;
+	StratBuildSides(house);
+	if (!StratSideMapReady(house)) return false;
+
+	long mapW = (Map.MapCellWidth > 0) ? (long)Map.MapCellWidth : 0L;
+	long mapH = (Map.MapCellHeight > 0) ? (long)Map.MapCellHeight : 0L;
+	if (mapW <= 0 || mapH <= 0) return false;
+	int ox = (int)Map.MapCellX;
+	int oy = (int)Map.MapCellY;
+
+	auto water = [&](int x, int y) -> bool {
+		if (x < ox || y < oy || x >= ox + (int)mapW || y >= oy + (int)mapH) return false;
+		return Map[XY_Cell(x, y)].Land_Type() == LAND_WATER;
+	};
+
+	static unsigned char seen[MAP_CELL_W * MAP_CELL_H];
+	for (size_t i = 0; i < sizeof(seen); i++) seen[i] = 0;
+	static const int dx4[4] = { 1, -1, 0, 0 };
+	static const int dy4[4] = { 0, 0, 1, -1 };
+	static const int dx8[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+	static const int dy8[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+
+	std::vector<int> q;
+	q.reserve(8192);
+	auto seed = [&](int x, int y) {
+		if (!water(x, y)) return;
+		int idx = (x - ox) + (y - oy) * MAP_CELL_W;
+		if (seen[idx]) return;
+		seen[idx] = 1;
+		q.push_back(x);
+		q.push_back(y);
+	};
+	CELL dc = Coord_Cell(dock->Center_Coord());
+	int sx = Cell_X(dc);
+	int sy = Cell_Y(dc);
+	seed(sx, sy);
+	for (int k = 0; k < 8; k++) seed(sx + dx8[k], sy + dy8[k]);
+
+	bool reachable = false;
+	for (size_t h = 0; h < q.size(); h += 2) {
+		int x = q[h];
+		int y = q[h + 1];
+		for (int k = 0; k < 8; k++) {
+			int nx = x + dx8[k];
+			int ny = y + dy8[k];
+			if (!StratAmphibCellTankStandable(nx, ny)) continue;
+			if (StratCellSide(house, nx, ny) != SIDE_HOME) { reachable = true; break; }
+		}
+		if (reachable) break;
+		for (int k = 0; k < 4; k++) {
+			int nx = x + dx4[k];
+			int ny = y + dy4[k];
+			if (!water(nx, ny)) continue;
+			int idx = (nx - ox) + (ny - oy) * MAP_CELL_W;
+			if (seen[idx]) continue;
+			seen[idx] = 1;
+			q.push_back(nx);
+			q.push_back(ny);
+		}
+	}
+	g_FarShoreCached = reachable;
+	g_FarShoreMatchId = cur;
+	return reachable;
 }
 
 // True when the LST's cell touches at least one tank-standable land cell - i.e.
@@ -5383,6 +5726,32 @@ bool LLMStrategist_IsAmphibBoarder(UnitClass* u)
 	return false;
 }
 
+// AIBoost 30.12 (SPEC 2026-12-29 R4): the op's wave-state reset, shared by
+// the no-live-LST path and the no-far-shore disarm path (verbatim the old
+// inline waveN==0 block).
+static void StratAmphibResetWaveState(StratAmphibOpState& st)
+{
+	st.waveCommitted = false;
+	st.landing = TARGET_NONE;
+	st.noProgressMs = 0;
+	st.gatherSinceMs = 0;
+	st.gatherOrders = 0;
+	st.stuckSinceMs = 0;
+	st.repositionMs = 0;
+	st.loadSinceMs = 0;
+	st.lastCargo = 0;
+	st.repositionFails = 0;
+	st.lastRepositionCargo = 0;
+	for (int i = 0; i < STRAT_AMPH_MAX; i++) {
+		st.stuckTgt[i] = TARGET_NONE; st.stuckMs[i] = 0;
+		st.homeT[i] = TARGET_NONE; st.homeWho[i] = TARGET_NONE;
+		st.sailTgt[i] = TARGET_NONE; st.sailMs[i] = 0;
+		st.landT[i] = TARGET_NONE; st.landWho[i] = TARGET_NONE;
+		st.seenCargo[i] = -1; st.seenWho[i] = TARGET_NONE; st.orderedUnloadMs[i] = 0;
+		st.relocFromT[i] = TARGET_NONE; st.relocToT[i] = TARGET_NONE; st.relocN[i] = 0;
+	}
+}
+
 static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 {
 	if (house == NULL || enemy == NULL) return;
@@ -5390,6 +5759,15 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 	if (!LLMStrategist_BasesWaterSeparated(house)) return;
 
 	StratAmphibOpState& st = g_AmphibOp[house->ID];
+
+	// AIBoost 30.12 (SPEC 2026-12-29 R4): same disarm predicate as the
+	// AmphibOpArmed gate (logged there, 60 s throttle) - when the water network
+	// cannot reach the enemy shore, even a hand-built LST must not start a
+	// pointless home-shore operation: reset and leave the wave alone.
+	if (!StratFarShoreWaterReachable(house)) {
+		StratAmphibResetWaveState(st);
+		return;
+	}
 
 	// Our dock - the LSTs moor next to it and (indirectly) the force-build gate
 	// in HouseClass::AI_Vessel needs it to exist. Allies: STRUCT_SHIP_YARD,
@@ -5423,25 +5801,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		// re-armed forever by alive-count blips (27.12 game T454984: re-armed
 		// 20:45:40, 20:45:44, 20:48:48 - zero further LSTs while tanks and money
 		// waited); the stateless gate has no such failure mode.
-		st.waveCommitted = false;
-		st.landing = TARGET_NONE;
-		st.noProgressMs = 0;
-		st.gatherSinceMs = 0;
-		st.gatherOrders = 0;
-		st.stuckSinceMs = 0;
-		st.repositionMs = 0;
-		st.loadSinceMs = 0;
-		st.lastCargo = 0;
-		st.repositionFails = 0;
-		st.lastRepositionCargo = 0;
-		for (int i = 0; i < STRAT_AMPH_MAX; i++) {
-			st.stuckTgt[i] = TARGET_NONE; st.stuckMs[i] = 0;
-			st.homeT[i] = TARGET_NONE; st.homeWho[i] = TARGET_NONE;
-			st.sailTgt[i] = TARGET_NONE; st.sailMs[i] = 0;
-			st.landT[i] = TARGET_NONE; st.landWho[i] = TARGET_NONE;
-			st.seenCargo[i] = -1; st.seenWho[i] = TARGET_NONE; st.orderedUnloadMs[i] = 0;
-			st.relocFromT[i] = TARGET_NONE; st.relocToT[i] = TARGET_NONE; st.relocN[i] = 0;
-		}
+		StratAmphibResetWaveState(st);
 		return;
 	}
 	st.hadLst = true;
@@ -5736,7 +6096,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			if (cargo[w] > 0) { seedLst = wave[w]; break; }
 		}
 		if (StratGetHouseBaseCell(enemy, ex, ey)) {
-			CELL m = StratFindAmphibShoreCell(ex, ey, 15);
+			CELL m = StratFindAmphibShoreCell(ex, ey, 15, house);
 			if (m == 0) {
 				m = StratFindReachableLandingCell(seedLst, ex, ey, mooreTgt[0]);
 			}
@@ -6477,6 +6837,25 @@ bool LLMStrategist_AmphibOpArmed(HouseClass* house)
 	if (StratFindNavalDock(house) == NULL) return false;
 	if (house->Is_Vessel_Build_Banned(VESSEL_TRANSPORT)) return false;
 
+	// AIBoost 30.12 (SPEC 2026-12-29 R4): river map WITHOUT a water crossing -
+	// the water flood never leaves our bank, so any "landing" would beach the
+	// wave on our own doorstep (28.12 game: every landing cell on the HOME
+	// shore while the enemy base sat across the river). Disarm: no force-built
+	// LSTs, the ground wave handles the map instead (a bridge there means
+	// BasesWaterSeparated is already false and we never get here).
+	if (!StratFarShoreWaterReachable(house)) {
+		static DWORD lastNoFarLog[HOUSE_COUNT] = {};
+		int nid = house->ID;
+		if (nid >= 0 && nid < (int)HOUSE_COUNT) {
+			DWORD nowNf = GetTickCount();
+			if (lastNoFarLog[nid] == 0 || (LONG)(nowNf - lastNoFarLog[nid]) >= 60000) {
+				lastNoFarLog[nid] = nowNf;
+				StratLogInfo("AmphibOp: house=%d no far-shore landing reachable - disarmed", nid);
+			}
+		}
+		return false;
+	}
+
 	// Conditional defer: no live LST + op already had one -> keep building only
 	// while transports are needed. Stateless (no timer), so production resumes
 	// the moment stranded tanks reappear or the enemy fleet backs off.
@@ -7099,6 +7478,18 @@ static void StratOrderDefend(HouseClass* house, HouseClass* enemy)
 	}
 	TARGET threatTarget = (threatUnit != NULL) ? threatUnit->As_Target() : TARGET_NONE;
 	TARGET baseTarget = ::As_Target(XY_Cell(bx, by));
+	// AIBoost 30.12 (SPEC 2026-12-29 R2): under DEFEND the home-guard sweep must
+	// not recall units that already crossed the water barrier - they keep
+	// fighting, or get the priority target (enemy base) when idle. The 28.12
+	// log: a directive flip to DEFEND walked the whole bridgehead back over the
+	// river while the enemy sat on its own soil.
+	TARGET farTgt = TARGET_NONE;
+	{
+		int ebx = 0, eby = 0;
+		if (StratGetHouseBaseCell(enemy, ebx, eby)) {
+			farTgt = ::As_Target(XY_Cell(ebx, eby));
+		}
+	}
 
 	for (int i = 0; i < Units.Count(); i++) {
 		UnitClass* u = Units.Ptr(i);
@@ -7111,6 +7502,15 @@ static void StratOrderDefend(HouseClass* house, HouseClass* enemy)
 			u->Assign_Target(threatTarget);
 			u->Assign_Mission(MISSION_ATTACK);
 		} else {
+			if (StratUnitSide(house, u) != SIDE_HOME) {
+				// Across the barrier: never GUARD_AREA our own base - attack the
+				// priority target instead (no recall mid-match).
+				if (farTgt != TARGET_NONE && (u->Mission != MISSION_ATTACK || u->TarCom != farTgt)) {
+					u->Assign_Target(farTgt);
+					u->Assign_Mission(MISSION_ATTACK);
+				}
+				continue;
+			}
 			if (u->Mission == MISSION_GUARD_AREA && u->NavCom == baseTarget) continue;
 			u->Assign_Destination(baseTarget);
 			u->Assign_Mission(MISSION_GUARD_AREA);
