@@ -900,3 +900,86 @@ E065A5B09C6BE7224137D9110FEA84B4. Committed on lmstudio (not pushed).
   drv=0 on the next tick then mission=7; waves commit and unload.
 - HarvGuard / TankRush / Defend under a non-amphib directive still work
   on land maps (predicate is OFF there: !BasesWaterSeparated).
+---
+
+## Round 12 (30.12.2026) - designation ownership table + UNLOAD-jam re-destine
+
+### Test evidence (11:11-11:17 session, round-11 DLL)
+
+Two distinct failures, both root-caused from aiboost-transport.log:
+
+**Failure 1 - reload stall on 4 LSTs (picker fixation).** LSTs id=2/3/4/11 all
+designated the SAME tank id=145: 74 designate lines in ~3 min; at 11:17:36
+three LSTs overwrote its NavCom with different approach cells in the same
+second. The picker always takes cands[0] (nearest), and clustered LSTs share
+the nearest tank. Tank 145 sat stationary (mission=10 queue=2 nav=1 drv=0
+tet=0 ht=0 in 61 of 74 lines) and its queued MOVE never promoted for 3 min
+(MissionClass::Assign_Mission is a single-slot queue, MISSION.CPP:385-387 -
+GUARD_AREA re-parks between designation and Commence overwrote it); the
+staged scan (requires Mission==MOVE) cleared stagedT[w] -> re-pick the same
+tank forever. The round-10/11 state checks (queue/NavCom/radio) go false
+exactly in the NavCom-thrashed window - when protection is needed most.
+
+**Failure 2 - beach unload jam.** LST id=5 arrived with cargo=5 and NEVER
+unloaded: UNLOAD-state dumps showed freeCell=0 - Desired_Load_Dir finds no
+free adjacent land cell (beachhead clogged with wave-1 landed tanks). The
+engine parks Mission_Unload on INITIAL_CHECK; only the 90 s force-rescue
+would save it, and the wave sat frozen until then.
+
+### Fix A - per-slot designation ownership (LLMStrategist.cpp)
+
+- StratAmphibOpState gains desTank[w] / desId[w] / desMs[w] / desWho[w]:
+  the tank THIS slot designated, its object id (pointer-reuse guard - the
+  engine recycles through limbo), the FIRST-designation timestamp and the
+  craft target. desMs is stamped ONCE per tank (re-designation of the same
+  tank keeps the original stamp).
+- Picker (StratAmphibLoadLST candidate loop): skips tanks a DIFFERENT slot
+  holds a fresh record on (StratAmphibDesOwnedElsewhere) - clustered LSTs
+  can no longer pile onto cands[0]; skips its OWN pinned zombie (fresh
+  record older than STRAT_AMPH_DES_PIN_MS = 60 s) as a FAR candidate
+  (dist > 2) - one tank that never becomes a walker cannot pin the craft
+  forever; arrived walkers (dist <= 2) stay pickable for the ENTER
+  handshake.
+- Records written at all three designation sites: committed-pax re-stage,
+  far-candidate MOVE staging, adjacent ENTER.
+- LLMStrategist_IsAmphibBoarder returns true for a fresh matching record
+  (scans g_AmphibOp[h->ID]) even when every transient state went false -
+  vanilla AI_Attack Scatter / guard shuffles and the strategist sweeps keep
+  away from owned tanks through the whole NavCom-thrashed window.
+- Per-tick sweep (StratOrderAmphibOp, after wave collection): drops records
+  whose tank died / was recycled (id mismatch), whose craft is gone
+  (Target_Legal) or that expired (STRAT_AMPH_DES_TTL_MS = 120 s).
+- Table cleared in StratAmphibResetWaveState, the commit block and the
+  discharge release reset - a wave that ends never leaves owned tanks.
+
+### Fix B - UNLOAD-jam re-destine (committed phase, at-shore branch)
+
+- Per-slot unloadJamMs[w] window: craft at its landing cell, cargo > 0,
+  stationary, Desired_Load_Dir(NULL) == 0 for 20 s -> pick via
+  StratCollectReachableShoreCells(landing, 10) the first cell that (a) is
+  not the jammed cell, (b) is not another slot's fresh discharge cell,
+  (c) passes StratAmphibLandingCellOnFarSide, (d) has a standable AND
+  unoccupied (Cell_Techno() == NULL) neighbour; set landT[w]/landWho[w],
+  sailTgt[w] = TARGET_NONE, Assign_Destination + Assign_Mission(MOVE) -
+  arrival re-issues UNLOAD from the fresh cell. Nothing in range -> window
+  restarts. Any free cell / driving craft resets it. The 90 s force-rescue
+  stays as the last resort.
+
+### Verified
+
+Encoding intact (LLMStrategist.cpp: UTF-8 no BOM, 8252 CRLF, 0 bare LF,
+roundtrip identical). Build Release|Win32 OK (MSBuild -p: form - the rsp
+file breaks /p: syntax), DLL+PDB deployed 30.12 12:42 to AIBoost2\Data.
+Committed 986b90b1 on lmstudio (not pushed).
+
+### Next test must show
+
+1. All 7 LSTs refilling: designation lines name DIFFERENT tank ids per LST
+   (no 4-craft fixation on one id); no repeated designate of the same tank
+   beyond the 60 s pin.
+2. Full 5/5 unloads: no «UNLOAD stuck ... no suitable adjacent cell»
+   without a «re-destined to fresh shore cell» line within ~25 s; cargo
+   reaches 0 on every craft.
+3. Wave cycles home and reloads repeatedly (release -> gather -> commit).
+4. Residual known issue (not exercised at 11:11): 8th-LST placement failure
+   («production failed 2 times in a row - banned for 90000 ms»).
