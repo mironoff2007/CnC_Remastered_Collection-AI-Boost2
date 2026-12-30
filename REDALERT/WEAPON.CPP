@@ -42,6 +42,7 @@
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #include	"function.h"
+#include	"AIBOOST_LOG.H"
 
 
 /***************************************************************************
@@ -170,7 +171,21 @@ void WeaponTypeClass::operator delete(void * pointer)
 WeaponTypeClass * WeaponTypeClass::As_Pointer(WeaponType weapon)
 {
 	if (weapon != WEAPON_NONE) {
-		return(Weapons.Ptr(weapon));
+		// AIBoost 30.12: bounds-check the ID before indexing ActivePointers.
+		// 30.12 16:11 crash (pid 76752, 0xC0000005 READ @0x15, EIP
+		// REDALERT+0xE1800 = TechnoTypeClass::Read_INI, TECHNO.CPP:7592
+		// "PrimaryWeapon->Attack"): a corrupted weapon ID (>= Weapons.Count())
+		// made Ptr() read past the ActivePointers array and return garbage
+		// (0x1); the deref then killed the game inside Init_Game, 33 s after
+		// launch, before any AI tick ran. By design the ID is the array index
+		// (WEAPON.H "both the weapon type number and the index number"), so
+		// every valid ID is in range and this only rejects corrupted
+		// references (NULL, same as "weapon not found").
+		int count = Weapons.Count();
+		if (weapon >= 0 && weapon < count) {
+			return(Weapons.Ptr(weapon));
+		}
+		AILog.Warn(AI_MOD_TECHNO, "As_Pointer: corrupted weapon ID %d (Count=%d), returning NULL", (int)weapon, count);
 //		for (int index = 0; index < Weapons.Count(); index++) {
 //			WeaponTypeClass * ptr = Weapons.Ptr(index);
 //			if (ptr->ID == weapon) {
