@@ -747,3 +747,94 @@ pushed). Next test must show: (1) each LST designates its OWN walker (no
 cross-hold: id=5-style freezes gone), (2) `staged tank blocked 20 s` lines
 only for genuinely jammed cells, (3) Production_Begun: VESSEL within ~2 min of
 force-building with selSub=1/N.
+
+---
+
+## Round 10 (30.12.2026) — production clamp relocation + reload-freeze escape + telemetry
+
+### Test (23:38–23:43 session, round-9 DLL `58B4892100644BBFAEDA98C0C03A8D26`)
+
+- Wave loaded: 3 LSTs, cargo 5/4/2; PARTIAL commit 23:39:55; discharged at
+  (17,63)/(20,63)/(23,63) 23:40:10–16; fleet home 23:40:36. Discharge + return
+  home work.
+- Reload freeze 23:40:48→23:42:57 (2+ min): 259 board orders but
+  `entering=0`/`radio=0`/`cargo=0` constant - NO tank survived as
+  MISSION_ENTER even one tick; no MOVE walkers near the craft, no 20 s
+  blocked lines, no stale-contact lines, no radio contact.
+- Production: ZERO `Production_Begun: VESSEL` all session; `selSub=0/1`
+  constant; `buildVessel=3` armed with canBuild=1, cost=700, money up to
+  2442; 245× `Production_Begun: UNIT=3TNK` (the +74 unit surge was genuine
+  production, not a leak). No 4th LST.
+
+### Root cause 1 — the round-9 clamp sat AFTER the early-out
+
+The clamp lived inside the force-build block, which sits AFTER the
+`BuildVessel != VESSEL_NONE` early return (HOUSE.CPP:9118). Once an order is
+armed (buildVessel=3) AI_Vessel returns every tick BEFORE the clamp runs →
+selSub stays 0 → no dock matches AIThisIsPrimaryFactory (1-based index match,
+BUILDING.CPP:6463-6471, gate :6502) → the armed order starves with money to
+burn. FIX: the clamp now runs BEFORE the early return, every tick while
+`liveT < wantT && LLMStrategist_AmphibOpArmed` (HOUSE.CPP:9084-9093); the
+round-9 in-block clamp stays as the second line.
+
+### Root cause 2 — reload freeze: static analysis exhausted → telemetry + escape
+
+The engine boarding path was verified sound end-to-end: Commence promotes
+queued ENTER for stopped tanks (door-closed gate passes - tank doors are born
+closed, DOOR.CPP:60), UnitClass::Assign_Destination sets NavCom for GUARD
+tanks, VesselClass RADIO_DOCKING returns ROGER to a new partner against an
+empty stationary LST (VESSEL.CPP:1546-1562), TeamClass::Remove is immediate
+(TEAM.CPP:1050), everything runs on the game thread
+(LLMStrategist_HouseTick:7440). Ruled out: team interference, mission
+override (DRIVE.CPP:1129-1246 is movement-collisions only), stale-contact
+misclassification (no stale-contact lines in the freeze window), bad geometry
+(GATHER dump `freeCell=1` at BOTH the working and the frozen mooring). The
+freeze is statically unexplainable - round 10 instruments it and adds a
+bounded escape:
+
+1. **Designation read-back** (StratAmphibLoadLST, 10 s/craft):
+   `designate tank id=N ... -> tank mission=%d queue=%d navcomLegal=%d
+   radio=%d lstRadio=%d` right after the order (both the MOVE-staging and the
+   direct-ENTER paths) - separates "the order never took" from "the order
+   took but the engine / a sibling AI ate it".
+2. **ncFree release log**: the approach-cell release now logs the occupant
+   id/rtti (it was silent during the 23:38 freeze while orders re-flowed).
+3. **cargo=0 escape window**: orders flowing + cargo 0 + boarders 0 for 45 s
+   → force-relocate every craft to a fresh spread mooring slot (the enRoute>0
+   guard inside StratAmphibRelocateStuckLSTs can NEVER fire during a freeze -
+   no tank is in ENTER - hence the new `force` flag); still empty at 120 s →
+   commit EMPTY (`committed EMPTY (reload stalled 120 s)`). The window
+   disarms on any cargo gain or boarder walking; the relocation is one shot
+   per gather.
+4. **Empty-wave release arrival gate**: the release gate is cargo-only - an
+   EMPTY commit would release on the VERY tick it commits (allEmpty is
+   already true at zero cargo), the fleet would never sail and the op would
+   reset-loop. Release now requires a craft within 8 of the landing for an
+   empty wave; normal waves (cargo > 0, empty only after discharging AT the
+   landing) are unaffected.
+5. **Foreign NavCom cleared before ENTER** (StratOrderLoadPassenger): a tank
+   walking under a ground-directive order only QUEUES the ENTER - Commence
+   promotes it once the tank STOPS (UNIT.CPP:441/583), so a tank that never
+   stops never boards. NavCom cleared → tank halts → queue promotes.
+6. **Stale-contact breaker accepts queued ENTER** (MissionQueue == ENTER):
+   mid-promotion tanks (Mission=GUARD, queue=ENTER, contact already
+   established at order time) were classified stale and RADIO_OVER_OUT'ed.
+   PREVENTIVE - not the confirmed freeze cause (no stale-contact lines were
+   logged during the freeze window); it closes a latent order-churn hole.
+7. **Staged-tracker hygiene**: stagedT/stagedMs/stagedLogMs are now cleared
+   on commit AND discharge reset - the round-9 trackers survived every wave
+   reset, so a tank staged for the previous wave kept a slot record into the
+   reload gather (stale slot blocked fresh designation until the 20 s timer).
+
+### Verified
+
+Encoding intact (LLMStrategist.cpp: UTF-8 no BOM, 7607 CRLF, 0 bare LF, 2055
+Cyrillic; HOUSE.CPP: 13415 CRLF, 0 bare LF, 934 Cyrillic), build Release
+Win32 OK, DLL+PDB deployed (RedAlert.dll MD5
+`F03310F3593B7CC3A44D7DCEDC0D8534`), committed `01795b61` on lmstudio (not
+pushed). Next test must show: (1) `Production_Begun: VESSEL` within ~2 min
+of force-building with selSub=1/N (the 4th LST appears), (2) designation
+read-back lines exposing the freeze state (which field is wrong right after
+the order), (3) if the freeze persists: the 45 s `reload freeze escape`
+relocation + 120 s `committed EMPTY` cycle instead of an endless freeze,
+(4) no cross-craft slot hold.
