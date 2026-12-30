@@ -9068,6 +9068,29 @@ int HouseClass::AI_Vessel(void)
 		int liveT = LLMStrategist_CountLiveTransports(this);
 		int wantT = LLMStrategist_DesiredTransports(this);
 		if (liveT < wantT) {
+			// AIBoost 30.12.2026 (round 10): dock-selector clamp BEFORE the
+			// BuildVessel early-out further down. The 23:38 test proved the
+			// round-9 clamp inside the force-build block never re-runs once an
+			// order is armed: buildVessel=3 (VESSEL_TRANSPORT) sat armed with
+			// selSub=0/1 for the WHOLE session and zero Production_Begun: VESSEL
+			// - the early-out skips the entire function, the in-block clamp only
+			// executes while BuildVessel == VESSEL_NONE, and BUILDING.CPP:6463-
+			// 6471 marks a dock primary only when its 1-based live index equals
+			// the selector, so selSub=0 meant NO dock was ever primary and the
+			// armed order starved with money to burn (canBuild=1, cost=700,
+			// money up to 2442). Clamp on every tick the op wants more LSTs so
+			// an armed order always has a primary dock, whichever code path
+			// armed it.
+			if (LLMStrategist_AmphibOpArmed(this)) {
+				int liveSubs10 = (int)BQuantity[STRUCT_SUB_PEN];
+				int liveYards10 = (int)BQuantity[STRUCT_SHIP_YARD];
+				if (AICurrentSelectedSubPen < 1 || AICurrentSelectedSubPen > liveSubs10) {
+					AICurrentSelectedSubPen = 1;
+				}
+				if (AICurrentSelectedShipYard < 1 || AICurrentSelectedShipYard > liveYards10) {
+					AICurrentSelectedShipYard = 1;
+				}
+			}
 			DWORD nowT = GetTickCount();
 			if (lastLstDiagMs[ID] == 0 || (LONG)(nowT - lastLstDiagMs[ID]) >= 30000) {
 				lastLstDiagMs[ID] = nowT;

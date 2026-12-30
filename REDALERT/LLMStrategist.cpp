@@ -279,6 +279,23 @@ struct StratAmphibOpState {
 	// is released instead of holding the slot forever.
 	TARGET stagedT[STRAT_AMPH_MAX];
 	DWORD stagedMs[STRAT_AMPH_MAX];
+	// AIBoost 30.12.2026 (round 10): reload-freeze escape + designation
+	// telemetry. stagedLogMs throttles the per-craft designation read-back
+	// log (the 23:38 freeze showed 259 board orders with entering=0 / radio=0
+	// and NO per-order trace - the log must say what state the designated
+	// tank is in right after the order). emptyStallMs / emptyRelocMs mirror
+	// the cargo>0 stall window for the EMPTY case: after discharging, the
+	// fleet re-boards at home and the 23:38 test froze there - cargo 0 for
+	// 2+ min while board orders flowed - and NO watchdog could fire (the 30 s
+	// reposition cycle needs boarders > 0, the stall window needs totalCargo >
+	// 0, only the 240 s cap remained). emptyStallMs starts the window once
+	// orders flow with zero cargo and zero boarders; at 45 s the craft are
+	// force-relocated to fresh mooring slots (geometry reset, one shot per
+	// gather); at 120 s the empty wave commits so the fleet cycles instead of
+	// freezing the whole op.
+	DWORD stagedLogMs[STRAT_AMPH_MAX];
+	DWORD emptyStallMs;
+	DWORD emptyRelocMs;
 	bool hadLst;              // the op ever had a live LST (gate: first-LST vs loss)
 	bool waveCommitted;       // the wave is in TRANSIT / UNLOAD (false = gathering)
 	StratAmphibOpState() : landing(TARGET_NONE), lastLogMs(0), loadSinceMs(0),
@@ -286,6 +303,7 @@ struct StratAmphibOpState {
 		noProgressMs(0), gatherSinceMs(0), gatherOrders(0), stuckSinceMs(0), repositionMs(0),
 		lastCargo(0), repositionFails(0), lastRepositionCargo(0),
 		rescueCargo(0), rescueSinceMs(0),
+		emptyStallMs(0), emptyRelocMs(0),
 		hadLst(false), waveCommitted(false) {
 		for (int i = 0; i < STRAT_AMPH_MAX; i++) {
 			stuckTgt[i] = TARGET_NONE; stuckMs[i] = 0;
@@ -294,7 +312,7 @@ struct StratAmphibOpState {
 			landT[i] = TARGET_NONE; landWho[i] = TARGET_NONE;
 			seenCargo[i] = -1; seenWho[i] = TARGET_NONE; orderedUnloadMs[i] = 0;
 			relocFromT[i] = TARGET_NONE; relocToT[i] = TARGET_NONE; relocN[i] = 0;
-			stagedT[i] = TARGET_NONE; stagedMs[i] = 0;
+			stagedT[i] = TARGET_NONE; stagedMs[i] = 0; stagedLogMs[i] = 0;
 		}
 	}
 };
@@ -4067,6 +4085,19 @@ static void StratOrderLoadPassenger(FootClass* pax, TechnoClass* transport)
 	// RADIO_NEED_TO_MOVE ("already moving"), the transport never issues a staging
 	// cell, and Tanya just stood next to the Chinook on the helipad forever
 	// (24.12 game: "Chinook sits on the helipad, Tanya won't board").
+	// AIBoost 30.12.2026 (round 10): a candidate that is WALKING under
+	// another order (legal NavCom from a ground-directive MOVE / a repair
+	// trip) would only QUEUE the ENTER - Commence promotes the queue once the
+	// unit STOPS (UNIT.CPP:441 / 583), so a tank that never stops never boards
+	// (23:38 reload-freeze candidate: orders flowed, entering stayed 0). Clear
+	// the foreign NavCom so the unit halts and the queued ENTER promotes on the
+	// next tick. This cannot disrupt THIS op's own pipeline: staged walkers
+	// (MOVE with NavCom within 1 of a wave craft) are excluded from the
+	// candidate filter (StratAmphibIsBoardCandidate), and a passenger already
+	// in contact with its transport is skipped by the guard below.
+	if (Target_Legal(pax->NavCom) && !pax->In_Radio_Contact()) {
+		pax->Assign_Destination(TARGET_NONE);
+	}
 	pax->Assign_Mission(MISSION_ENTER);
 	pax->Assign_Target(TARGET_NONE);
 	pax->ArchiveTarget = tt;		// Mission_Enter fallback if radio contact drops
@@ -4748,13 +4779,26 @@ static int StratAmphibLoadLST(HouseClass* house, StratAmphibOpState& st, int w,
 			continue;
 		}
 		bool ncFree = true;
+		UnitClass* occupant = NULL;
 		for (int j = 0; j < Units.Count(); j++) {
 			UnitClass* v = Units.Ptr(j);
 			if (v == u || !StratObjectAlive(v)) continue;
 			CELL vc = Coord_Cell(v->Center_Coord());
-			if (Cell_X(vc) == Cell_X(nc) && Cell_Y(vc) == Cell_Y(nc)) { ncFree = false; break; }
+			if (Cell_X(vc) == Cell_X(nc) && Cell_Y(vc) == Cell_Y(nc)) { ncFree = false; occupant = v; break; }
 		}
 		if (!ncFree) {
+			// AIBoost 30.12.2026 (round 10): this release was SILENT during
+			// the 23:38 freeze (the staged scan re-issued orders every tick
+			// with no trace while candDist stayed frozen) - log it (10 s per
+			// craft) with the occupant so a chronically occupied approach
+			// cell is visible in the log instead of a mystery flap.
+			if (st.stagedLogMs[w] == 0 || (LONG)(nowLoad - st.stagedLogMs[w]) >= 10000) {
+				st.stagedLogMs[w] = nowLoad;
+				StratLogTransport("AmphibOp: house=%d LST id=%d approach cell (%d,%d) occupied by id=%d rtti=%d - NavCom cleared, slot freed",
+					house->ID, lst->ID, Cell_X(nc), Cell_Y(nc),
+					occupant != NULL ? occupant->ID : -1,
+					occupant != NULL ? (int)occupant->What_Am_I() : -1);
+			}
 			u->Assign_Destination(TARGET_NONE);
 			st.stagedT[w] = TARGET_NONE; st.stagedMs[w] = 0;
 			continue;	// approach cell taken: free the slot (round 8 escape)
@@ -4805,9 +4849,39 @@ static int StratAmphibLoadLST(HouseClass* house, StratAmphibOpState& st, int w,
 		// THIS craft's pipeline tank; only it holds the slot (staged scan).
 		st.stagedT[w] = u->As_Target();
 		st.stagedMs[w] = nowLoad;
+		// AIBoost 30.12.2026 (round 10): designation read-back (10 s per
+		// craft). The 23:38 freeze counted 259 board orders with zero
+		// per-order traces - this line says what state the designated tank is
+		// in RIGHT AFTER the order (mission / queue / NavCom legal / radio),
+		// separating "the order never took" from "the order took but the
+		// engine or a sibling AI ate it".
+		if (st.stagedLogMs[w] == 0 || (LONG)(nowLoad - st.stagedLogMs[w]) >= 10000) {
+			st.stagedLogMs[w] = nowLoad;
+			CELL uc2 = Coord_Cell(u->Center_Coord());
+			StratLogTransport("AmphibOp: house=%d LST(%d,%d) id=%d designate tank id=%d at(%d,%d) dist=%d MOVE ap(%d,%d) -> tank mission=%d queue=%d navcomLegal=%d radio=%d lstRadio=%d",
+				house->ID, Cell_X(lc), Cell_Y(lc), lst->ID, u->ID,
+				Cell_X(uc2), Cell_Y(uc2), cands[0].dist, Cell_X(ap), Cell_Y(ap),
+				(int)u->Mission, (int)u->MissionQueue,
+				Target_Legal(u->NavCom) ? 1 : 0,
+				u->In_Radio_Contact() ? 1 : 0, lst->In_Radio_Contact() ? 1 : 0);
+		}
 		return 1;
 	}
 	StratOrderLoadPassenger(u, lst);
+	// AIBoost 30.12.2026 (round 10): ENTER read-back (same 10 s throttle).
+	// radio=1 here proves the order-time handshake (UNIT.CPP:5358-5416)
+	// established contact; radio=0 means the LST rejected/never answered the
+	// HELLO/DOCKING poll.
+	if (st.stagedLogMs[w] == 0 || (LONG)(nowLoad - st.stagedLogMs[w]) >= 10000) {
+		st.stagedLogMs[w] = nowLoad;
+		CELL uc2 = Coord_Cell(u->Center_Coord());
+		StratLogTransport("AmphibOp: house=%d LST(%d,%d) id=%d designate tank id=%d at(%d,%d) dist=%d ENTER -> tank mission=%d queue=%d navcomLegal=%d radio=%d lstRadio=%d",
+			house->ID, Cell_X(lc), Cell_Y(lc), lst->ID, u->ID,
+			Cell_X(uc2), Cell_Y(uc2), cands[0].dist,
+			(int)u->Mission, (int)u->MissionQueue,
+			Target_Legal(u->NavCom) ? 1 : 0,
+			u->In_Radio_Contact() ? 1 : 0, lst->In_Radio_Contact() ? 1 : 0);
+	}
 	return 1;
 }
 
@@ -4956,7 +5030,7 @@ static int StratAmphibRepositionBoarders(HouseClass* house, VesselClass* const* 
 // drag it straight back to the blocked slot. Returns the number relocated.
 //----------------------------------------------------------------------------
 static int StratAmphibRelocateStuckLSTs(HouseClass* house, VesselClass* const* wave, int waveN,
-	const CELL* pool, int poolN, StratAmphibOpState& st)
+	const CELL* pool, int poolN, StratAmphibOpState& st, bool force = false)
 {
 	int relocated = 0;
 	for (int w = 0; w < waveN; w++) {
@@ -4970,7 +5044,12 @@ static int StratAmphibRelocateStuckLSTs(HouseClass* house, VesselClass* const* w
 			if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
 			if (u->Mission == MISSION_ENTER && u->ArchiveTarget == lst->As_Target()) enRoute++;
 		}
-		if (enRoute == 0) continue;	// nobody trying to board - not a dead handshake
+		// AIBoost 30.12.2026 (round 10): force = the reload-freeze escape.
+		// During a reload freeze NO tank is ever in ENTER (enRoute stays 0),
+		// so the old guard below skipped every craft and the escape could not
+		// reset the mooring geometry. With force the craft still relocates to
+		// a fresh spread slot (bounce guard + relocN cap unchanged).
+		if (enRoute == 0 && !force) continue;	// nobody trying to board - not a dead handshake
 
 		// AIBoost 29.12.2026 bounce guard (29.12 log: two stuck LSTs swapping
 		// the SAME two adjacent pool cells forever - (41,70)->(42,70) then
@@ -5053,9 +5132,24 @@ static void StratAmphibBreakStaleContact(HouseClass* house, VesselClass* lst, bo
 		pY = Cell_Y(pc);
 		if (p->What_Am_I() == RTTI_UNIT && !p->IsInLimbo) {
 			UnitClass* pu = (UnitClass*)p;
-			if (StratHouseOf(pu) == house && pu->Mission == MISSION_ENTER &&
-				pu->ArchiveTarget == lst->As_Target()) {
-				valid = true;
+			if (StratHouseOf(pu) == house && pu->ArchiveTarget == lst->As_Target()) {
+				// AIBoost 30.12.2026 (round 10): accept a QUEUED ENTER partner
+				// too. StratOrderLoadPassenger establishes the radio contact at
+				// ORDER time (Assign_Destination runs the docking handshake
+				// while MissionQueue == ENTER but Mission is still GUARD -
+				// Commence promotes the queue a tick or two later, UNIT.CPP:
+				// 441 / 583). The old Mission == MISSION_ENTER-only check
+				// classified exactly those mid-promotion tanks as stale and
+				// fired RADIO_OVER_OUT at them, tearing the fresh contact down
+				// before Mission_Enter could run the docking sequence - a
+				// latent order-churn hole. (NOT the confirmed 23:38 reload-
+				// freeze cause: zero stale-contact lines were logged during
+				// that window - this closes the hole preventively.) A partner
+				// that is neither ENTER nor queued ENTER (discharged tethered
+				// tank, re-tasked walker) is still stale and still released.
+				if (pu->Mission == MISSION_ENTER || pu->MissionQueue == MISSION_ENTER) {
+					valid = true;
+				}
 			}
 		}
 	}
@@ -5531,6 +5625,39 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			st.noProgressMs = now;
 		}
 		bool stalled = (st.noProgressMs != 0 && (LONG)(now - st.noProgressMs) >= 60000);
+		// AIBoost 30.12.2026 (round 10): EMPTY-wave reload stall window
+		// (user: "высадил и не загрузил снова"). After discharging, the fleet
+		// re-boards at home; the 23:38 test froze there - 259 board orders,
+		// entering=0, cargo 0 for 2+ min - and NO watchdog could fire: the 30 s
+		// reposition cycle needs boarders > 0, the stall window above needs
+		// totalCargo > 0, only the 240 s cap remained. Mirror the stall window
+		// for the empty case: orders flowing with zero cargo and zero boarders
+		// for 45 s = force-relocate every craft to a fresh spread mooring slot
+		// (geometry reset, one shot per gather; the enRoute guard inside is
+		// bypassed via force because a freeze has no ENTER tanks); still zero
+		// cargo 120 s in = commit the EMPTY wave so the fleet cycles (sails
+		// out, discharges nothing, returns for a fresh gather) instead of
+		// freezing the whole op. The window disarms on any boarding activity
+		// (cargo gain or boarders walking) - craft under way to a fresh slot do
+		// NOT disarm it, so the escape stays bounded at ~2 min.
+		if (totalCargo == 0 && boarders == 0 && st.gatherOrders > 0) {
+			if (st.emptyStallMs == 0) {
+				st.emptyStallMs = now;
+			}
+			if (st.emptyRelocMs == 0 && (LONG)(now - st.emptyStallMs) >= 45000) {
+				st.emptyRelocMs = now;
+				for (int i = 0; i < STRAT_AMPH_MAX; i++) {
+					st.stagedT[i] = TARGET_NONE; st.stagedMs[i] = 0; st.stagedLogMs[i] = 0;
+				}
+				int relocated = StratAmphibRelocateStuckLSTs(house, wave, waveN, pool, poolN, st, true);
+				StratLogTransport("AmphibOp: house=%d reload freeze escape: cargo 0 for 45 s (%ld board orders, 0 boarders) - relocated %d craft to fresh mooring slots",
+					house->ID, (long)st.gatherOrders, relocated);
+			}
+		} else {
+			st.emptyStallMs = 0;
+			st.emptyRelocMs = 0;
+		}
+		bool emptyStalled = (st.emptyStallMs != 0 && (LONG)(now - st.emptyStallMs) >= 120000);
 		// Hard cap: 4 min of gathering no matter what, so a wave that trickles
 		// forever (28.12 game: 3/10 -> 10/15 over 15 minutes, user quit watching)
 		// still sails instead of freezing the whole op.
@@ -5542,7 +5669,7 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		// Depart with what is aboard instead of burning the 240 s cap; the
 		// relocation attempt (streak 1) already had its chance by now.
 		bool handshakeDead = (st.repositionFails >= 2);
-		if (allFull || nobodyLeft || stalled || timeUp || handshakeDead) {
+		if (allFull || nobodyLeft || stalled || timeUp || handshakeDead || emptyStalled) {
 			st.waveCommitted = true;
 			st.transitSinceMs = now;
 			st.loadSinceMs = 0;
@@ -5550,6 +5677,8 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 			st.gatherSinceMs = 0;
 			st.repositionFails = 0;
 			st.lastRepositionCargo = 0;
+			st.emptyStallMs = 0;
+			st.emptyRelocMs = 0;
 			st.rescueCargo = totalCargo;		// round 8: committed cargo-stall rescue window
 			st.rescueSinceMs = now;
 			for (int i = 0; i < STRAT_AMPH_MAX; i++) {
@@ -5558,15 +5687,22 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 				st.sailTgt[i] = TARGET_NONE; st.sailMs[i] = 0;
 				st.landT[i] = TARGET_NONE; st.landWho[i] = TARGET_NONE;
 				st.unloadDiagMs[i] = 0; st.gatherDiagMs[i] = 0;
-			st.relocFromT[i] = TARGET_NONE; st.relocToT[i] = TARGET_NONE; st.relocN[i] = 0;
+				st.relocFromT[i] = TARGET_NONE; st.relocToT[i] = TARGET_NONE; st.relocN[i] = 0;
+				// AIBoost 30.12.2026 (round 10): the staged-pipeline trackers
+				// survived every wave reset - a tank staged for a craft of the
+				// PREVIOUS wave kept its slot record in the next gather (the
+				// discharge reset had the same hole) and the 20 s blocked-walker
+				// timer could fire against a tank that is no longer designated.
+				st.stagedT[i] = TARGET_NONE; st.stagedMs[i] = 0; st.stagedLogMs[i] = 0;
 			}
 			StratLogTransport("AmphibOp: house=%d wave %s - %d LST(s), cargo %d/%d, board orders %ld, candidates %d (combat %d: harv %d attached %d entering %d attacking %d)",
 				house->ID,
 				allFull ? "committed FULL" :
 				(nobodyLeft ? "committed - no boarders left" :
+				(emptyStalled ? "committed EMPTY (reload stalled 120 s)" :
 				(stalled ? "committed PARTIAL (loading stalled 60 s)" :
 				(handshakeDead ? "committed PARTIAL (boarding handshake dead)" :
-				"committed PARTIAL (gathering time limit 240 s)"))),
+				"committed PARTIAL (gathering time limit 240 s)")))),
 				waveN, totalCargo, totalMax, (long)st.gatherOrders, candidates,
 				funnel.combat, funnel.harv, funnel.attached, funnel.entering, funnel.attacking);
 			// Per-LST snapshot (28.12.2026): the PARTIAL commits could not say
@@ -6139,7 +6275,27 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		st.rescueSinceMs = 0;
 		st.rescueCargo = totalCargo;
 	}
-	if (allEmpty || forceRescue) {
+	// AIBoost 30.12.2026 (round 10): the release gate below is cargo-only -
+	// an EMPTY committed wave (the reload-freeze escape, 120 s) would release
+	// on the VERY tick it commits (allEmpty is already true with zero cargo),
+	// so the fleet would never sail and the op would reset-loop gather->commit
+	// ->release forever. Require the craft to ARRIVE at the landing (within
+	// the 8-cell release radius) before an empty wave releases. A wave that
+	// ever carried cargo can only be empty AFTER discharging at the landing,
+	// so the gate never delays a normal release.
+	bool emptyReleaseOk = true;
+	if (allEmpty && totalCargo == 0 && Target_Legal(st.landing)) {
+		CELL landCellE = As_Cell(st.landing);
+		emptyReleaseOk = false;
+		for (int w = 0; w < waveN; w++) {
+			CELL wc = Coord_Cell(wave[w]->Center_Coord());
+			if (StratCellGridDist(Cell_X(wc), Cell_Y(wc), Cell_X(landCellE), Cell_Y(landCellE)) <= 8) {
+				emptyReleaseOk = true;
+				break;
+			}
+		}
+	}
+	if ((allEmpty && emptyReleaseOk) || forceRescue) {
 		if (Target_Legal(st.landing)) {
 			CELL landCell = As_Cell(st.landing);
 			for (int w = 0; w < waveN; w++) {
@@ -6159,12 +6315,21 @@ static void StratOrderAmphibOp(HouseClass* house, HouseClass* enemy)
 		st.lastCargo = 0;
 		st.repositionFails = 0;
 		st.lastRepositionCargo = 0;
+		st.emptyStallMs = 0;
+		st.emptyRelocMs = 0;
 		for (int i = 0; i < STRAT_AMPH_MAX; i++) {
 			st.stuckTgt[i] = TARGET_NONE; st.stuckMs[i] = 0;
 			st.homeT[i] = TARGET_NONE; st.homeWho[i] = TARGET_NONE;
 			st.sailTgt[i] = TARGET_NONE; st.sailMs[i] = 0;
 			st.landT[i] = TARGET_NONE; st.landWho[i] = TARGET_NONE;
 			st.relocFromT[i] = TARGET_NONE; st.relocToT[i] = TARGET_NONE; st.relocN[i] = 0;
+			// AIBoost 30.12.2026 (round 10): the discharge reset cleared every
+			// per-slot tracker EXCEPT the round-9 staged pipeline - a tank
+			// staged for the discharged wave kept its slot record into the
+			// reload gather (stale stagedT[w] blocked the fresh designation of
+			// that craft's slot until the 20 s timer or a ringDeparture cleared
+			// it). Clear it with the rest.
+			st.stagedT[i] = TARGET_NONE; st.stagedMs[i] = 0; st.stagedLogMs[i] = 0;
 		}
 		StratLogTransport("AmphibOp: house=%d wave discharged (%d LSTs) - fleet sailing home to reload",
 			house->ID, waveN);
