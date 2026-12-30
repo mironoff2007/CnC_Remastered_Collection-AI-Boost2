@@ -1586,23 +1586,44 @@ void HouseClass::AI(void)
 		}
 	}
 
-	// AIBOOST 30.12 (user): INFANTRY RUSH (mode 5) - ALL-IN hammer, "ва-банк вся
-	// пехота". The vanilla attack timer is inert in Red Alert (HouseClass::Attack
-	// is never decremented anywhere, so Check_Attack's Attack == 0 never fires
-	// and AI_Attack never runs), so the wave cannot ride the attack cycle; every
-	// computer infantry soldier is instead kept on MISSION_HUNT - the same proven
-	// mechanism as AISpeedRush=1 above, scoped to the infantry ONLY (harvesters
-	// and other economy units keep their jobs). Skipped while the LLM directive
-	// is DEFEND - the strategist owns the infantry then. The tank rush (mode 6)
-	// keeps the garrison hold: there the infantry shields the base (AI_Attack's
-	// aibHoldInfantry), only the tanks push.
+	// AIBOOST 30.12/31.12 (user): INFANTRY RUSH (mode 5) - ALL-IN hammer with
+	// GROUPED pushes, "ва-банк вся пехота". The vanilla attack timer is inert in
+	// Red Alert (HouseClass::Attack is never decremented anywhere, so
+	// Check_Attack's Attack == 0 never fires and AI_Attack never runs), so the
+	// wave cannot ride the attack cycle; the hammer uses the same proven
+	// mechanism as AISpeedRush=1 above (MISSION_HUNT), scoped to the infantry
+	// ONLY (harvesters and other economy units keep their jobs). Skipped while
+	// the LLM directive is DEFEND - the strategist owns the infantry then.
+	//
+	// USER 31.12: "пехоту надо группами по несколько человек, если стоит дот
+	// чтобы они по одному не погибали, а толпой... пять создал и вперед" - a
+	// lone fresh rifleman walking into an enemy turret dies alone. So the
+	// soldiers WAIT at the base (their vanilla production mission) until
+	// AIB_INF_RUSH_GROUP of them have accumulated, and only then the whole
+	// group is sent together. Stateless: "waiting" = any mission but HUNT, so
+	// no per-house state is needed (HouseClass layout is frozen, fbe62084).
+	// The tank rush (mode 6) keeps the garrison hold: there the infantry
+	// shields the base (AI_Attack's aibHoldInfantry), only the tanks push.
 	if (!IsHuman && AIPersonalStrategyMode == 5 &&
 		!(LLMStrategist_DirectiveActive() && LLMStrategist_StrategyCode() == LLM_STRAT_DEFEND)) {
+		const int aibInfRushGroup = 5; // soldiers per push ("пять создал и вперед")
+		int waiting = 0;
 		for (int index = 0; index < Infantry.Count(); index++) {
 			InfantryClass * i = Infantry.Ptr(index);
-			if (i != NULL && !i->IsInLimbo && i->House == this && i->Strength > 0) {
-				if (i->Team) i->Team->Remove(i);
-				i->Assign_Mission(MISSION_HUNT);
+			if (i != NULL && !i->IsInLimbo && i->House == this && i->Strength > 0 &&
+				i->Mission != MISSION_HUNT) {
+				waiting++;
+			}
+		}
+		if (waiting >= aibInfRushGroup) {
+			// The group is assembled - send them ALL together.
+			for (int index = 0; index < Infantry.Count(); index++) {
+				InfantryClass * i = Infantry.Ptr(index);
+				if (i != NULL && !i->IsInLimbo && i->House == this && i->Strength > 0 &&
+					i->Mission != MISSION_HUNT) {
+					if (i->Team) i->Team->Remove(i);
+					i->Assign_Mission(MISSION_HUNT);
+				}
 			}
 		}
 	}
