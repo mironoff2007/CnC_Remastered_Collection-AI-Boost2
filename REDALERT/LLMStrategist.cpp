@@ -3299,6 +3299,7 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
 		if (u->Team) continue;
+		if (LLMStrategist_IsAmphibBoarder(u)) continue;	// amphib op pipeline: leave for boarding
 		UnitType type = u->Class->Type;
 		if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
 		if (StratIsHarvGuard(house, u)) continue;
@@ -3346,6 +3347,7 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 	for (int k = 0; k < slots; k++) {
 		UnitClass* g = g_HarvGuard[id][k];
 		if (g == NULL) continue;
+		if (LLMStrategist_IsAmphibBoarder(g)) { g_HarvGuard[id][k] = NULL; continue; }	// amphib op owns it now: release to boarding
 		// AIBoost 30.12 (SPEC 2026-12-29 R2): the side map may have been built
 		// AFTER this guard was picked - release any guard that now sits across
 		// the barrier instead of marching it home (it rejoins the push).
@@ -3404,7 +3406,7 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 		if (type == UNIT_HARVESTER || type == UNIT_MCV || type == UNIT_MINELAYER ||
 			type == UNIT_MRJ || type == UNIT_MGG || type == UNIT_TRUCK) continue;
 		if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
-		if (u->Mission == MISSION_ENTER) continue;	// boarding an LST (amphib op)
+		if (LLMStrategist_IsAmphibBoarder(u)) continue;	// boarding / staged for an LST (amphib op)
 		readyCount++;
 	}
 
@@ -3487,7 +3489,7 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 			if (type == UNIT_HARVESTER || type == UNIT_MCV || type == UNIT_MINELAYER ||
 				type == UNIT_MRJ || type == UNIT_MGG || type == UNIT_TRUCK) continue;
 			if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
-			if (u->Mission == MISSION_ENTER) continue;	// boarding an LST (amphib op)
+			if (LLMStrategist_IsAmphibBoarder(u)) continue;	// boarding / staged for an LST (amphib op)
 			if (u->Mission == MISSION_ATTACK) continue;
 			if (StratUnitSide(house, u) != SIDE_HOME) {
 				// Across the barrier: keep pushing, never walk back home.
@@ -3534,7 +3536,7 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
 		if (u->Team) continue; // only free tanks, keep AI Boost teams intact
-		if (u->Mission == MISSION_ENTER) continue; // boarding an LST (amphib op) - leave it alone
+		if (LLMStrategist_IsAmphibBoarder(u)) continue; // boarding / staged for an LST (amphib op) - leave it alone
 		if (StratIsHarvGuard(house, u)) continue; // AIBoost 25.12: guards stay near our harvesters
 		UnitType type = u->Class->Type;
 		if (type == UNIT_HARVESTER || type == UNIT_MCV || type == UNIT_MINELAYER ||
@@ -5201,12 +5203,13 @@ static int StratAmphibLoadLST(HouseClass* house, StratAmphibOpState& st, int w,
 		if (st.stagedLogMs[w] == 0 || (LONG)(nowLoad - st.stagedLogMs[w]) >= 10000) {
 			st.stagedLogMs[w] = nowLoad;
 			CELL uc2 = Coord_Cell(u->Center_Coord());
-			StratLogTransport("AmphibOp: house=%d LST(%d,%d) id=%d designate tank id=%d at(%d,%d) dist=%d MOVE ap(%d,%d) -> tank mission=%d queue=%d navcomLegal=%d radio=%d lstRadio=%d",
+			StratLogTransport("AmphibOp: house=%d LST(%d,%d) id=%d designate tank id=%d at(%d,%d) dist=%d MOVE ap(%d,%d) -> tank mission=%d queue=%d navcomLegal=%d radio=%d lstRadio=%d drv=%d tet=%d ht=%d arch=%d",
 				house->ID, Cell_X(lc), Cell_Y(lc), lst->ID, u->ID,
 				Cell_X(uc2), Cell_Y(uc2), cands[0].dist, Cell_X(ap), Cell_Y(ap),
 				(int)u->Mission, (int)u->MissionQueue,
 				Target_Legal(u->NavCom) ? 1 : 0,
-				u->In_Radio_Contact() ? 1 : 0, lst->In_Radio_Contact() ? 1 : 0);
+				u->In_Radio_Contact() ? 1 : 0, lst->In_Radio_Contact() ? 1 : 0,
+				u->IsDriving ? 1 : 0, u->IsTethered ? 1 : 0, (int)u->Height, (u->ArchiveTarget == lstTgt) ? 1 : 0);
 		}
 		return 1;
 	}
@@ -5218,12 +5221,13 @@ static int StratAmphibLoadLST(HouseClass* house, StratAmphibOpState& st, int w,
 	if (st.stagedLogMs[w] == 0 || (LONG)(nowLoad - st.stagedLogMs[w]) >= 10000) {
 		st.stagedLogMs[w] = nowLoad;
 		CELL uc2 = Coord_Cell(u->Center_Coord());
-		StratLogTransport("AmphibOp: house=%d LST(%d,%d) id=%d designate tank id=%d at(%d,%d) dist=%d ENTER -> tank mission=%d queue=%d navcomLegal=%d radio=%d lstRadio=%d",
+		StratLogTransport("AmphibOp: house=%d LST(%d,%d) id=%d designate tank id=%d at(%d,%d) dist=%d ENTER -> tank mission=%d queue=%d navcomLegal=%d radio=%d lstRadio=%d drv=%d tet=%d ht=%d arch=%d",
 			house->ID, Cell_X(lc), Cell_Y(lc), lst->ID, u->ID,
 			Cell_X(uc2), Cell_Y(uc2), cands[0].dist,
 			(int)u->Mission, (int)u->MissionQueue,
 			Target_Legal(u->NavCom) ? 1 : 0,
-			u->In_Radio_Contact() ? 1 : 0, lst->In_Radio_Contact() ? 1 : 0);
+			u->In_Radio_Contact() ? 1 : 0, lst->In_Radio_Contact() ? 1 : 0,
+			u->IsDriving ? 1 : 0, u->IsTethered ? 1 : 0, (int)u->Height, (u->ArchiveTarget == lstTgt) ? 1 : 0);
 	}
 	return 1;
 }
@@ -5705,24 +5709,48 @@ bool LLMStrategist_IsAmphibWaveVessel(VesselClass* v)
 	return LLMStrategist_BasesWaterSeparated(h);
 }
 
-// True when u is a tank walking to board one of its house's op-owned LSTs:
-// MISSION_ENTER with the ArchiveTarget pointing at such a craft. Scattering or
-// re-parking such a unit (vanilla tank loop under directives that do not own
-// vehicles) cancels the boarding handshake the same way the naval scatter did.
+// AIBoost 30.12.2026 (round 11): true when u is a tank the amphib landing op
+// owns (or is about to own) - the predicate used by HouseClass::AI_Attack's
+// vanilla tank loop and by the strategist's ground sweeps to leave the op's
+// pipeline alone. The 09:20 island test (TANYA_DROP/AIR_STRIKE directive): 6
+// LSTs froze at 0-2/5 cargo while the designation telemetry repeated the SAME
+// tank ids every 10 s with "tank mission=10 queue=7 radio=1". The vanilla loop
+// only skipped MISSION_ENTER, so a staged walker (MOVE to an approach cell
+// next to an LST) and a tank with ENTER still QUEUED (mission GUARD_AREA,
+// MissionQueue=ENTER) were Scatter()ed and re-parked on GUARD_AREA every
+// AI_Attack cycle - which killed the RADIO_HELLO/DOCKING handshake before the
+// tank could tether. Owned states:
+//   * MISSION_ENTER or queued MISSION_ENTER (board order issued/promoting);
+//   * radio contact with one of our LSTs (handshake running);
+//   * MOVE / queued MOVE to a cell within 1 of one of our LSTs (staged walker);
+//   * MISSION_MOVE with no NavCom on a water-separated map (arrived walker:
+//     the engine clears NavCom on arrival and the op's next tick gives ENTER,
+//     keep vanilla from scattering it in between).
 bool LLMStrategist_IsAmphibBoarder(UnitClass* u)
 {
 	if (u == NULL || u->IsInLimbo) return false;
-	if (u->Mission != MISSION_ENTER) return false;
 	if (!Rule.AIUseLLM) return false;
 	HouseClass* h = StratHouseOf(u);
 	if (h == NULL || h->IsHuman) return false;
 	if (!LLMStrategist_BasesWaterSeparated(h)) return false;
-	for (int i = 0; i < Vessels.Count(); i++) {
-		VesselClass* v = Vessels.Ptr(i);
-		if (!StratObjectAlive(v) || StratHouseOf(v) != h) continue;
-		if (*v != VESSEL_TRANSPORT) continue;
-		if (u->ArchiveTarget == v->As_Target()) return true;
+	if (u->Mission == MISSION_ENTER || u->MissionQueue == MISSION_ENTER) return true;
+	if (u->In_Radio_Contact() && u->Contact_With_Whom() != NULL &&
+		u->Contact_With_Whom()->What_Am_I() == RTTI_VESSEL &&
+		LLMStrategist_IsAmphibWaveVessel((VesselClass*)u->Contact_With_Whom())) return true;
+	if ((u->Mission == MISSION_MOVE || u->MissionQueue == MISSION_MOVE) &&
+		Target_Legal(u->NavCom)) {
+		CELL nc = As_Cell(u->NavCom);
+		int nx = Cell_X(nc);
+		int ny = Cell_Y(nc);
+		for (int i = 0; i < Vessels.Count(); i++) {
+			VesselClass* v = Vessels.Ptr(i);
+			if (!StratObjectAlive(v) || StratHouseOf(v) != h) continue;
+			if (!LLMStrategist_IsAmphibWaveVessel(v)) continue;
+			CELL vc = Coord_Cell(v->Center_Coord());
+			if (StratCellGridDist(nx, ny, Cell_X(vc), Cell_Y(vc)) <= 1) return true;
+		}
 	}
+	if (u->Mission == MISSION_MOVE && !Target_Legal(u->NavCom)) return true;
 	return false;
 }
 
@@ -7495,7 +7523,7 @@ static void StratOrderDefend(HouseClass* house, HouseClass* enemy)
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
 		if (u->Team) continue;
-		if (u->Mission == MISSION_ENTER) continue;	// boarding an LST (amphib op) - the op owns it, same skip as StratOrderTankRush
+		if (LLMStrategist_IsAmphibBoarder(u)) continue;	// boarding / staged for an LST (amphib op) - the op owns it, same skip as StratOrderTankRush
 		if (!StratIsCombatVehicle(u->Class->Type)) continue;
 		if (threatTarget != TARGET_NONE) {
 			if (u->Mission == MISSION_ATTACK && u->TarCom == threatTarget) continue;
@@ -7677,6 +7705,7 @@ static UnitClass* StratFindNearestOwnCombatVehicle(HouseClass* house, UnitClass*
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
 		if (!StratIsCombatVehicle(u->Class->Type)) continue;
+		if (LLMStrategist_IsAmphibBoarder(u)) continue;	// amphib op pipeline: leave for boarding
 		int d = StratCoordGridDist(u->Center_Coord(), nearCoord);
 		if (d < bestDist) {
 			bestDist = d;
@@ -7779,6 +7808,7 @@ static void StratFireChronoTrap(HouseClass* house, HouseClass* enemy)
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
 		if (!StratIsCombatVehicle(u->Class->Type)) continue;
 		if (StratCoordGridDist(u->Center_Coord(), dropCoord) > 20) continue;
+		if (LLMStrategist_IsAmphibBoarder(u)) continue;	// amphib op pipeline: leave for boarding
 		if (u->Team) u->Team->Remove(u);
 		u->Assign_Target(tt);
 		u->Assign_Mission(MISSION_ATTACK);
