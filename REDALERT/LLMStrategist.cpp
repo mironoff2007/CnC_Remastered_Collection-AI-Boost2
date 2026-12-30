@@ -8057,8 +8057,18 @@ static void StratFireChronoTrap(HouseClass* house, HouseClass* enemy)
 // script owns a house's Chronosphere, the vanilla Special_Weapon_AI use
 // ("Mini Franki") is suppressed there, so the charge is spent on the enemy
 // MCV / ore truck instead of teleporting the bot's own MCV / cruiser off to
-// who-knows-where. Mirrors the ChronoTrap conditions (Allied AI + chrono
-// directive or late game with a healthy economy).
+// who-knows-where.
+// AIBoost 30.12 (fix): ownership is now an economy-INDEPENDENT test - any
+// Allied AI house that OWNS a Chronosphere keeps it exclusively for the
+// trap. The old gate delegated to StratChronoTrapWarranted, whose economy
+// health check flickers (power dips below drain, a harvester dies): the
+// instant it did, the vanilla Special_Weapon_AI fired at 25% per frame and
+// teleported the bot's OWN MCV (second base via NavCom) or cruiser (water
+// dash) with no log - the user's "unexplained teleports" after the 19:36
+// match. Mini Franki never discharges the charge anyway, so letting it run
+// only scrambles the bot's own forces. With the trap as the sole consumer a
+// charge the trap cannot use yet (waiting for a rebuild / no target) stays
+// idle instead of being wasted - it is never spent on own units.
 //----------------------------------------------------------------------------
 bool LLMStrategist_AIChronoTrapOwns(HouseClass* house)
 {
@@ -8068,7 +8078,10 @@ bool LLMStrategist_AIChronoTrapOwns(HouseClass* house)
 	if (house->ActLike == HOUSE_USSR || house->ActLike == HOUSE_UKRAINE || house->ActLike == HOUSE_BAD) {
 		return false;
 	}
-	return StratChronoTrapWarranted(house);
+	// Economy-independent: simply owning the Chronosphere makes the trap its
+	// sole consumer. HOUSE.CPP only consults this while the charge is ready,
+	// and the trap re-checks warrant / targets before spending it.
+	return house->SuperWeapon[SPC_CHRONOSPHERE].Is_Present();
 }
 
 //----------------------------------------------------------------------------
