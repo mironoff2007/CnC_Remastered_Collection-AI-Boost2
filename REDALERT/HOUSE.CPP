@@ -1037,6 +1037,15 @@ void HouseClass::AI(void)
 				Name(), IQ, Rule.IQProduction);
 		}
 	}
+	if (!IsHuman) {
+		// SPEC 2026-12-30: one-shot start-of-match INFANTRY RUSH decision.
+		// Deliberately OUTSIDE the Rule.AIUseLLM gate below: the hard test flags
+		// in AITESTFLAGS.INI (ForceInfantryRush / DisableInfantryRush) must work
+		// even with the LLM disabled. The LLM path inside additionally requires
+		// AIUseLLM + AILLMApplyStrategy + AIStrategyMode==0 and only queries when
+		// the two starting bases are close (AILLMInfantryRushMaxBaseDist).
+		AI_UpdateLLMRushAnalysis();
+	}
 	if (!IsHuman && Rule.AIUseLLM) {
 		// One-time global tactic decision (play navy or not): ALWAYS request the
 		// LM Studio analysis as soon as the map starts - independent of base
@@ -9801,7 +9810,13 @@ int HouseClass::AI_Infantry(void)
 					// factories). Doctrine keeps its payload: TANYA_DROP / PHASE_INFILTRATION
 					// engineers, SPY_SABOTAGE spies, TANYA_GROUND Tanya. ON = full infantry rush -
 					// the original heavy weights. Campaign (GAME_NORMAL) keeps its team path.
+					// SPEC 2026-12-30: houses with an APPLIED infantry-rush doctrine (LLM
+					// decision or ForceInfantryRush test flag, latched via
+					// LLMStrategy_MarkRushApplied) always get the full infantry weights -
+					// otherwise garrison mode would cap the rush at 5 riflemen + 4 rocket
+					// soldiers and mode 5 would build an army of five men.
 					const bool aibGarrison = !Rule.AIInfantryRush
+						&& !LLMStrategy_RushApplied((int)ID)
 						&& Session.Type != GAME_NORMAL;
 					switch (index) {
 					case INFANTRY_E1: //rifle soldier
@@ -12786,6 +12801,179 @@ void HouseClass::AI_UpdateLLMNavyAnalysis(void)
 	}
 }
 
+/*******************************************************************************
+* AI_ApplyInfantryRushDoctrine -- SPEC 2026-12-30: apply the INFANTRY RUSH     *
+* doctrine (AIPersonalStrategyMode 5) to one computer house.                   *
+*                                                                              *
+*    force=false (LLM path): honours the useNavy contract - skips when the     *
+*    rules INI pins the strategy (Rule.AIStrategyMode != 0) or the naval rush  *
+*    doctrine (mode 3) is already active.                                      *
+*    force=true (ForceInfantryRush test flag): the hammer - overrides the pin  *
+*    and an active mode 3 (AI_StrategySwitcher stops re-pinning / re-rolling   *
+*    locked houses - see the ForceInfantryRush gates there).                   *
+*                                                                              *
+*    On success: mode 5 + the LLMStrategy "rush applied" latch (full infantry  *
+*    weights in AI_Infantry, no StrategySwitcher re-roll) + an immediate       *
+*    AI_CalcDynamics pass so the mode-5 production limits apply right away     *
+*    (CalcDynamics otherwise runs on only ~10% of ticks - same immediate pass  *
+*    the naval decision uses in AI_UpdateLLMNavyAnalysis).                     *
+*                                                                              *
+* INPUT:   house -- target computer house; force, source -- see above          *
+* OUTPUT:  bool; was the doctrine applied?                                     *
+* WARNINGS: none                                                               *
+*=============================================================================================*/
+static bool AI_ApplyInfantryRushDoctrine(HouseClass* house, bool force, const char* source)
+{
+	if (house == NULL || house->IsHuman) return(false);
+
+	if (!force && Rule.AIStrategyMode != 0) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+			"AI_ApplyInfantryRushDoctrine: house %d skipped - AIStrategyMode=%d is pinned in the rules INI (set AIStrategyMode=0 to let the LLM / test flags steer the strategy)",
+			(int)house->ID, Rule.AIStrategyMode);
+		return(false);
+	}
+	if (!force && house->AIPersonalStrategyMode == 3) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+			"AI_ApplyInfantryRushDoctrine: house %d skipped - naval rush doctrine (mode 3) already active",
+			(int)house->ID);
+		return(false);
+	}
+
+	int old_mode = house->AIPersonalStrategyMode;
+	house->AIPersonalStrategyMode = 5;
+	LLMStrategy_MarkRushApplied((int)house->ID);
+
+	char logbuf[256];
+	sprintf_s(logbuf, sizeof(logbuf),
+		"house %d: INFANTRY RUSH doctrine applied (mode %d -> 5, source=%s)",
+		(int)house->ID, old_mode, source ? source : "?");
+	LLMStrategy_Log(logbuf);
+	AILog.Log(AI_LOG_INFO, AI_MOD_LLM, "%s", logbuf);
+
+	// Apply the mode-5 production limits RIGHT NOW (AI_CalcDynamics normally
+	// runs only on ~10% of ticks inside AI_Building).
+	house->AI_CalcDynamics();
+	return(true);
+}
+
+/*******************************************************************************
+* HouseClass::AI_UpdateLLMRushAnalysis -- SPEC 2026-12-30: one-shot            *
+* start-of-match INFANTRY RUSH decision.                                       *
+*                                                                              *
+*    Called every AI tick from HouseClass::AI for computer houses (OUTSIDE the *
+*    Rule.AIUseLLM gate so the AITESTFLAGS.INI hard flags work without the     *
+*    LLM). Per-house state machine (all state lives in LLMStrategy.cpp module  *
+*    arrays, reset every match - HouseClass layout is frozen):                 *
+*      1. ForceInfantryRush test flag   -> apply the doctrine, close.          *
+*      2. DisableInfantryRush test flag -> close (never rush).                 *
+*      3. LLM path (AIUseLLM + AILLMApplyStrategy + AIStrategyMode==0):        *
+*         wait for both base anchors, compute the Chebyshev base distance;     *
+*         farther than AILLMInfantryRushMaxBaseDist -> close (no query, the    *
+*         distance is the TRIGGER, never the decision);                        *
+*         otherwise poll / (re)send the one-shot infantryRush query and apply  *
+*         the answer (YES -> doctrine, NO -> keep normal build order).         *
+*    Poll / request windows are throttled to one per ~5 s.                     *
+*                                                                              *
+* INPUT:   none.                                                               *
+* OUTPUT:  none.                                                               *
+* WARNINGS: none                                                               *
+*=============================================================================================*/
+void HouseClass::AI_UpdateLLMRushAnalysis(void)
+{
+	assert(Houses.ID(this) == ID);
+
+	if (IsHuman) return;
+	if (LLMStrategy_RushProcessed((int)ID)) return;
+
+	// One poll/request window per ~5 s (the decision takes seconds to arrive
+	// and the bases may not be placed yet at match start).
+	unsigned long now = (unsigned long)GetTickCount();
+	if (!LLMStrategy_RushThrottleOK((int)ID, now)) return;
+
+	// --- 1/2. Hard test flags (AITESTFLAGS.INI [AITestFlags]) ---------------
+	if (Rule.AITestForceInfantryRush) {
+		if (Rule.AITestDisableInfantryRush) {
+			AILog.Log(AI_LOG_WARN, AI_MOD_LLM,
+				"AI_UpdateLLMRushAnalysis: house %d - ForceInfantryRush WINS over DisableInfantryRush (both set)",
+				(int)ID);
+		}
+		AI_ApplyInfantryRushDoctrine(this, true, "test flag ForceInfantryRush");
+		LLMStrategy_MarkRushProcessed((int)ID);
+		return;
+	}
+	if (Rule.AITestDisableInfantryRush) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+			"AI_UpdateLLMRushAnalysis: house %d - infantry rush HARD-DISABLED by test flag DisableInfantryRush",
+			(int)ID);
+		LLMStrategy_MarkRushProcessed((int)ID);
+		return;
+	}
+
+	// --- 3. LLM path ----------------------------------------------------------
+	if (!Rule.AIUseLLM) {
+		return;	// no LLM and no test flags: nothing to decide (cheap re-check)
+	}
+	if (!Rule.AILLMApplyStrategy || Rule.AIStrategyMode != 0) {
+		// Same contract as the useNavy analysis: the rules INI must leave the
+		// strategy free for an LLM decision to steer it. Close with one log.
+		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+			"AI_UpdateLLMRushAnalysis: house %d - infantry-rush query skipped (AILLMApplyStrategy=%d AIStrategyMode=%d; the LLM only steers the strategy when AIStrategyMode=0)",
+			(int)ID, Rule.AILLMApplyStrategy ? 1 : 0, Rule.AIStrategyMode);
+		LLMStrategy_MarkRushProcessed((int)ID);
+		return;
+	}
+
+	// Enemy + base anchors: retry silently until both exist (early match).
+	HouseClass* enemy = LLMStrategist_FindMainEnemy(this);
+	if (enemy == NULL) return;
+
+	int mx = 0, my = 0, ex = 0, ey = 0;
+	if (!LLMStrategist_FindBaseCell(this, mx, my) || !LLMStrategist_FindBaseCell(enemy, ex, ey)) {
+		return;	// bases not placed yet
+	}
+
+	int dx = mx - ex; if (dx < 0) dx = -dx;
+	int dy = my - ey; if (dy < 0) dy = -dy;
+	int dist = (dx > dy) ? dx : dy;
+
+	// Proximity is the TRIGGER for the query, not the decision: bases farther
+	// apart than the rule limit never ask (normal build order).
+	if (dist > Rule.AILLMInfantryRushMaxBaseDist) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+			"AI_UpdateLLMRushAnalysis: house %d - bases %d cells apart > max %d (AILLMInfantryRushMaxBaseDist) - no infantry-rush query, normal build",
+			(int)ID, dist, Rule.AILLMInfantryRushMaxBaseDist);
+		LLMStrategy_MarkRushProcessed((int)ID);
+		return;
+	}
+
+	// Decision already in? Apply it (YES) or keep the normal build order (NO).
+	int decision = LLMStrategy_GetRushDecision((int)ID);
+	if (decision != LLM_RUSH_UNKNOWN) {
+		if (decision == LLM_RUSH_YES) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+				"AI_UpdateLLMRushAnalysis: house %d - LLM infantryRush=infantry_rush (bases %d cells apart)",
+				(int)ID, dist);
+			AI_ApplyInfantryRushDoctrine(this, false, "LLM infantryRush=infantry_rush");
+		} else {
+			AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+				"AI_UpdateLLMRushAnalysis: house %d - LLM infantryRush=normal (bases %d cells apart) - keeping the normal build order",
+				(int)ID, dist);
+		}
+		LLMStrategy_MarkRushProcessed((int)ID);
+		return;
+	}
+
+	// No decision yet: (re)send the one-shot query. Failures (worker busy /
+	// cooldown / map render error) are logged inside the module and retried in
+	// the next window.
+	int faction_is_soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD) ? 1 : 0;
+	if (LLMStrategy_RequestRushAnalysis((int)ID, faction_is_soviet, dist)) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+			"AI_UpdateLLMRushAnalysis: house %d - infantry-rush query SENT to LLM (faction=%s, bases %d cells apart)",
+			(int)ID, faction_is_soviet ? "USSR" : "Allies", dist);
+	}
+}
+
 void HouseClass::AI_CalcDynamics(void)
 {
 	assert(Houses.ID(this) == ID);
@@ -13558,7 +13746,11 @@ void HouseClass::AI_StrategySwitcher(void)
 	*/
 	int old_strategy = AIPersonalStrategyMode;
 	
-	if (Rule.AIStrategyMode > 0) { //In the .ini we have forced a value, so use this one always
+	// SPEC 2026-12-30: the ForceInfantryRush test flag is a hammer - it bypasses
+	// the rules-INI strategy pin so the forced infantry-rush doctrine (mode 5,
+	// latched via LLMStrategy_MarkRushApplied) survives; a locked house is also
+	// exempt from the naval-war re-roll below.
+	if (Rule.AIStrategyMode > 0 && !Rule.AITestForceInfantryRush) { //In the .ini we have forced a value, so use this one always
 		if (AIPersonalStrategyMode != Rule.AIStrategyMode) { //Only change if not set
 			AIPersonalStrategyMode = Rule.AIStrategyMode; 
 		}
@@ -13570,7 +13762,8 @@ void HouseClass::AI_StrategySwitcher(void)
 				SetOtherStrategy = true;
 				AIPersonalStrategyMode = Random_Pick(1, 7); //Select a new random.
 			}
-			else if (AIDetectedNavalWar && (AIPersonalStrategyMode == 5 || AIPersonalStrategyMode == 6)) { // ground rushes don't combine with naval wars because of possible islands, re-random selection
+			else if (AIDetectedNavalWar && (AIPersonalStrategyMode == 5 || AIPersonalStrategyMode == 6)
+				&& !LLMStrategy_RushApplied((int)ID)) { // ground rushes don't combine with naval wars because of possible islands, re-random selection (SPEC 2026-12-30: an APPLIED infantry-rush doctrine is locked and must survive)
 				SetOtherStrategy = true;
 				AIPersonalStrategyMode = Random_Pick(1, 7); //Select a new random.
 			}

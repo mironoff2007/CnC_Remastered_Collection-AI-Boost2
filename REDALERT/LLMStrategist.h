@@ -276,4 +276,20 @@ bool LLMStrategist_PrefersStructure(int struct_type);
 // plan; 0 when the tactic is not part of the plan or no plan is active.
 // int LLMStrategist_RadarPlanRank(int tactic_code);
 
+//----------------------------------------------------------------------------
+// SPEC 2026-12-30: shared base/enemy finders, exposed for the start-of-match
+// infantry-rush decision in HOUSE.CPP (thin public wrappers over the
+// file-local helpers so the base-cell / enemy-pick logic stays in one place).
+//----------------------------------------------------------------------------
+
+// Base anchor cell of a house (world coords): its construction yard, else the
+// centroid of its living buildings. False when the house has nothing placed.
+bool LLMStrategist_FindBaseCell(HouseClass* h, int& wx, int& wy);
+
+// The house's main enemy: the non-ally house with the strongest presence
+// (construction yard > any building > ground forces > none); ties broken by
+// the game's own Enemy designation. May return a house with no buildings yet
+// (early match) - callers must handle that.
+HouseClass* LLMStrategist_FindMainEnemy(HouseClass* h);
+
 #endif // LLMSTRATEGIST_H

@@ -1287,6 +1287,18 @@ static bool StratGetHouseBaseCell(HouseClass* h, int& wx, int& wy)
 	return false;
 }
 
+// SPEC 2026-12-30: public wrappers for the start-of-match infantry-rush
+// decision (HOUSE.CPP). Thin - the logic lives in the file-local helpers.
+bool LLMStrategist_FindBaseCell(HouseClass* h, int& wx, int& wy)
+{
+	return StratGetHouseBaseCell(h, wx, wy);
+}
+
+HouseClass* LLMStrategist_FindMainEnemy(HouseClass* h)
+{
+	return StratFindEnemyHouse(h);
+}
+
 //----------------------------------------------------------------------------
 // AIBoost 26.12 (user): island-map detection ("игрок отделен от бота водой -
 // надо играть через флот, воздух; они по сути разделены на островах").

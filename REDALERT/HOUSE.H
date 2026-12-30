@@ -505,6 +505,12 @@ class HouseClass {
 		bool AILLMNavyRequested = false; // true once the request thread was started for this house
 		unsigned long AILLMNavyLastRequestTick = 0; // tick of last request attempt (retry throttle)
 		void AI_UpdateLLMNavyAnalysis(void);
+		// SPEC 2026-12-30: one-shot start-of-match infantry-rush decision
+		// (test flags work without the LLM; the LLM query is sent only when the
+		// two starting bases are close). Method declaration only - HouseClass
+		// layout is frozen (saves raw-copy it, commit fbe62084); all rush state
+		// lives in LLMStrategy.cpp module arrays.
+		void AI_UpdateLLMRushAnalysis(void);
 		void DoMyDebugStuff(void);
 
 		//Used for MCV base expansion:

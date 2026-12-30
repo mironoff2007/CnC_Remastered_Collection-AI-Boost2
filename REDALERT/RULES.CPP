@@ -386,6 +386,8 @@ bool RulesClass::LoadTestFlags(CCINIClass & ini)
 		AITestDisableTanyaDrop = false;
 		AITestDisableAlliedHelicopters = false;
 		AITestDisableSovietPlanes = false;
+		AITestForceInfantryRush = false;
+		AITestDisableInfantryRush = false;
 		AILog.Log(AI_LOG_INFO, AI_MOD_RULES,
 			"RulesClass::LoadTestFlags: AITESTFLAGS.INI [AITestFlags] not found - all AI test features ENABLED (defaults)");
 		return(false);
@@ -394,10 +396,18 @@ bool RulesClass::LoadTestFlags(CCINIClass & ini)
 	AITestDisableTanyaDrop         = ini.Get_Bool(AITESTFLAGS, "DisableTanyaDrop", false);
 	AITestDisableAlliedHelicopters = ini.Get_Bool(AITESTFLAGS, "DisableAlliedHelicopters", false);
 	AITestDisableSovietPlanes      = ini.Get_Bool(AITESTFLAGS, "DisableSovietPlanes", false);
+	// SPEC 2026-12-30: hard test flags for the start-of-match infantry rush.
+	AITestForceInfantryRush        = ini.Get_Bool(AITESTFLAGS, "ForceInfantryRush", false);
+	AITestDisableInfantryRush     = ini.Get_Bool(AITESTFLAGS, "DisableInfantryRush", false);
 
 	AILog.Log(AI_LOG_INFO, AI_MOD_RULES,
-		"RulesClass::LoadTestFlags: AITESTFLAGS.INI loaded -> DisableTanyaDrop=%d DisableAlliedHelicopters=%d DisableSovietPlanes=%d (1=feature disabled)",
-		AITestDisableTanyaDrop ? 1 : 0, AITestDisableAlliedHelicopters ? 1 : 0, AITestDisableSovietPlanes ? 1 : 0);
+		"RulesClass::LoadTestFlags: AITESTFLAGS.INI loaded -> DisableTanyaDrop=%d DisableAlliedHelicopters=%d DisableSovietPlanes=%d ForceInfantryRush=%d DisableInfantryRush=%d (1=feature disabled / rush forced)",
+		AITestDisableTanyaDrop ? 1 : 0, AITestDisableAlliedHelicopters ? 1 : 0, AITestDisableSovietPlanes ? 1 : 0,
+		AITestForceInfantryRush ? 1 : 0, AITestDisableInfantryRush ? 1 : 0);
+	if (AITestForceInfantryRush && AITestDisableInfantryRush) {
+		AILog.Log(AI_LOG_WARN, AI_MOD_RULES,
+			"RulesClass::LoadTestFlags: BOTH ForceInfantryRush and DisableInfantryRush are set - FORCE wins (infantry rush hard-enabled)");
+	}
 	return(true);
 }
 
@@ -614,6 +624,7 @@ bool RulesClass::General(CCINIClass & ini)
 		AILLMTimeoutMs = ini.Get_Int(MOREQOL, "AILLMTimeoutMs", 60000);
 		AILLMMaxTokens = ini.Get_Int(MOREQOL, "AILLMMaxTokens", 8192);
 		AILLMOnlyNavyMinWaterPercent = ini.Get_Int(MOREQOL, "AILLMOnlyNavyMinWaterPercent", 10);
+		AILLMInfantryRushMaxBaseDist = ini.Get_Int(MOREQOL, "AILLMInfantryRushMaxBaseDist", 32);
 		AIStrikeWaveMin = ini.Get_Int(MOREQOL, "AIStrikeWaveMin", 6);
 		AIStrikeSamMarginPerSite = ini.Get_Int(MOREQOL, "AIStrikeSamMarginPerSite", 2);
 		ini.Get_String(MOREQOL, "AILLMEndpoint", "http://localhost:1234/v1/chat/completions", AILLMEndpoint, sizeof(AILLMEndpoint));
@@ -631,8 +642,8 @@ bool RulesClass::General(CCINIClass & ini)
 			AILLMModel[0] ? AILLMModel : "(empty)",
 			AILLMApiKey[0] ? 1 : 0);
 		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
-			"RulesClass::General: LLM config -> timeout_ms=%d max_tokens=%d only_navy_min_water=%d%% AIStrategyMode=%d AIInfantryRush=%d AITankWaveMin=%d (navy analysis is ONE-TIME at map start)",
-			AILLMTimeoutMs, AILLMMaxTokens, AILLMOnlyNavyMinWaterPercent, AIStrategyMode, AIInfantryRush ? 1 : 0, AITankWaveMin);
+			"RulesClass::General: LLM config -> timeout_ms=%d max_tokens=%d only_navy_min_water=%d%% infantry_rush_max_base_dist=%d AIStrategyMode=%d AIInfantryRush=%d AITankWaveMin=%d (navy + infantry-rush analyses are ONE-TIME at map start)",
+			AILLMTimeoutMs, AILLMMaxTokens, AILLMOnlyNavyMinWaterPercent, AILLMInfantryRushMaxBaseDist, AIStrategyMode, AIInfantryRush ? 1 : 0, AITankWaveMin);
 
 		if (!AIUseLLM) {
 			AILog.Log(AI_LOG_WARN, AI_MOD_LLM,

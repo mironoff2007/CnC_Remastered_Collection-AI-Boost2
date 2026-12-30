@@ -63,11 +63,27 @@ static volatile LONG g_last_water_pct = -1;
 static volatile LONG g_cooldown_until = 0;
 static bool g_state_initialized = false;
 
+// SPEC 2026-12-30: one-shot start-of-match infantry-rush analysis. Separate
+// busy/cooldown/decision state from the navy analysis so the two one-shot
+// queries never block each other (LLM_Http_Post uses a socket per call, so
+// concurrent workers are safe). All state is module-level: HouseClass is
+// raw-copied by saves and its layout is frozen (commit fbe62084).
+static volatile LONG g_rush_busy = 0;
+static volatile LONG g_rush_cooldown_until = 0;
+static volatile LONG g_rush_decisions[HOUSE_COUNT];   // LLM_RUSH_UNKNOWN/NO/YES
+static volatile LONG g_rush_applied[HOUSE_COUNT];     // doctrine latch (HOUSE.CPP writes)
+static volatile LONG g_rush_processed[HOUSE_COUNT];   // house's rush resolution closed
+static volatile LONG g_rush_attempt_ms[HOUSE_COUNT];  // 5 s poll/request throttle
+
 static void Ensure_State_Initialized(void)
 {
 	if (!g_state_initialized) {
 		for (int i = 0; i < HOUSE_COUNT; i++) {
 			InterlockedExchange(&g_decisions[i], (LONG)LLM_NAVY_UNKNOWN);
+			InterlockedExchange(&g_rush_decisions[i], (LONG)LLM_RUSH_UNKNOWN);
+			InterlockedExchange(&g_rush_applied[i], 0);
+			InterlockedExchange(&g_rush_processed[i], 0);
+			InterlockedExchange(&g_rush_attempt_ms[i], 0);
 		}
 		g_state_initialized = true;
 	}
@@ -82,12 +98,20 @@ void LLMStrategy_Reset(void)
 	InterlockedIncrement(&g_generation);
 	for (int i = 0; i < HOUSE_COUNT; i++) {
 		InterlockedExchange(&g_decisions[i], (LONG)LLM_NAVY_UNKNOWN);
+		InterlockedExchange(&g_rush_decisions[i], (LONG)LLM_RUSH_UNKNOWN);
+		InterlockedExchange(&g_rush_applied[i], 0);
+		InterlockedExchange(&g_rush_processed[i], 0);
+		InterlockedExchange(&g_rush_attempt_ms[i], 0);
 	}
 	InterlockedExchange(&g_last_water_pct, -1);
 	InterlockedExchange(&g_cooldown_until, 0);
+	// SPEC 2026-12-30: rush analysis state reset with the rest. g_rush_busy is
+	// NOT touched: an in-flight worker from the previous match clears itself on
+	// exit and its generation-guarded store is dropped (same as the navy slot).
+	InterlockedExchange(&g_rush_cooldown_until, 0);
 	
 	LLMStrategy_Log("=== LLMStrategy_Reset: new game/scenario ===");
-	LLM_LOG(AI_LOG_INFO, "Reset called - generation incremented, all decisions cleared");
+	LLM_LOG(AI_LOG_INFO, "Reset called - generation incremented, all decisions cleared (navy + infantry rush)");
 }
 
 int LLMStrategy_GetNavyDecision(int house_id)
@@ -105,6 +129,60 @@ int LLMStrategy_GetLastWaterPercent(void)
 {
 	Ensure_State_Initialized();
 	return (int)InterlockedCompareExchange(&g_last_water_pct, 0, 0);
+}
+
+//----------------------------------------------------------------------------
+// SPEC 2026-12-30: infantry-rush analysis accessors (game-thread side).
+//----------------------------------------------------------------------------
+
+int LLMStrategy_GetRushDecision(int house_id)
+{
+	if (house_id < 0 || house_id >= HOUSE_COUNT) {
+		LLM_LOG(AI_LOG_WARN, "GetRushDecision: invalid house_id=%d", house_id);
+		return LLM_RUSH_UNKNOWN;
+	}
+	Ensure_State_Initialized();
+	return (int)InterlockedCompareExchange(&g_rush_decisions[house_id], 0, 0);
+}
+
+bool LLMStrategy_RushApplied(int house_id)
+{
+	if (house_id < 0 || house_id >= HOUSE_COUNT) return false;
+	Ensure_State_Initialized();
+	return InterlockedCompareExchange(&g_rush_applied[house_id], 0, 0) != 0;
+}
+
+void LLMStrategy_MarkRushApplied(int house_id)
+{
+	if (house_id < 0 || house_id >= HOUSE_COUNT) return;
+	Ensure_State_Initialized();
+	InterlockedExchange(&g_rush_applied[house_id], 1);
+}
+
+bool LLMStrategy_RushProcessed(int house_id)
+{
+	if (house_id < 0 || house_id >= HOUSE_COUNT) return true;
+	Ensure_State_Initialized();
+	return InterlockedCompareExchange(&g_rush_processed[house_id], 0, 0) != 0;
+}
+
+void LLMStrategy_MarkRushProcessed(int house_id)
+{
+	if (house_id < 0 || house_id >= HOUSE_COUNT) return;
+	Ensure_State_Initialized();
+	InterlockedExchange(&g_rush_processed[house_id], 1);
+}
+
+bool LLMStrategy_RushThrottleOK(int house_id, unsigned long now_ms)
+{
+	if (house_id < 0 || house_id >= HOUSE_COUNT) return false;
+	Ensure_State_Initialized();
+	LONG last = InterlockedCompareExchange(&g_rush_attempt_ms[house_id], 0, 0);
+	if (last != 0 && (long)(now_ms - (unsigned long)last) < 5000L) {
+		return false;
+	}
+	InterlockedExchange(&g_rush_attempt_ms[house_id], (LONG)now_ms);
+	return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -163,6 +241,16 @@ static const char* LLM_Navy_Decision_Name(int decision)
 		case LLM_NAVY_ONLY:		return "only_navy";
 		case LLM_NAVY_GROUND:	return "ground_only";
 		default:				return "unknown";
+	}
+}
+
+// SPEC 2026-12-30: infantry-rush decision names (log / debug output).
+static const char* LLM_Rush_Decision_Name(int decision)
+{
+	switch (decision) {
+		case LLM_RUSH_YES:	return "infantry_rush";
+		case LLM_RUSH_NO:	return "normal";
+		default:			return "unknown";
 	}
 }
 
@@ -502,6 +590,77 @@ static int LLM_Parse_Navy_Decision(const std::string& text)
 	}
 	if (result == LLM_NAVY_UNKNOWN) {
 		for (int i = 0; i < 3; i++) {
+			size_t pos = low.find(alt[i]);
+			if (pos != std::string::npos && pos < best) {
+				best = pos;
+				result = values[i];
+			}
+		}
+	}
+	return result;
+}
+
+// ---------------------------------------------------------------------------
+// SPEC 2026-12-30: infantry-rush prompt + parser (one-shot at match start).
+// ---------------------------------------------------------------------------
+
+static std::string LLM_Build_Rush_Prompt(int faction_is_soviet, int base_dist_cells,
+	int map_w, int map_h, int water_pct, int tib_pct, bool send_image)
+{
+	std::string p;
+	p += "You are an expert strategy analyst for Command & Conquer: Red Alert (Remastered).\n";
+	p += "Faction: ";
+	p += (faction_is_soviet ? "ussr" : "allies");
+	p += "\n";
+	if (send_image) {
+		p += "The attached image is a top-down map of the battlefield.\n";
+		p += "Legend: blue = water, green = land, yellow = ore/tiberium, gray = rock, tan = beach, dark = impassable.\n";
+	}
+	p += "Task (infantryRush): both starting bases are already placed. The distance between our construction yard and the nearest enemy construction yard is ";
+	p += LLM_Num_To_String((long)base_dist_cells);
+	p += " cells (Chebyshev distance; map is ";
+	p += LLM_Num_To_String((long)map_w);
+	p += "x";
+	p += LLM_Num_To_String((long)map_h);
+	p += " cells, water ";
+	p += LLM_Num_To_String((long)water_pct);
+	p += "%, ore/tiberium ";
+	p += LLM_Num_To_String((long)tib_pct);
+	p += "%).\n";
+	p += "Decide whether this faction should open with a FAST INFANTRY RUSH: barracks first, mass infantry, and pressure the enemy base early, instead of the normal economy/tank build order.\n";
+	p += "Consider: the short base distance (a rush is only viable when the bases are close), the terrain between the bases (water channels, cliffs or chokepoints can block a foot attack even at short distance), the faction's infantry, and the attached map image.\n";
+	p += "Return ONLY one of these exact tokens:\n";
+	p += "- infantry_rush: the bases are close and a land attack is feasible - rush with infantry now\n";
+	p += "- normal: do NOT rush - play the normal build order\n";
+	p += "Answer with the token only, no explanation.";
+	return p;
+}
+
+static int LLM_Parse_Rush_Decision(const std::string& text)
+{
+	std::string low;
+	low.reserve(text.size());
+	for (size_t i = 0; i < text.size(); i++) {
+		char c = text[i];
+		if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+		low += c;
+	}
+
+	const char* tokens[2] = { "infantry_rush", "normal" };
+	const int values[2] = { LLM_RUSH_YES, LLM_RUSH_NO };
+	const char* alt[2] = { "infantry rush", "no rush" };
+
+	int result = LLM_RUSH_UNKNOWN;
+	size_t best = (size_t)-1;
+	for (int i = 0; i < 2; i++) {
+		size_t pos = low.find(tokens[i]);
+		if (pos != std::string::npos && pos < best) {
+			best = pos;
+			result = values[i];
+		}
+	}
+	if (result == LLM_RUSH_UNKNOWN) {
+		for (int i = 0; i < 2; i++) {
 			size_t pos = low.find(alt[i]);
 			if (pos != std::string::npos && pos < best) {
 				best = pos;
@@ -859,6 +1018,21 @@ struct LLM_Navy_Request {
 	bool debug;
 };
 
+// SPEC 2026-12-30: one-shot infantry-rush analysis request (same shape as the
+// navy request plus the base-to-base distance the prompt was built from).
+struct LLM_Rush_Request {
+	int house_id;
+	int generation;
+	int base_dist_cells;
+	std::vector<unsigned char> png;
+	std::string prompt;
+	std::string endpoint;
+	std::string model;
+	std::string api_key;
+	int timeout_ms;
+	bool debug;
+};
+
 static std::string LLM_Build_Chat_Body(const std::string& model, const std::string& prompt, const std::vector<unsigned char>& png, bool send_image)
 {
 	std::string body;
@@ -988,6 +1162,100 @@ static unsigned __stdcall LLM_Navy_Thread_Proc(void* param)
 	return 0;
 }
 
+// SPEC 2026-12-30: infantry-rush worker thread (mirrors the navy thread; its
+// own busy flag, its own cooldown, generation-guarded result store).
+static unsigned __stdcall LLM_Rush_Thread_Proc(void* param)
+{
+	LLM_Rush_Request* req = (LLM_Rush_Request*)param;
+	int decision = LLM_RUSH_UNKNOWN;
+	bool success = false;
+	DWORD started = GetTickCount();
+
+	LLM_LOG(AI_LOG_INFO, "=== LLM Rush Thread START === house_id=%d, generation=%d, base_dist=%d, png_size=%zu",
+		req->house_id, req->generation, req->base_dist_cells, req->png.size());
+
+	std::string body = LLM_Build_Chat_Body(req->model, req->prompt, req->png, req->png.size() > 0);
+	LLM_LOG(AI_LOG_DEBUG, "Rush chat body built: %zu bytes", body.size());
+
+	std::string response;
+	std::string error;
+	bool http_ok = LLM_Http_Post(req->endpoint, req->api_key, body, req->timeout_ms, response, error);
+	DWORD elapsed = GetTickCount() - started;
+
+	LLM_LOG(AI_LOG_INFO, "Rush HTTP request %s in %lu ms (body=%zu bytes, response=%zu bytes)",
+		http_ok ? "OK" : "FAILED", elapsed, body.size(), response.size());
+
+	if (!error.empty()) {
+		LLM_LOG(AI_LOG_ERROR, "Rush HTTP error: %s", error.c_str());
+	}
+
+	std::string content;
+	if (http_ok) {
+		if (LLM_Extract_Assistant_Content(response, content)) {
+			decision = LLM_Parse_Rush_Decision(content);
+			if (decision != LLM_RUSH_UNKNOWN) success = true;
+		}
+	}
+
+	if (req->debug) {
+		std::string log = "----- infantryRush response -----\n";
+		log += "house: " + LLM_Num_To_String((long)req->house_id);
+		log += " generation: " + LLM_Num_To_String((long)req->generation);
+		log += " base_dist_cells: " + LLM_Num_To_String((long)req->base_dist_cells);
+		log += " elapsed_ms: " + LLM_Num_To_String((long)elapsed) + "\n";
+		log += "http_ok: ";
+		log += (http_ok ? "yes" : "no");
+		log += " request_body_bytes: " + LLM_Num_To_String((long)body.size()) + "\n";
+		if (!error.empty()) log += "http error: " + error + "\n";
+		log += "assistant content: ";
+		log += content.empty() ? "(empty)" : content;
+		log += "\n";
+		log += "decision: " + LLM_Num_To_String((long)decision);
+		log += " (" + std::string(LLM_Rush_Decision_Name(decision)) + ")";
+		log += success ? " [ok]" : " [failed]";
+		log += "\n";
+		if (!response.empty()) {
+			char resp_path[600];
+			LLM_Aux_Path("aiboost-llm-rush-response.json", resp_path, sizeof(resp_path));
+			FILE* rf = fopen(resp_path, "wb");
+			if (rf) {
+				fwrite(response.data(), 1, response.size(), rf);
+				fclose(rf);
+			} else {
+				int err = errno;
+				LLM_LOG(AI_LOG_WARN, "Failed to save rush raw response to %s (errno=%d)", resp_path, err);
+			}
+			log += "raw_response_bytes: " + LLM_Num_To_String((long)response.size());
+			log += " (saved to " + std::string(resp_path) + ")\n";
+			log += "raw_response:\n" + response.substr(0, 16384) + "\n";
+		}
+		LLM_Debug_Log(true, log.c_str());
+	}
+
+	LONG current_gen = InterlockedCompareExchange(&g_generation, 0, 0);
+	if (success && req->generation == (int)current_gen) {
+		if (req->house_id >= 0 && req->house_id < HOUSE_COUNT) {
+			InterlockedExchange(&g_rush_decisions[req->house_id], (LONG)decision);
+			LLM_LOG(AI_LOG_INFO, "Rush decision stored: house_id=%d, decision=%d (%s)",
+				req->house_id, decision, LLM_Rush_Decision_Name(decision));
+		}
+	} else if (!success) {
+		// Avoid hammering a missing server every poll window.
+		InterlockedExchange(&g_rush_cooldown_until, (LONG)(GetTickCount() + 15000UL));
+		LLM_LOG(AI_LOG_WARN, "Rush request FAILED - cooldown set to 15s. Generation mismatch: req=%d curr=%d",
+			req->generation, (int)current_gen);
+	}
+
+	delete req;
+	InterlockedExchange(&g_rush_busy, 0);
+
+	DWORD total_time = GetTickCount() - started;
+	LLM_LOG(AI_LOG_INFO, "=== LLM Rush Thread END === total_time=%lu ms, success=%s",
+		total_time, success ? "YES" : "NO");
+
+	return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -1088,6 +1356,112 @@ bool LLMStrategy_RequestNavyAnalysis(int house_id, int faction_is_soviet)
 	LLM_LOG(AI_LOG_INFO, "=== RequestNavyAnalysis END === thread_id=%u, thread_handle=%p", 
 		thread_id, (void*)h);
 	
+	return true;
+}
+
+// SPEC 2026-12-30: start the one-shot infantry-rush analysis for a house.
+// Mirrors LLMStrategy_RequestNavyAnalysis: gates on its OWN busy flag and
+// cooldown (the navy worker may still be in flight), renders the map on the
+// game thread, and hands everything to LLM_Rush_Thread_Proc.
+bool LLMStrategy_RequestRushAnalysis(int house_id, int faction_is_soviet, int base_dist_cells)
+{
+	LLM_Ensure_AILog();
+
+	LLM_LOG(AI_LOG_INFO, "=== RequestRushAnalysis START === house_id=%d, faction=%s, base_dist=%d",
+		house_id, faction_is_soviet ? "USSR" : "Allies", base_dist_cells);
+
+	Ensure_State_Initialized();
+
+	if (house_id < 0 || house_id >= HOUSE_COUNT) {
+		LLM_LOG(AI_LOG_ERROR, "RequestRushAnalysis: INVALID house_id=%d", house_id);
+		return false;
+	}
+	if (!Rule.AIUseLLM) {
+		LLM_LOG(AI_LOG_DEBUG, "RequestRushAnalysis: AIUseLLM is disabled");
+		return false;
+	}
+
+	DWORD now = GetTickCount();
+	LONG cooldown = InterlockedCompareExchange(&g_rush_cooldown_until, 0, 0);
+	if ((LONG)now < cooldown) {
+		LLM_LOG(AI_LOG_DEBUG, "RequestRushAnalysis: IN COOLDOWN, %lu ms remaining",
+			(LONG)cooldown - now);
+		return false;
+	}
+
+	// Only one rush request in flight at a time (separate slot from the navy
+	// worker - the two one-shot queries may overlap safely).
+	if (InterlockedCompareExchange(&g_rush_busy, 1, 0) != 0) {
+		LLM_LOG(AI_LOG_DEBUG, "RequestRushAnalysis: BUSY - previous rush request still in flight");
+		return false;
+	}
+
+	std::vector<unsigned char> png;
+	int water_pct = 0;
+	int tib_pct = 0;
+	int map_w = 0;
+	int map_h = 0;
+
+	LLM_LOG(AI_LOG_INFO, "Building map PNG for rush analysis (house %d)...", house_id);
+	if (!LLM_Build_Map_Png(png, water_pct, tib_pct, map_w, map_h)) {
+		LLM_LOG(AI_LOG_ERROR, "RequestRushAnalysis: FAILED to render map PNG");
+		InterlockedExchange(&g_rush_busy, 0);
+		return false;
+	}
+	InterlockedExchange(&g_last_water_pct, (LONG)water_pct);
+
+	LLM_Rush_Request* req = new LLM_Rush_Request();
+	req->house_id = house_id;
+	req->generation = (int)InterlockedCompareExchange(&g_generation, 0, 0);
+	req->base_dist_cells = base_dist_cells;
+	req->png.swap(png);
+	req->prompt = LLM_Build_Rush_Prompt(faction_is_soviet, base_dist_cells, map_w, map_h,
+		water_pct, tib_pct, Rule.AILLMSendMapImage);
+	req->endpoint = (Rule.AILLMEndpoint[0] != 0) ? std::string(Rule.AILLMEndpoint) : std::string("http://localhost:1234/v1/chat/completions");
+	req->model = (Rule.AILLMModel[0] != 0) ? std::string(Rule.AILLMModel) : std::string("local-model");
+	req->api_key = (Rule.AILLMApiKey[0] != 0) ? std::string(Rule.AILLMApiKey) : std::string("lm-studio");
+	req->timeout_ms = Rule.AILLMTimeoutMs;
+	req->debug = Rule.AILLMDebug;
+
+	bool image_sent = Rule.AILLMSendMapImage && !req->png.empty();
+	if (!Rule.AILLMSendMapImage) {
+		req->png.clear();
+	}
+
+	if (Rule.AILLMDebug) {
+		std::string log;
+		log += "=== infantryRush analysis request ===\n";
+		log += "house: " + LLM_Num_To_String((long)house_id);
+		log += " faction: ";
+		log += (faction_is_soviet ? "ussr" : "allies");
+		log += " base_dist_cells: " + LLM_Num_To_String((long)base_dist_cells);
+		log += "\nmap: " + LLM_Num_To_String((long)map_w);
+		log += "x" + LLM_Num_To_String((long)map_h);
+		log += " cells, water " + LLM_Num_To_String((long)water_pct);
+		log += "%, ore/tiberium " + LLM_Num_To_String((long)tib_pct) + "%\n";
+		log += "image_sent: ";
+		log += (image_sent ? "yes" : "no");
+		log += ", png_bytes: " + LLM_Num_To_String((long)req->png.size()) + "\n";
+		log += "endpoint: " + req->endpoint + "\n";
+		log += "model: " + req->model + "\n";
+		log += "timeout_ms: " + LLM_Num_To_String((long)req->timeout_ms) + "\n";
+		log += "prompt:\n" + req->prompt;
+		LLM_Debug_Log(true, log.c_str());
+	}
+
+	unsigned thread_id = 0;
+	uintptr_t h = _beginthreadex(NULL, 0, LLM_Rush_Thread_Proc, req, 0, &thread_id);
+	if (h == 0) {
+		LLM_LOG(AI_LOG_ERROR, "RequestRushAnalysis: FAILED to create worker thread");
+		delete req;
+		InterlockedExchange(&g_rush_busy, 0);
+		return false;
+	}
+	CloseHandle((HANDLE)h);
+
+	LLM_LOG(AI_LOG_INFO, "=== RequestRushAnalysis END === thread_id=%u, thread_handle=%p",
+		thread_id, (void*)h);
+
 	return true;
 }
 

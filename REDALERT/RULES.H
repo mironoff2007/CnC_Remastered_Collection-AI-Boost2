@@ -105,6 +105,15 @@ class RulesClass {
 		bool AITestDisableTanyaDrop = false;          // Chinook + Tanya airdrop tactic (TANYA_DROP)
 		bool AITestDisableAlliedHelicopters = false;  // Allied Longbow (Apache gunship) helicopter wing
 		bool AITestDisableSovietPlanes = false;       // Soviet MiG attack-plane wing
+		// SPEC 2026-12-30: hard test flags for the start-of-match infantry rush.
+		// ForceInfantryRush=true applies the INFANTRY_RUSH doctrine (personal mode
+		// 5) to every computer house WITHOUT the LLM query (it also bypasses the
+		// AIStrategyMode pin in AIBOOST.INI and a conflicting naval rush). 
+		// DisableInfantryRush=true never queries the LLM and never applies the
+		// doctrine. Force wins when both are set. Default false = the LLM decides
+		// (query sent only when the two starting bases are close).
+		bool AITestForceInfantryRush = false;
+		bool AITestDisableInfantryRush = false;
 		// LM Studio (LLM) strategy analysis
 		bool AIUseLLM = false;
 		bool AILLMDebug = false;
@@ -113,6 +122,10 @@ class RulesClass {
 		int AILLMTimeoutMs = 60000;
 		int AILLMMaxTokens = 8192;
 		int AILLMOnlyNavyMinWaterPercent = 10;
+		// SPEC 2026-12-30: the start-of-match infantryRush LLM query is only sent
+		// when the two starting construction yards are at most this many cells
+		// apart (Chebyshev distance). Bases farther apart than this never query.
+		int AILLMInfantryRushMaxBaseDist = 32;
 		// Homogeneous strike-wave doctrine: an air strike only launches when at
 		// least AIStrikeWaveMin planes of ONE combat type are ready (MiG / Longbow
 		// / Hind), plus AIStrikeSamMarginPerSite extra per enemy SAM/AA site.
