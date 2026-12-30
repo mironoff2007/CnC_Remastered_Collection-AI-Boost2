@@ -1,6 +1,6 @@
 # SPEC: Бот строит ПВО и ракетчиков при авиации ЛЮБОГО дома
 
-- **Status:** IMPLEMENTED (30.12.2026, rev.3.1) — код написан, DLL собрана (Release|Win32) и задеплоена в папку мода; эмпирическая проверка в игре — следующий шаг. rev.3 уронила игру при загрузке сейва (изменён sizeof(HouseClass)) — исправлено в rev.3.1 (§9).
+- **Status:** IMPLEMENTED (30.12.2026, rev.3.2) — код написан, DLL собрана (Release|Win32) и задеплоена в папку мода; эмпирическая проверка в игре — следующий шаг. rev.3 уронила игру при загрузке сейва (изменён sizeof(HouseClass)) — исправлено в rev.3.1 (§9). rev.3.1: краш ушёл, но SAM так и не строился — тай-брейк HIGH выбирает не ПВО; исправлено в rev.3.2 (§10).
 - **Rev.2 (30.12.2026):** тест «helipad за альянс» НЕ сработал по ожидаемой причине — `AScan` видят только ЖИВЫЕ самолёты, здание helipad его не ставит (см. §7). По решению пользователя триггер расширен: чужой **helipad / Airfield** (`BScan & (STRUCTF_HELIPAD|STRUCTF_AIRSTRIP)`) тоже включает `airthreat` как РАННЮЮ угрозу.
 - **Date:** 2026-12-30
 - **Repo:** CnC_Remastered_Collection-AI-Boost2 (мод AIBoost, RedAlert.dll)
@@ -296,3 +296,57 @@ airthreat = true; }` — и вызывается ДО нашего скана (A
    (HouseClass / UnitClass / BuildingClass / ... — всё, что попадает в сейв
    через `TFixedIHeapClass::Load`). Новые поля — только function-local static
    или в несериализуемых структурах; либо поднимать SAVEGAME_VERSION осознанно.
+
+## 10. Раунд-3.2: сейв грузится, но SAM не строится — тай-брейк HIGH (30.12.2026)
+
+### 10.1 Тест 14:32 (сессия T74412, 14:32:36–14:37:37)
+
+- Краш ушёл: rev.3.1 загрузила сейв, сессия прожила 5 минут.
+- Вся телеметрия rev.3.1 заработала:
+  - `AIR THREAT ACTIVE (one-shot): aircraft=1 pads=1 qty=1 house=13` (14:32:48);
+  - снапшоты: house=12 (враг-альянс) `AScan=00000020 pad=1 CurAircraft=1`,
+    SELF (13) `pad=1` + свои самолёты (CurAircraft до 6);
+  - `AI_AirDefense state`: `SAM=0 AAGUN=0 prio=15 limit=15 qty=1 money=2474..40588
+    canSAM=1 canAAGUN=0` — все gating-значения ЗЕЛЁНЫЕ, SAM=0 все 5 минут.
+- Решения: `AI_Building DECISION building=31 (TESLA)` ×4 и `building=18 (APWR)`
+  ×4 — вместо SAM. E3 (ракетчики) наконец начались только в конце (14:37:32, ×2).
+
+### 10.2 Корневая причина — SAM проигрывает тай-брейк HIGH
+
+- Выбор SAM реально клался в очередь: блок ПВО (HOUSE.CPP ~8098) при
+  `airthreat=true, BQuantity[SAM]=0 < prio=15, Can_Build=1, money>cost`
+  аллоцирует `BuildChoiceClass(URGENCY_HIGH, STRUCT_SAM)`.
+- Но выбор итогового здания: дефолтный скан (8494) берёт ПЕРВЫЙ вариант
+  с максимальной срочностью (строгое `>`). Энергоблок (7419:
+  `powerUrgency = Power<Drain ? CRITICAL : HIGH`) и Tesla-coil (7916-7932:
+  `BQuantity[TESLA] < prio ? HIGH : MEDIUM`) аллоцируются РАНЬШЕ SAM (8098)
+  и выигрывают дефолт.
+- Ни одно из 6 правило тай-брейков HIGH (helipad-parity, dock, chain-silo,
+  LLM-prefers, airPad-parity, war-factory) ПВО не приоритизирует:
+  `LLMStrategist_PrefersStructure(SAM)` = true только при DEFEND, а LLM-директивы
+  сессии были TANYA_DROP / AIR_STRIKE. Итог: 5 минут TSLA/APWR под самолётами.
+
+### 10.3 Фикс rev.3.2 — AA-first в HIGH-ветке
+
+- В начало ветки `best == URGENCY_HIGH` (после `bool llmPick = false;`)
+  добавлено правило: при `airthreat` выбрать первый не-banned вариант
+  `STRUCT_SAM`/`STRUCT_AAGUN` с urgency==best, выставить `llmPick=true` —
+  остальные правила (они под `!llmPick`) уступают.
+- Правило helipad-parity теперь тоже под `!llmPick` (не перехватывает tick у ПВО).
+- Голодание исключено: варианты SAM/AAGUN клалятся только пока
+  `BQuantity < prio` (блок ПВО), т.е. очередь сама ограничена лимитом ПВО.
+- Layout HouseClass НЕ менялся (lesson §9.3) — старые сейвы грузятся.
+
+### 10.4 Сборка и деплой rev.3.2
+
+- `MSBuild Release|Win32` — success (14:44), без ошибок.
+- DLL+PDB задеплоены; MD5 `9104B85DE000562E15665851039B05B8`.
+
+### 10.5 Проверка (следующий тест)
+
+1. После `AIR THREAT ACTIVE (one-shot)` в течение нескольких тиков
+   `AI_Building DECISION: building=15` (SAM) и `Production_Begun: BUILDING=SAM`.
+2. `AI_AirDefense state`: `SAM=` растёт; после достижения prio решения
+   возвращаются к TSLA/APWR/заводу (голодания нет).
+3. E3-ракетчики: `Production_Begun: INFANTRY=E3` параллельно (блок ~9698
+   уже привязан к airthreat).

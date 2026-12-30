@@ -8573,12 +8573,32 @@ int HouseClass::AI_Building(void)
 			}
 			else if (best == URGENCY_HIGH) {
 				bool llmPick = false;
+				// AIBoost 30.12 rev.3.2: ACTIVE AIR THREAT outranks every other HIGH
+				// tie. The SAM / AA-gun choices are allocated URGENCY_HIGH by the
+				// air-defense block, but the default scan above keeps the FIRST
+				// max-urgency entry, and earlier blocks (power plant, Tesla coil)
+				// win every tie - the 14:32 test built TSLA/APWR for 5 minutes
+				// while enemy planes circled (SAM=0 the whole time, canSAM=1).
+				// Picking AA here implements the user requirement: planes up =>
+				// AA goes up. The queue stays capped by `BQuantity < prio` in the
+				// air-defense block, so this cannot starve the build order forever.
+				if (airthreat) {
+					for (int index = 0; index < BuildChoice.Count(); index++) {
+						StructType st = BuildChoice.Ptr(index)->Structure;
+						if ((st == STRUCT_SAM || st == STRUCT_AAGUN) &&
+							!Is_Build_Banned(st) && BuildChoice.Ptr(index)->Urgency == best) {
+							bestindex = index;
+							llmPick = true;
+							break;
+						}
+					}
+				}
 				// Tanya-drop capability first: a house that fields Tanya but no
 				// helipad must get its Chinook pad before the dock / factory / LLM
 				// ties below - the standing Tanya drop (recall + drop loop) is dead
 				// weight without the pad, and those ties would otherwise starve it
 				// for the whole match (24.12 15:24 game).
-				if (BQuantity[STRUCT_HELIPAD] < 1 && (int)QuantityI(INFANTRY_TANYA) > 0) {
+				if (!llmPick && BQuantity[STRUCT_HELIPAD] < 1 && (int)QuantityI(INFANTRY_TANYA) > 0) {
 					for (int index = 0; index < BuildChoice.Count(); index++) {
 						if (BuildChoice.Ptr(index)->Structure == STRUCT_HELIPAD &&
 							!Is_Build_Banned(STRUCT_HELIPAD) && BuildChoice.Ptr(index)->Urgency == best) {
