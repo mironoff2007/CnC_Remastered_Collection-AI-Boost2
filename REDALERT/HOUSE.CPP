@@ -7247,7 +7247,12 @@ int HouseClass::AI_Building(void)
 	}
 
 	//Check if the last yard is built to increase limit by x2(only one time)
-	if (!IncreaseLimitDone && BQuantity[STRUCT_CONST] == AIMaxConYardsAndMCVs) {
+	// AIBOOST 30.12: guard against premature fire. AIMaxConYardsAndMCVs defaults to 1
+	// (HOUSE.H) until AI_CalcDynamics recomputes it; a house's single starting ConYard
+	// (CONST==1) then matched the unset cap and doubled every limit on the very first
+	// AI_Building tick (30.12 game: house=12 doubled at 15:33:18 with buildings=1).
+	// Require a real doctrine cap (>1) before honouring the trigger.
+	if (!IncreaseLimitDone && AIMaxConYardsAndMCVs > 1 && BQuantity[STRUCT_CONST] == AIMaxConYardsAndMCVs) {
 		IncreaseLimitDone = true;
 		
 		if (AILog.IsEnabled()) {
@@ -13052,6 +13057,14 @@ void HouseClass::AI_CalcDynamics(void)
 				AIMaxAirNr = Rule.AIMaxAirNaval;
 			}
 		}
+
+		// AIBOOST 30.12 (user): hard-cap MCV+Construction-Yard assets at 3. The user
+		// wants "3-4 main buildings is enough" and chose 3; this limit must NOT be
+		// doubled by IncreaseLimit (the x2 at 7250/12983 pushed 4->8 and the bot spammed
+		// 8 MCVs, stalling tank production - 30.12 game, house=13 built 8 MCV in ~6 min).
+		// Clamp after the basic/mix/naval recompute so no branch exceeds 3; the later
+		// strategy overrides only lower it (Defender=2, rush=1), so this dominates all.
+		if (AIMaxConYardsAndMCVs > 3) AIMaxConYardsAndMCVs = 3;
 
 		//LLM strategist air/tanya demand: guarantee enough air production
 		//buildings and aircraft headroom so air is not capped at 1-2 planes.
