@@ -7286,6 +7286,7 @@ int HouseClass::AI_Building(void)
 		{
 			bool prev_airthreat = airthreat;
 			int anyair = 0;
+			int anypad = 0;	// helipads / airstrips of OTHER houses = air CAPABILITY
 			for (HousesType h = HOUSE_FIRST; h < HOUSE_COUNT; h++) {
 				HouseClass const * hptr = HouseClass::As_Pointer(h);
 				if (hptr == NULL || h == ID) continue;
@@ -7293,12 +7294,25 @@ int HouseClass::AI_Building(void)
 					airthreat = true;
 					anyair += hptr->CurAircraft;
 				}
+				// AIBoost 30.12 (user): a helipad / airstrip means the owner CAN spawn
+				// planes/helis at any moment - treat it as an EARLY air threat so at
+				// least one AA structure (SAM / AA gun) + rocket soldiers go up BEFORE
+				// the first aircraft appears. The user's test placed a helipad for the
+				// ally and the bot ignored it (AScan only sees actual aircraft). BScan
+				// carries the building-type bits (< 32) and is rebuilt every
+				// Recalc_Attributes pass, exactly like AScan. Real aircraft still scale
+				// the response through airthreat_quantity; a pad alone only forces
+				// prio >= 1 (see the air-defense block below).
+				if (hptr->BScan & (STRUCTF_HELIPAD | STRUCTF_AIRSTRIP)) {
+					airthreat = true;
+					anypad++;
+				}
 			}
 			airthreat_quantity = anyair;
 			if (airthreat && !prev_airthreat && AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
-					"AI_Building: AIR THREAT from any house (total aircraft=%d) -> SAM/AAGUN + rocket soldiers, house=%d",
-					airthreat_quantity, (int)ID);
+					"AI_Building: AIR THREAT from any house (aircraft=%d, pads=%d) -> SAM/AAGUN + rocket soldiers, house=%d",
+					anyair, anypad, (int)ID);
 			}
 		}
 

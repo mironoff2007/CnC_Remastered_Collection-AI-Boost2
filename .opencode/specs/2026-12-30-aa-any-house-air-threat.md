@@ -1,6 +1,7 @@
 # SPEC: Бот строит ПВО и ракетчиков при авиации ЛЮБОГО дома
 
-- **Status:** IMPLEMENTED (30.12.2026) — код написан, DLL собрана (Release|Win32) и задеплоена в папку мода; эмпирическая проверка в игре — следующий шаг
+- **Status:** IMPLEMENTED (30.12.2026, rev.2) — код написан, DLL собрана (Release|Win32) и задеплоена в папку мода; эмпирическая проверка в игре — следующий шаг.
+- **Rev.2 (30.12.2026):** тест «helipad за альянс» НЕ сработал по ожидаемой причине — `AScan` видят только ЖИВЫЕ самолёты, здание helipad его не ставит (см. §7). По решению пользователя триггер расширен: чужой **helipad / Airfield** (`BScan & (STRUCTF_HELIPAD|STRUCTF_AIRSTRIP)`) тоже включает `airthreat` как РАННЮЮ угрозу.
 - **Date:** 2026-12-30
 - **Repo:** CnC_Remastered_Collection-AI-Boost2 (мод AIBoost, RedAlert.dll)
 
@@ -88,6 +89,8 @@ airthreat_quantity = anyair;
 
 ## 5. Сборка и деплой
 
+### rev.1 (30.12.2026 01:40)
+
 - `MSBuild REDALERT\RedAlert.vcxproj /p:Configuration=Release /p:Platform=Win32`
   — success, без ошибок компиляции.
 - DLL+PDB скопированы в
@@ -102,3 +105,62 @@ airthreat_quantity = anyair;
    - `AIR THREAT from any house (total aircraft=N)`;
    - `BUILDING=... STRUCT_SAM` / `STRUCT_AAGUN` после этой строки;
    - `Production_Begun: INFANTRY=E3` у домов с угрозой.
+
+## 7. Раунд-2: диагностика «helipad не сработал» + расширение триггера (30.12.2026)
+
+### 7.1 Что показал тест T51056 (30.12 09:20–09:24)
+
+- Тест пользователя: helipad поставлен за альянс → ноль реакции бота.
+- Скан (`AIR THREAT` rising-edge) исполнялся десятки раз (`build_structure=-1`,
+  `building_in_prod=0` в трейсах) и ни разу не сработал — значит у всех
+  чужих домов `AScan == 0` весь=session: **helipad (здание) не ставит бит
+  `AScan`**, его выставляют только живые объекты aircraft
+  (`AircraftClass::Unlimbo`, AIRCRAFT.CPP:307; пересборка в
+  `Recalc_Attributes`, HOUSE.CPP:10489). Поведение rev.1 корректно по своей
+  спецификации — триггер «реальные самолёты».
+- Самолёты 2→8 на карте принадлежали не альянсу (house 12 ничего не строил,
+  `Production_Begun` только у house 13 = бот).
+- Тестовые флаги сессии `AITESTFLAGS.INI`
+  (`DisableAlliedHelicopters=1 DisableSovietPlanes=1 DisableTanyaDrop=1`)
+  в принципе запрещали альянсу производить авиацию.
+- Ванильная проверка helipad (HOUSE.CPP:7127) — только «не продавать SAM Sites»
+  для `IsHuman`-домов; ПВО она не строит.
+
+### 7.2 Решение rev.2 (выбор пользователя)
+
+Триггер расширен: чужой **helipad или Airfield** = ранняя авиационная угроза
+(владелец МОЖЕТ заспавнить авиацию в любой момент). Ответ: минимум 1 ПВО
+(SAM/AAGUN, prio≥1) + ракетчики — ещё до появления первого самолёта.
+Реальные самолёты по-прежнему масштабируют ответ через `airthreat_quantity`.
+
+Реализация (тот же скан, HOUSE.CPP ~7297):
+
+```cpp
+if (hptr->BScan & (STRUCTF_HELIPAD | STRUCTF_AIRSTRIP)) { airthreat = true; anypad++; }
+```
+
+- `STRUCT_HELIPAD=14`, `STRUCT_AIRSTRIP=16` — оба `< 32`, поэтому биты есть
+  в `BScan` (пишется в `Recalc_Attributes`, HOUSE.CPP:10501, пересобирается
+  каждый тик — freshest как `AScan`).
+- `airthreat` остаётся sticky; log-string обновлена:
+  `AIR THREAT from any house (aircraft=%d, pads=%d)`.
+- Свой дом по-прежнему исключён (свои helipad'ы угрозой не считаются).
+- Цена решения принята пользователем: если авиация так и не построена —
+  бот всё равно потратит funds на 1 ПВО + ракетчиков.
+
+### 7.3 Сборка и деплой rev.2
+
+- `MSBuild Release|Win32` — success (10:36).
+- DLL+PDB задеплоены в папку мода; MD5 `DE5C6CF93E4F30E74D2A3A7A48FAADA2`
+  совпадает у build-output и мода; строка `pads=%d` в DLL присутствует.
+
+### 7.4 Ревизия проверки в игре
+
+1. Помнить про `AITESTFLAGS.INI`: для теста авиации/альянса флаги
+   `DisableAlliedHelicopters` / `DisableSovietPlanes` должны быть 0.
+2. Теперь достаточно helipad'а (или Airfield) ЛЮБОГО чужого дома: в
+   `aiboost-action.log` должна появиться строка
+   `AIR THREAT from any house (aircraft=N, pads=M)` и затем
+   `STRUCT_SAM` / `STRUCT_AAGUN` / `Production_Begun: INFANTRY=E3`.
+3. Если и с helipad'ом строки нет — проверять, кому реально принадлежит
+   helipad (нейтралы/`As_Pointer==NULL` не считаются) и не дом ли это бота.
