@@ -435,12 +435,13 @@ class HouseClass {
 		//check air-threat
 		bool airthreat = false;
 		int airthreat_quantity = 0;
-		// AIBoost 30.12 rev.3: one-shot AIR THREAT announcement flag. The old
-		// rising-edge log (airthreat && !prev_airthreat inside the AI_Building scan)
-		// never fired in the 11:11 user test even though the bot DID build 4x SAM:
-		// vanilla AI_CalcDynamics sets the SAME airthreat member before the scan
-		// runs, so prev was always true. This flag survives that race.
-		bool airthreat_announced = false;
+		// AIBoost 30.12 rev.3.1: DO NOT add data members here. Saves and GlyphX
+		// battle-load files copy every HouseClass with a raw file.Get(ptr,
+		// sizeof(T)) (TFixedIHeapClass::Load, HEAP.CPP), so any sizeof change
+		// misaligns the heap stream for files written by an older build (rev.3's
+		// airthreat_announced member grew the class 4 bytes and AV-crashed the
+		// 13:49 save load). The one-shot announcement flag lives as a function-
+		// local static in HOUSE.CPP instead - zero layout impact.
 
 		int AIDogKennelLimit = 1;
 		int AIBarracksLimit = 1;

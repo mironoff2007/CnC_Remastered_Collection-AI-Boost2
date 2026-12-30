@@ -7319,8 +7319,13 @@ int HouseClass::AI_Building(void)
 			// having set the flag first, plus a per-house breakdown showing WHICH
 			// house owns aircraft / pads (and whether the bot's OWN aircraft count,
 			// via Is_Ally(self), which the 11:11 log could not answer).
-			if (airthreat && !airthreat_announced) {
-				airthreat_announced = true;
+			// AIBoost 30.12 rev.3.1: function-local static (NOT a HouseClass member)
+			// so sizeof(HouseClass) stays identical to older builds - see the note in
+			// HOUSE.H; a layout change AV-crashes save / battle-load files written
+			// by an older DLL (raw per-object copy in TFixedIHeapClass::Load).
+			static bool g_airthreat_announced[HOUSE_COUNT] = {};
+			if (airthreat && !g_airthreat_announced[(int)ID]) {
+				g_airthreat_announced[(int)ID] = true;
 				if (AILog.IsEnabled()) {
 					AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
 						"AI_Building: AIR THREAT ACTIVE (one-shot): aircraft=%d pads=%d qty=%d house=%d",

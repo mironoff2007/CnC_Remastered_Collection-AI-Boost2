@@ -1,6 +1,6 @@
 # SPEC: Бот строит ПВО и ракетчиков при авиации ЛЮБОГО дома
 
-- **Status:** IMPLEMENTED (30.12.2026, rev.3) — код написан, DLL собрана (Release|Win32) и задеплоена в папку мода; эмпирическая проверка в игре — следующий шаг.
+- **Status:** IMPLEMENTED (30.12.2026, rev.3.1) — код написан, DLL собрана (Release|Win32) и задеплоена в папку мода; эмпирическая проверка в игре — следующий шаг. rev.3 уронила игру при загрузке сейва (изменён sizeof(HouseClass)) — исправлено в rev.3.1 (§9).
 - **Rev.2 (30.12.2026):** тест «helipad за альянс» НЕ сработал по ожидаемой причине — `AScan` видят только ЖИВЫЕ самолёты, здание helipad его не ставит (см. §7). По решению пользователя триггер расширен: чужой **helipad / Airfield** (`BScan & (STRUCTF_HELIPAD|STRUCTF_AIRSTRIP)`) тоже включает `airthreat` как РАННЮЮ угрозу.
 - **Date:** 2026-12-30
 - **Repo:** CnC_Remastered_Collection-AI-Boost2 (мод AIBoost, RedAlert.dll)
@@ -235,3 +235,64 @@ airthreat = true; }` — и вызывается ДО нашего скана (A
    - `Production_Begun: BUILDING=SAM` и рост `SAM=` в строках состояния.
 3. Если `SAM=` в состоянии не растёт после Production_Begun — отдельный баг
    достройки/размещения (как LST-jam раунда 12), копать тогда placement.
+
+## 9. Раунд-3.1: краш 13:49 — layout HouseClass vs сейв (30.12.2026)
+
+### 9.1 Краш
+
+- Жалоба пользователя «краш». `aiboost-crash.log`: 13:49:18.142, PID 75332 /
+  T63748, `0xC0000005` WRITE в `0x3B5DE348` (мусор), EIP = REDALERT.DLL+0x104B30.
+  Падение через 0.7 с после CNC_Init — ДО первого AI-тика (нет `AI_Building
+  FIRST RUN`), т.е. новый код rev.3 в этот момент ещё не исполнялся.
+- Символизация по PDB (одноразовый dbghelp-тул `symtool` в temp):
+  memcpy.asm:319 ← LZOSTRAW.CPP:152 (`LZOStraw::Get`, memmove в мусор) ←
+  HEAP.CPP:612 (`TFixedIHeapClass<T>::Load`, `file.Get(ptr, sizeof(T))`) ←
+  SAVELOAD.CPP:700 (`TeamTypes.Load`) ← DLLInterface.cpp:2066 (`Load_Game`
+  внутри `CNC_Save_Load(false, ...)`).
+
+### 9.2 Корневая причина — rev.3 изменил sizeof(HouseClass)
+
+- Сессия = **загрузка сейва игры** (LogFile_0:
+  `GLYPHX_CNC_SAVE_GAME_PREVIEW_12-30-2026-09-24-43-206.tga`; BattleLoadDialog
+  + UGC-карта; InstanceLog: «Added loaded player ...»). Тестовый流程 пользователя:
+  сейв с пресет-базой (368 units / 73 buildings) грузится каждый матч.
+- Сейв записан **старой DLL** (до 13:46 — rev.1/rev.2/round-12: в HouseClass НЕТ
+  `airthreat_announced`). rev.3 добавил член → `sizeof(HouseClass)` +4 байта.
+- Формат сейва копирует объекты **сырыми байтами** (`file.Get(ptr, sizeof(T))`),
+  размеров классов в файле НЕТ. `Houses.Load` (SAVELOAD.CPP:699) читает поток
+  новым размером → рассинхрон на N*4 байт → `TeamTypes.Load` получает мусор в
+  `idx` → `(*this)[idx]` = мусорный указатель → memmove → AV.
+- Защиты не сработали: SHA-digest ПРОШЁЛ (файл цел — рассинхрон layout, а не
+  порча), `SAVEGAME_VERSION` не поднимался → version-check пропустил.
+  `idx` в `TFixedIHeapClass::Load` не валидировался (ваниль) — в Release
+  `(*this)[idx]` вычисляет произвольный указатель.
+
+### 9.3 Фикс (rev.3.1)
+
+1. **HOUSE.H**: член `airthreat_announced` УДАЛЁН — layout побайтово равен
+   сборкам до rev.3 (старые сейвы снова грузятся). Оставлен комментарий-запрет:
+   не добавлять data-成员 в сериализуемые классы.
+2. **HOUSE.CPP**: one-shot флаг → function-local
+   `static bool g_airthreat_announced[HOUSE_COUNT]` (нулевое влияние на layout).
+   Вся телеметрия rev.3 сохранена (one-shot AIR THREAT, AI_AirScan snapshot,
+   AI_AirDefense state).
+3. **HEAP.CPP**: в `TFixedIHeapClass<T>::Load` добавлена валидация
+   `if (idx < 0 || idx >= TotalCount) return(false);` — чистый отказ загрузки
+   вместо AV (страховка на будущее при любых layout-изменениях).
+
+### 9.4 Сборка и деплой rev.3.1
+
+- `MSBuild Release|Win32` — success (14:10), без ошибок.
+- DLL+PDB задеплоены (игра не была запущена); MD5
+  `D40278C678560A7927F2F92EFADCA603`; строки `AIR THREAT ACTIVE (one-shot)`,
+  `AI_AirScan snapshot:`, `AI_AirDefense state:` присутствуют в DLL.
+
+### 9.5 Проверка
+
+1. Загрузить тот же сейв (от 30.12 09:24/12:24) — должен загрузиться без краша.
+2. Затем — чеклист §8.6 (one-shot AIR THREAT + разбивка по домам, snapshot,
+   AI_AirDefense state, рост SAM=).
+3. **Правило на будущее:** никогда не менять размер сериализуемых классов
+   (HouseClass / UnitClass / BuildingClass / ... — всё, что попадает в сейв
+   через `TFixedIHeapClass::Load`). Новые поля — только function-local static
+   или в несериализуемых структурах; либо поднимать SAVEGAME_VERSION осознанно.

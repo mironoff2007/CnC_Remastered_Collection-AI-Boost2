@@ -598,6 +598,19 @@ int TFixedIHeapClass<T>::Load(Straw & file)
 		}
 
 		/*
+		**	AIBoost 30.12: validate idx BEFORE dereferencing. A save / battle-load
+		**	file written by a build with a different object layout (e.g. any
+		**	sizeof(T) change in a serialized class) misaligns this heap's stream
+		**	and yields an out-of-range idx; (*this)[idx] then computes a garbage
+		**	pointer and the file.Get below memcpys into it -> ACCESS_VIOLATION
+		**	(13:49 30.12.2026 crash: TeamTypes.Load, write to 0x3B5DE348). Fail
+		**	cleanly instead so the caller can report a bad save.
+		*/
+		if (idx < 0 || idx >= TotalCount) {
+			return(false);
+		}
+
+		/*
 		** Get a pointer to the object, activate that object
 		*/
 		ptr = (T *)(*this)[idx];
