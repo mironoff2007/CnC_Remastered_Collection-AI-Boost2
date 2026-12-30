@@ -13769,6 +13769,11 @@ void HouseClass::AI_StrategySwitcher(void)
 			}
 			else if (!AIDetectedNavalWar && AIPersonalStrategyMode == 3) {
 				//AI uses naval rush, but human currently not.
+				// Naval rush is a valid standalone choice - ACCEPT it and leave the
+				// loop. FIX 2026-12-30: this branch used to be EMPTY, so with
+				// AIStrategyMode=0 a random mode-3 pick (1/7 per house) spun this
+				// while-loop forever on the first AI_Building run -> game hang.
+				SetOtherStrategy = false;
 			}
 			else {
 				SetOtherStrategy = false; // We have a valid strategy
