@@ -1585,6 +1585,27 @@ void HouseClass::AI(void)
 			}
 		}
 	}
+
+	// AIBOOST 30.12 (user): INFANTRY RUSH (mode 5) - ALL-IN hammer, "ва-банк вся
+	// пехота". The vanilla attack timer is inert in Red Alert (HouseClass::Attack
+	// is never decremented anywhere, so Check_Attack's Attack == 0 never fires
+	// and AI_Attack never runs), so the wave cannot ride the attack cycle; every
+	// computer infantry soldier is instead kept on MISSION_HUNT - the same proven
+	// mechanism as AISpeedRush=1 above, scoped to the infantry ONLY (harvesters
+	// and other economy units keep their jobs). Skipped while the LLM directive
+	// is DEFEND - the strategist owns the infantry then. The tank rush (mode 6)
+	// keeps the garrison hold: there the infantry shields the base (AI_Attack's
+	// aibHoldInfantry), only the tanks push.
+	if (!IsHuman && AIPersonalStrategyMode == 5 &&
+		!(LLMStrategist_DirectiveActive() && LLMStrategist_StrategyCode() == LLM_STRAT_DEFEND)) {
+		for (int index = 0; index < Infantry.Count(); index++) {
+			InfantryClass * i = Infantry.Ptr(index);
+			if (i != NULL && !i->IsInLimbo && i->House == this && i->Strength > 0) {
+				if (i->Team) i->Team->Remove(i);
+				i->Assign_Mission(MISSION_HUNT);
+			}
+		}
+	}
 }
 
 /***********************************************************************************************
@@ -6513,6 +6534,12 @@ bool HouseClass::AI_Attack(UrgencyType)
 	else {
 		PercentageToSend = Rule.AIAttackMinimaldefenseSendUnitsPrecentageLow; // Low defense, send lowest percentage of units.
 	}
+	// AIBOOST 30.12 (user): the infantry rush (mode 5) is ALL-IN - every soldier
+	// attacks, no defensive-percentage trickle.
+	if (AIPersonalStrategyMode == 5) {
+		PercentageToSend = 100;
+		forced = true;
+	}
 
 	// LLM macro-strategist ownership -------------------------------------------
 	// AI_Attack runs every few seconds and used to overwrite the strategist's
@@ -6534,7 +6561,13 @@ bool HouseClass::AI_Attack(UrgencyType)
 	// used to trickle the infantry into the enemy as soon as it was built (26.12:
 	// squads dumped one by one). Hold them as a garrison under every rush state
 	// (incl. the default before the first LLM directive - GroundRushActive).
-	bool aibHoldInfantry = LLMStrategist_GroundRushActive();
+	// AIBOOST 30.12 (user): EXCEPT the infantry rush (mode 5) - there the
+	// infantry IS the wave, "ва-банк вся пехота": everyone attacks (the tank
+	// rush 6 keeps the garrison hold - the infantry shields the base while the
+	// tanks push). The per-tick MISSION_HUNT hammer in HouseClass::AI() is the
+	// primary driver (the vanilla attack timer is inert in RA); this guard keeps
+	// AI_Attack consistent should it ever run for a mode-5 house.
+	bool aibHoldInfantry = LLMStrategist_GroundRushActive() && AIPersonalStrategyMode != 5;
 	bool llmChrono = llmActive && llmCode == LLM_STRAT_CHRONO_FLANK;
 	bool llmSpyOp = llmActive && llmCode == LLM_STRAT_SPY_SABOTAGE;
 	long llmPrio = TARGET_NONE;
@@ -11749,9 +11782,16 @@ CELL HouseClass::Random_Cell_In_Zone(ZoneType zone) const
  *=============================================================================================*/
 int HouseClass::AI_Build_Order_Phase(void) const
 {
-	// Deliberate rush doctrines (3 = naval, 4 = air, 5 = infantry) own their own
-	// order; the strict gate reports "everything done" for them.
-	if (AIPersonalStrategyMode == 3 || AIPersonalStrategyMode == 4 || AIPersonalStrategyMode == 5) {
+	// Deliberate rush doctrines (3 = naval, 4 = air) own their own order; the
+	// strict gate reports "everything done" for them.
+	// AIBOOST 30.12 (user): the infantry rush (5) NO LONGER reports DONE here -
+	// it runs its own strict mini-order (power -> barracks -> refinery, see
+	// below) so the first barracks always follows the power plant and the
+	// refinery can never jump the queue (the 30.12 23:38 game built PROC before
+	// the first BARR, then a kennel and up to 5 barracks). Phases past the
+	// refinery report DONE, which also gates the single support kennel until the
+	// infantry wave is under way.
+	if (AIPersonalStrategyMode == 3 || AIPersonalStrategyMode == 4) {
 		return(AI_BUILD_ORDER_DONE);
 	}
 
@@ -11771,6 +11811,21 @@ int HouseClass::AI_Build_Order_Phase(void) const
 	int barrHave = (int)BQuantity[STRUCT_BARRACKS] + (int)BQuantity[STRUCT_TENT];
 	int refHave = (int)BQuantity[STRUCT_REFINERY];
 	int facHave = (int)BQuantity[STRUCT_WEAP];
+
+	// AIBOOST 30.12 (user): infantry rush (5) strict mini-order -
+	//   phase 1: one simple power plant (same rule as the classic chain),
+	//   phase 2: the FIRST barracks / tent (only while the doctrine wants one),
+	//   phase 3: the first ore refinery,
+	//   DONE:    everything else (2nd barracks, the single support kennel, the
+	//            repair bay, ...) queues only once the core rush is standing.
+	// AI_BuildOrderBlocked compares against these phases, so the queue order is
+	// power -> barracks -> refinery -> extras.
+	if (AIPersonalStrategyMode == 5) {
+		if (powerHave < 1) return(1);
+		if (AIBarracksLimit > 0 && barrHave < 1) return(2);
+		if (AIRefineryLimit > 0 && refHave < 1) return(3);
+		return(AI_BUILD_ORDER_DONE);
+	}
 
 	// Phase 1: at least one SIMPLE power plant exists (user's strict order;
 	// advanced plants do not count - see the power queue above).
@@ -11859,8 +11914,13 @@ int HouseClass::AI_Build_Order_Phase(void) const
  *=============================================================================================*/
 bool HouseClass::AI_BuildOrderBlocked(StructType st) const
 {
-	// Deliberate rush modes own the order; do not interfere.
-	if (AIPersonalStrategyMode == 3 || AIPersonalStrategyMode == 4 || AIPersonalStrategyMode == 5) {
+	// Naval (3) / air (4) rush doctrines own the order; do not interfere.
+	// AIBOOST 30.12: the infantry rush (5) NO LONGER bypasses the gate - it runs
+	// its own strict mini-order in AI_Build_Order_Phase (power -> barracks ->
+	// refinery) and goes through the phase comparison below like every other
+	// house (without this the rush built PROC before the first barracks, then a
+	// kennel and up to 5 barracks - 30.12 23:38 game).
+	if (AIPersonalStrategyMode == 3 || AIPersonalStrategyMode == 4) {
 		return(false);
 	}
 
@@ -13422,9 +13482,16 @@ void HouseClass::AI_CalcDynamics(void)
 		//Infantry rush
 		if (AIPersonalStrategyMode == 5) {
 			//AIMaxConYardsAndMCVs = 1;
-			AIDogKennelLimit = 2;
-			AIRefineryLimit = 5;
-			AIBarracksLimit = 5;
+			// AIBOOST 30.12 (user): tight rush caps - at most TWO barracks (the
+			// 30.12 23:38 game spent time on 3+), ONE support kennel (the gate
+			// in AI_BuildOrderBlocked queues it only after the power -> barracks
+			// -> refinery chain, i.e. once the infantry wave is under way) and
+			// two refineries (the rush lives on infantry, not on an ore empire).
+			// The strict order itself runs through AI_Build_Order_Phase /
+			// AI_BuildOrderBlocked - mode 5 no longer bypasses the gate.
+			AIDogKennelLimit = 1;
+			AIRefineryLimit = 2;
+			AIBarracksLimit = 2;
 			AIWarFactoryLimit = 0;
 			AINavalLimit = 0;
 			AIHelipadAlliedLimit = 0;
