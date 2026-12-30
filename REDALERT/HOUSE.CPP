@@ -1763,7 +1763,17 @@ void HouseClass::Super_Weapon_Handler(void)
 		}
 		else {
 			//AI use Chronosphere - Mini Franki
-			if (SuperWeapon[SPC_CHRONOSPHERE].Is_Ready() && !IsHuman) {
+			// AIBoost 30.12: for the houses the LLM ChronoTrap script owns
+			// (LLMStrategist_AIChronoTrapOwns: Allied AI under a chrono
+			// directive or in the late game) the vanilla use is suppressed.
+			// Mini Franki teleports the bot's OWN MCV / cruiser to a
+			// semi-random destination and never discharges the charge - the
+			// user saw "the bot used the Chronosphere but who knows where"
+			// while their MCV / ore truck (the trap's actual targets) stayed
+			// untouched. The trap consumer runs in LLMStrategist_HouseTick
+			// and spends the charge properly.
+			if (SuperWeapon[SPC_CHRONOSPHERE].Is_Ready() && !IsHuman
+				&& !LLMStrategist_AIChronoTrapOwns(this)) {
 				Special_Weapon_AI(SPC_CHRONOSPHERE);
 				Special_Weapon_AI(SPC_CHRONO2);
 			}

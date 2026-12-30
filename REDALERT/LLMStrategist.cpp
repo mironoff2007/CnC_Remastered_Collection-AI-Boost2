@@ -7930,10 +7930,30 @@ static UnitClass* StratFindNearestOwnCombatVehicle(HouseClass* house, UnitClass*
 	return best;
 }
 
+// AIBoost 30.12: the trap fires under the same conditions that now BUILD the
+// Chronosphere (the HIGH tie rule in AI_Building): an explicit chrono
+// directive (CHRONOSPHERE / CHRONO_FLANK) OR the late game with a healthy
+// economy. Before this the trap only ran under an explicit CHRONOSPHERE
+// directive - the LLM rarely picked it (chronoStrat=0 in the 30.12 15:33
+// match) - so the late-game rule built the Chronosphere and the charge was
+// then wasted by the vanilla Special_Weapon_AI ("Mini Franki" teleports the
+// bot's OWN MCV / cruiser to a semi-random spot and never discharges the
+// charge): "the bot used the Chronosphere but who knows where - my MCV and
+// ore truck are still in place" (user report).
+static bool StratChronoTrapWarranted(HouseClass* house)
+{
+	if (LLMStrategist_StrategyIs(LLM_STRAT_CHRONOSPHERE)
+		|| LLMStrategist_StrategyIs(LLM_STRAT_CHRONO_FLANK)) {
+		return true;
+	}
+	return (house->AI_Build_Order_Phase() >= AI_BUILD_ORDER_DONE
+		&& LLMStrategist_EconomyHealthy(house));
+}
+
 static void StratFireChronoTrap(HouseClass* house, HouseClass* enemy)
 {
 	if (house == NULL || enemy == NULL || house->IsHuman) return;
-	if (!LLMStrategist_StrategyIs(LLM_STRAT_CHRONOSPHERE)) return;
+	if (!StratChronoTrapWarranted(house)) return;
 	// Allies only.
 	if (house->ActLike == HOUSE_USSR || house->ActLike == HOUSE_UKRAINE || house->ActLike == HOUSE_BAD) {
 		return;
@@ -8030,6 +8050,25 @@ static void StratFireChronoTrap(HouseClass* house, HouseClass* enemy)
 	}
 	StratLogInfo("ChronoTrap: house=%d dropped enemy %s under our tanks at cell (%d,%d)",
 		id, tname, Cell_X(destCell), Cell_Y(destCell));
+}
+
+//----------------------------------------------------------------------------
+// AIBoost 30.12: exported gate for HOUSE.CPP - when the mod's ChronoTrap
+// script owns a house's Chronosphere, the vanilla Special_Weapon_AI use
+// ("Mini Franki") is suppressed there, so the charge is spent on the enemy
+// MCV / ore truck instead of teleporting the bot's own MCV / cruiser off to
+// who-knows-where. Mirrors the ChronoTrap conditions (Allied AI + chrono
+// directive or late game with a healthy economy).
+//----------------------------------------------------------------------------
+bool LLMStrategist_AIChronoTrapOwns(HouseClass* house)
+{
+	if (house == NULL || house->IsHuman) return false;
+	if (!Rule.AIUseLLM) return false;
+	// Allies only (mirrors StratFireChronoTrap).
+	if (house->ActLike == HOUSE_USSR || house->ActLike == HOUSE_UKRAINE || house->ActLike == HOUSE_BAD) {
+		return false;
+	}
+	return StratChronoTrapWarranted(house);
 }
 
 //----------------------------------------------------------------------------
@@ -8248,5 +8287,16 @@ void LLMStrategist_HouseTick(HouseClass* house)
 
 	// Apply the currently published directive to this house's forces.
 	StratApplyDirective(house);
+
+	// AIBoost 30.12: the ChronoTrap also runs WITHOUT an explicit CHRONOSPHERE
+	// directive: the Chronosphere is now built by the late-game HIGH tie rule
+	// too (AI_Building), and for the houses the trap owns the vanilla
+	// Special_Weapon_AI use is suppressed (LLMStrategist_AIChronoTrapOwns) -
+	// this is the only consumer of the charge. Is_Present() gates the scans;
+	// StratFireChronoTrap re-checks the charge, the rebuild wait window and
+	// the MCV / ore truck targets.
+	if (house->SuperWeapon[SPC_CHRONOSPHERE].Is_Present()) {
+		StratFireChronoTrap(house, StratFindEnemyHouse(house));
+	}
 }
 

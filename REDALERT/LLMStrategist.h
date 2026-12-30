@@ -122,6 +122,15 @@ bool LLMStrategist_WantsTanyaGround(HouseClass* house);
 // Consumed by HouseClass::AI_Building's directive-preferred structure loop.
 bool LLMStrategist_WantsChronosphere(HouseClass* house);
 
+// AIBoost 30.12: true when the mod's ChronoTrap script owns this house's
+// Chronosphere charge (Allied AI under a chrono directive - CHRONOSPHERE /
+// CHRONO_FLANK - or in the late game with a healthy economy, mirroring the
+// Chronosphere build tie rule). HOUSE.CPP suppresses the vanilla
+// Special_Weapon_AI ("Mini Franki") use for those houses so the charge is
+// spent on the enemy MCV / ore truck instead of teleporting the bot's own
+// MCV / cruiser to a semi-random spot.
+bool LLMStrategist_AIChronoTrapOwns(HouseClass* house);
+
 // True when the active directive is a pure ground strategy (TANK_RUSH,
 // TANYA_GROUND, HUNT_HARVESTERS). Production gates use it to skip the
 // standing tech-centre / helipad / Chinook chain while the house is rushing:
