@@ -1587,36 +1587,67 @@ void HouseClass::AI(void)
 	}
 
 	// AIBOOST 30.12/31.12 (user): INFANTRY RUSH (mode 5) - ALL-IN hammer with
-	// GROUPED pushes, "ва-банк вся пехота". The vanilla attack timer is inert in
-	// Red Alert (HouseClass::Attack is never decremented anywhere, so
-	// Check_Attack's Attack == 0 never fires and AI_Attack never runs), so the
-	// wave cannot ride the attack cycle; the hammer uses the same proven
-	// mechanism as AISpeedRush=1 above (MISSION_HUNT), scoped to the infantry
-	// ONLY (harvesters and other economy units keep their jobs). Skipped while
-	// the LLM directive is DEFEND - the strategist owns the infantry then.
+	// COMPOSED waves. The vanilla attack timer is inert in Red Alert
+	// (HouseClass::Attack is never decremented anywhere, so Check_Attack's
+	// Attack == 0 never fires and AI_Attack never runs), so the wave cannot
+	// ride the attack cycle; the hammer uses the same proven mechanism as
+	// AISpeedRush=1 above (MISSION_HUNT). Skipped while the LLM directive is
+	// DEFEND - the strategist owns the infantry then.
 	//
-	// USER 31.12: "пехоту надо группами по несколько человек, если стоит дот
-	// чтобы они по одному не погибали, а толпой... пять создал и вперед" - a
-	// lone fresh rifleman walking into an enemy turret dies alone. So the
-	// soldiers WAIT at the base (their vanilla production mission) until
-	// AIB_INF_RUSH_GROUP of them have accumulated, and only then the whole
-	// group is sent together. Stateless: "waiting" = any mission but HUNT, so
-	// no per-house state is needed (HouseClass layout is frozen, fbe62084).
-	// The tank rush (mode 6) keeps the garrison hold: there the infantry
-	// shields the base (AI_Attack's aibHoldInfantry), only the tanks push.
+	// USER 31.12 (round 2): "сделай 10 пулеметчиков, 10 гренадеров и кинь в
+	// атаку с парой собак, и делай вторые волны" + "три собаки стоят, танк и
+	// ракетница никуда не поехали... харвейстер ладно уж оставь возить ресурсы".
+	// The wave is now composed by deterministic production quotas in
+	// AI_Infantry (mode 5 block): 10x INFANTRY_E1 (minigun riflemen) +
+	// 10x INFANTRY_E2 (grenadiers) + 2x INFANTRY_DOG once the kennel stands.
+	// It releases when the WAITING (Mission != MISSION_HUNT) quotas are full -
+	// EVERYBODY at the base goes together (late rocket soldiers / flamers /
+	// dogs included, so nobody stands around), and production starts the next
+	// cycle immediately -> second, third waves keep coming. Combat units
+	// (tanks etc.) attack every tick; harvesters keep hauling ore and MCVs
+	// stay home. Stateless (HouseClass layout frozen, fbe62084): all counts
+	// derive from the infantry list each tick.
 	if (!IsHuman && AIPersonalStrategyMode == 5 &&
 		!(LLMStrategist_DirectiveActive() && LLMStrategist_StrategyCode() == LLM_STRAT_DEFEND)) {
-		const int aibInfRushGroup = 5; // soldiers per push ("пять создал и вперед")
-		int waiting = 0;
-		for (int index = 0; index < Infantry.Count(); index++) {
-			InfantryClass * i = Infantry.Ptr(index);
-			if (i != NULL && !i->IsInLimbo && i->House == this && i->Strength > 0 &&
-				i->Mission != MISSION_HUNT) {
-				waiting++;
+		// Tanks and other combat vehicles go out at once (user: the tank "никуда
+		// не поехал"); harvesters keep hauling, the MCV stays home.
+		for (int index = 0; index < Units.Count(); index++) {
+			UnitClass * u = Units.Ptr(index);
+			if (u != NULL && !u->IsInLimbo && u->House == this && u->Strength > 0 &&
+				u->Class->Type != UNIT_HARVESTER && u->Class->Type != UNIT_MCV) {
+				if (u->Team) u->Team->Remove(u);
+				u->Assign_Mission(MISSION_HUNT);
 			}
 		}
-		if (waiting >= aibInfRushGroup) {
-			// The group is assembled - send them ALL together.
+		const int aibWaveE1 = 10;   // minigun riflemen per wave
+		const int aibWaveE2 = 10;   // grenadiers per wave
+		const int aibWaveDogs = 2;  // dogs riding along
+		bool aibCanE1 = Can_Build(&InfantryTypeClass::As_Reference(INFANTRY_E1), ActLike);
+		bool aibCanE2 = Can_Build(&InfantryTypeClass::As_Reference(INFANTRY_E2), ActLike);
+		bool aibKennelUp = ((int)BQuantity[STRUCT_KENNEL] > 0);
+		int aibE1w = 0, aibE2w = 0, aibDogw = 0, aibDogsAlive = 0;
+		for (int index = 0; index < Infantry.Count(); index++) {
+			InfantryClass * i = Infantry.Ptr(index);
+			if (i == NULL || i->IsInLimbo || !(i->House == this) || i->Strength <= 0) continue;
+			if (i->Class->Type == INFANTRY_DOG) aibDogsAlive++;
+			if (i->Mission == MISSION_HUNT) continue;
+			switch (i->Class->Type) {
+				case INFANTRY_E1: aibE1w++; break;
+				case INFANTRY_E2: aibE2w++; break;
+				case INFANTRY_DOG: aibDogw++; break;
+				default: break;
+			}
+		}
+		// Wave ready: the E1/E2 quotas full (a type this faction cannot build
+		// never blocks the wave) and, once the kennel stands, the two dogs
+		// present OR already fighting (aliveDogs >= 4 - production caps there,
+		// so waiting for more would deadlock the wave).
+		bool aibWaveReady = (!aibCanE1 || aibE1w >= aibWaveE1) &&
+			(!aibCanE2 || aibE2w >= aibWaveE2) &&
+			(!aibKennelUp || aibDogw >= aibWaveDogs || aibDogsAlive >= 4);
+		if (aibWaveReady) {
+			// The wave is assembled - send EVERYBODY waiting together, then the
+			// next cycle starts producing for wave two.
 			for (int index = 0; index < Infantry.Count(); index++) {
 				InfantryClass * i = Infantry.Ptr(index);
 				if (i != NULL && !i->IsInLimbo && i->House == this && i->Strength > 0 &&
@@ -9842,6 +9873,70 @@ int HouseClass::AI_Infantry(void)
 			BuildInfantry = bestlist[pick];
 		}
 
+	}
+
+	// AIBOOST 31.12 (user): INFANTRY RUSH (mode 5) - composed wave production.
+	// "сделай 10 пулеметчиков, 10 гренадеров и кинь в атаку с парой собак, и
+	// делай вторые волны" - the weighted random mix gave too few grenadiers and
+	// left late-born units (dogs, rocket soldiers) standing alone at the base.
+	// Deterministic quotas replace it: first keep TWO attack dogs waiting (they
+	// ride along with the wave; replenish losses, cap 4 alive so they cannot
+	// pile up), then INFANTRY_E1 (minigun riflemen) until 10 are WAITING at the
+	// base, then INFANTRY_E2 (grenadiers) until 10. The wave hammer in
+	// HouseClass::AI() releases everybody at once when the quotas are full and
+	// production starts the next cycle immediately -> second / third waves keep
+	// coming. WAITING = Mission != MISSION_HUNT, so soldiers already fighting
+	// never block the quotas (stateless, HouseClass layout frozen).
+	if (!IsHuman && Session.Type != GAME_NORMAL && AIPersonalStrategyMode == 5 && IsBaseBuilding) {
+		const int aibWaveE1 = 10;
+		const int aibWaveE2 = 10;
+		const int aibWaveDogs = 2;
+		int aibE1w = 0, aibE2w = 0, aibDogw = 0, aibDogsAlive = 0;
+		for (int index = 0; index < Infantry.Count(); index++) {
+			InfantryClass * i = Infantry.Ptr(index);
+			if (i == NULL || i->IsInLimbo || !(i->House == this) || i->Strength <= 0) continue;
+			if (i->Class->Type == INFANTRY_DOG) aibDogsAlive++;
+			if (i->Mission == MISSION_HUNT) continue;
+			switch (i->Class->Type) {
+				case INFANTRY_E1: aibE1w++; break;
+				case INFANTRY_E2: aibE2w++; break;
+				case INFANTRY_DOG: aibDogw++; break;
+				default: break;
+			}
+		}
+		InfantryType aibPick = INFANTRY_NONE;
+		// 1) two dogs waiting so they ride along with the wave (kennel must
+		//    stand; alive cap 4 - the wave gate escapes at >= 4, no deadlock).
+		if (aibDogsAlive < 4 && (int)BQuantity[STRUCT_KENNEL] > 0 && aibDogw < aibWaveDogs &&
+			Can_Build(&InfantryTypeClass::As_Reference(INFANTRY_DOG), ActLike) &&
+			InfantryTypeClass::As_Reference(INFANTRY_DOG).Level <= (unsigned)Control.TechLevel &&
+			InfantryTypeClass::As_Reference(INFANTRY_DOG).Cost_Of() <= Available_Money()) {
+			aibPick = INFANTRY_DOG;
+		}
+		// 2) fill the rifleman quota, then the grenadier quota.
+		if (aibPick == INFANTRY_NONE && aibE1w < aibWaveE1 &&
+			Can_Build(&InfantryTypeClass::As_Reference(INFANTRY_E1), ActLike) &&
+			InfantryTypeClass::As_Reference(INFANTRY_E1).Level <= (unsigned)Control.TechLevel &&
+			InfantryTypeClass::As_Reference(INFANTRY_E1).Cost_Of() <= Available_Money()) {
+			aibPick = INFANTRY_E1;
+		}
+		if (aibPick == INFANTRY_NONE && aibE2w < aibWaveE2 &&
+			Can_Build(&InfantryTypeClass::As_Reference(INFANTRY_E2), ActLike) &&
+			InfantryTypeClass::As_Reference(INFANTRY_E2).Level <= (unsigned)Control.TechLevel &&
+			InfantryTypeClass::As_Reference(INFANTRY_E2).Cost_Of() <= Available_Money()) {
+			aibPick = INFANTRY_E2;
+		}
+		if (aibPick != INFANTRY_NONE) {
+			BuildInfantry = aibPick;
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+					"AI_Infantry wave quota: house=%d, pick=%d, waiting E1=%d E2=%d dogs=%d (dogs alive=%d)",
+					(int)ID, (int)aibPick, aibE1w, aibE2w, aibDogw, aibDogsAlive);
+			}
+			return(TICKS_PER_SECOND);
+		}
+		// Quotas full / nothing affordable yet - fall through to the vanilla
+		// weighted pick (the wave releases this very tick, or we are saving).
 	}
 
 	if (IsBaseBuilding) {
