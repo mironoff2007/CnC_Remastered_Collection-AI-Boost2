@@ -2606,13 +2606,16 @@ bool UnitClass::Goto_Tiberium(int rad)
 			**	harvester always starves on cheap nearby ore while valuable gem
 			**	fields sit untouched. Scan the whole radius once, remember the
 			**	best gem cell and the best ore cell, and head for the gems
-			**	unless the only ore is much closer (gems are worth ~3x more per
-			**	load, so a gem field up to AIHarvesterGemDistanceFactor times
-			**	farther still pays off). Ore-only maps keep the exact vanilla
-			**	behavior: first ring with ore wins, richest cell inside it.
+			**	unless the only ore is much closer. A gem cell is worth ~12x
+			**	an ore cell (GemValue*4 vs GoldValue), so AIHarvesterGem-
+			**	DistanceFactor defaults to 99: a gem field ANYWHERE inside the
+			**	scan radius outranks a closer ore ring (user 31.12: "не поехал
+			**	он за кристаллами в центр, пусть туда танка направляет").
 			**	Fences are no obstacle: harvesters are crushers (MZONE_CRUSHER),
 			**	A* paths through crushable walls and Per_Cell_Process flattens
 			**	them cell by cell on the way to the gems.
+			**	Ore-only maps keep the exact vanilla behavior: first ring with
+			**	ore wins, richest cell inside it.
 			*/
 			if (Rule.AIHarvesterGemPriority) {
 				CELL bestgem = 0;

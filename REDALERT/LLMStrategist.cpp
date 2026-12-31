@@ -3324,9 +3324,13 @@ static void StratComputeEdgeWaypoint(const std::string& side, int targetX, int t
 // playable area is at most Rule.AISmallMapMaxCells (default 96*96 - the same
 // boundary the Chinook gate uses for "bigMap") is a close-quarters fight:
 // bases, ore fields and harvesters all sit within a short march. Scanned once
-// per match with the same stride-2 pass as StratTanyaDropJustified below.
-// While the map is not loaded yet (no playable cell) the result is NOT cached
-// and false is returned - the next directive tick retries.
+// per match with a stride-2 pass.
+// AIBoost 31.12 fix: the scan MUST stay inside the actual map rectangle
+// (Map.MapCellX/Y/Width/Height) - the 128x128 engine grid around it holds
+// padding cells that are NOT LAND_NONE, so the old full-grid scan counted
+// 4096 "playable" cells on a 48x48 map and classified it small=no (log
+// 18:05). While the map is not loaded yet the result is NOT cached and false
+// is returned - the next directive tick retries.
 //----------------------------------------------------------------------------
 static bool StratIsSmallMap(void)
 {
@@ -3335,11 +3339,17 @@ static bool StratIsSmallMap(void)
 	long cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
 	if (cur > 0 && cachedMatchId == cur) return cached;
 
+	int ox = (int)Map.MapCellX;
+	int oy = (int)Map.MapCellY;
+	int mapW = (int)Map.MapCellWidth;
+	int mapH = (int)Map.MapCellHeight;
+	if (mapW <= 0 || mapH <= 0) return false;	// map not ready - do not cache
+
 	int step = 2;
 	int inMap = 0;
-	for (int y = 0; y < MAP_CELL_H; y += step) {
-		for (int x = 0; x < MAP_CELL_W; x += step) {
-			if (Map[XY_Cell(x, y)].Land_Type() != LAND_NONE) inMap++;
+	for (int y = 0; y < mapH; y += step) {
+		for (int x = 0; x < mapW; x += step) {
+			if (Map[XY_Cell(ox + x, oy + y)].Land_Type() != LAND_NONE) inMap++;
 		}
 	}
 	if (inMap <= 0) return false;	// map not ready - do not cache, retry next tick

@@ -156,8 +156,12 @@ class RulesClass {
 		int AIHarvesterMemoryValue = 50;
 		// AIBoost 31.12: harvesters prefer valuable gem (crystal) fields over
 		// cheap gold ore (AIBOOST.INI [MOREQOL], see Goto_Tiberium).
+		// AIBoost 31.12 fix (user: "не поехал он за кристаллами в центр"):
+		// default raised 3 -> 99 - gems are worth ~12x ore per cell (440 vs
+		// 35), so a gem field ANYWHERE inside the scan radius outranks a
+		// closer ore ring; harvesters crush the fences on the way.
 		int AIHarvesterGemPriority = 1;
-		int AIHarvesterGemDistanceFactor = 3;
+		int AIHarvesterGemDistanceFactor = 99;
 		// AIBoost 31.12: small-map tank-rush doctrine gate - a match whose
 		// playable area (in cells) is at most this is a "small map": the rush
 		// wave hunts enemy ore trucks while they live and attacks the base
