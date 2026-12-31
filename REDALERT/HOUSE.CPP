@@ -1657,6 +1657,56 @@ void HouseClass::AI(void)
 				}
 			}
 		}
+
+		// AIBOOST 31.12 (user, round 3): "пехота тупо бежит к главному зданию и
+		// игнорирует пулеметчиков... у меня 5 пулеметчиков стояли и всю пехоту
+		// бота уничтожили пока те мимо бежали". The wave's default target stays
+		// the enemy base/buildings (MISSION_HUNT re-acquires via Greatest_Threat
+		// once the interceptor dies), but any enemy COMBAT infantry within
+		// aibInterceptRange cells of a hunting soldier is an INTERCEPTOR: it gets
+		// priority - the soldier is re-targeted onto it and must kill it before
+		// continuing on. Nearest interceptor wins; civilians and support types
+		// (engineer, spy, thief, medic, general) are never interceptors. This is
+		// what stopped the 5 static riflemen from mowing the whole wave down.
+		const int aibInterceptRange = 8; // cells
+		InfantryClass * aibCand[192];
+		int aibCandN = 0;
+		// Infantry/Units are GLOBAL lists (EXTERNS.H) - filter by owner house.
+		for (int ii = 0; ii < Infantry.Count() && aibCandN < 192; ii++) {
+			InfantryClass * e = Infantry.Ptr(ii);
+			if (e == NULL || e->IsInLimbo || e->Strength <= 0) continue;
+			HouseClass * owner = e->House;
+			if (owner == NULL || owner == this || owner->Is_Ally(this) || owner->IsDefeated) continue;
+			InfantryType t = e->Class->Type;
+			if (t == INFANTRY_RENOVATOR || t == INFANTRY_SPY || t == INFANTRY_THIEF ||
+				t == INFANTRY_MEDIC || t == INFANTRY_GENERAL ||
+				(t >= INFANTRY_C1 && t <= INFANTRY_CHAN)) {
+				continue;
+			}
+			aibCand[aibCandN++] = e;
+		}
+		if (aibCandN > 0) {
+			for (int index = 0; index < Infantry.Count(); index++) {
+				InfantryClass * i = Infantry.Ptr(index);
+				if (i == NULL || i->IsInLimbo || !(i->House == this) || i->Strength <= 0 ||
+					i->Mission != MISSION_HUNT) {
+					continue;
+				}
+				COORDINATE ic = i->Center_Coord();
+				InfantryClass * best = NULL;
+				int bestDist = aibInterceptRange + 1;
+				for (int c = 0; c < aibCandN; c++) {
+					int dist = Lepton_To_Cell(::Distance(ic, aibCand[c]->Center_Coord()));
+					if (dist < bestDist) {
+						bestDist = dist;
+						best = aibCand[c];
+					}
+				}
+				if (best != NULL && i->TarCom != best->As_Target()) {
+					i->Assign_Target(best->As_Target());
+				}
+			}
+		}
 	}
 }
 
