@@ -197,6 +197,14 @@ class RulesClass {
 		int AIPowerPlusExtra = 500;
 		int AIPowerPlusSellValue = 1000;
 		int AIRefineryLimitOverwrite = 10; // Never build more Refs as this
+		// AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy): percent of the
+		// main battle tank's price the ground-rush economy keeps in hand as a cash
+		// reserve - non-critical structures / expansion MCV / non-defensive infantry
+		// may only be queued from the surplus above it, so the tank queue never
+		// starves (match 31.12 18:04: the APWR+FIX+MCV+4xPROC chain drained credits
+		// to 9 while the tank doctrine held the factory). 0 = reserve disabled
+		// (old behaviour); 100 = the full main tank cost.
+		int AITankRushReservePercent = 100;
 
 		//Basic (Ground war)
 		int AIDogHouseLimitBasic = 2;

@@ -3342,6 +3342,37 @@ int HouseClass::AI_Economy_HarvesterQuota(void) const
 }
 
 /*
+**	AIBOOST 31.12 (user): match analysis 31.12 18:04-18:09 (bot=house 13 USSR,
+**	48x48, LLM directive TANK_RUSH, INI pins AIStrategyMode=1 so mode 6 is
+**	unreachable): the bot queued APWR + FIX + MCV + 4x refinery on the
+**	`hasincome` promise, drained credits to 9 while the tank doctrine held the
+**	war-factory queue (Available_Money < main tank cost) - 3 tanks in 4.5
+**	minutes against the player's 12 units. This helper is the cash half of the
+**	fix: while a ground rush is active the economy keeps the main tank's price
+**	in hand, and everything non-critical (structures above the economy floor,
+**	expansion MCV, non-defensive infantry) is queued only from the surplus.
+**
+**	Returns the reserve in credits, or 0 when no reservation applies:
+**	  - human / campaign / infantry rush (mode 5 keeps its own economy);
+**	  - no ground rush active (LLMStrategist_GroundRushActive false: air/drop
+**	    directive, island map, LLM off - those games keep the old behaviour);
+**	  - no main battle tank available at this faction / tech level;
+**	  - Rule.AITankRushReservePercent <= 0 (knob off).
+**=============================================================================================*/
+int HouseClass::AI_TankRushReserve(void) const
+{
+	if (IsHuman || Session.Type == GAME_NORMAL) return(0);
+	if (AIPersonalStrategyMode == 5) return(0);
+	if (!LLMStrategist_GroundRushActive()) return(0);
+	UnitType mt = AI_MainTankType();
+	if (mt == UNIT_NONE) return(0);
+	int pct = Rule.AITankRushReservePercent;
+	if (pct <= 0) return(0);
+	int reserve = (int)(UnitTypeClass::As_Reference(mt).Cost_Of() * CostBias);
+	return(reserve * pct / 100);
+}
+
+/*
 **	NOTE: BuildingTypeClass::ToBuild uses the *type* RTTI values (RTTI_BUILDINGTYPE,
 **	RTTI_UNITTYPE, RTTI_VESSELTYPE, RTTI_INFANTRYTYPE, RTTI_AIRCRAFTTYPE), while
 **	TechnoClass::What_Am_I() returns the *instance* values (RTTI_BUILDING, RTTI_UNIT, ...).
@@ -7446,6 +7477,17 @@ int HouseClass::AI_Base_Defense(void)
 #endif
 
 
+// AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy): can the ConYard spend
+// `cost` on `st` without eating into the ground-rush tank cash reserve? The war
+// factory is exempt - a factory IS tank throughput, not dead weight. reserve <= 0
+// disables the check entirely (no rush active / knob off - old behaviour).
+static bool AI_RushCashEligible(int money, int reserve, StructType st)
+{
+	if (reserve <= 0) return(true);
+	if (st == STRUCT_WEAP) return(true);
+	return(money - (int)BuildingTypeClass::As_Reference(st).Cost_Of() >= reserve);
+}
+
 /***********************************************************************************************
  * HouseClass::AI_Building -- Determines what building to build.                               *
  *                                                                                             *
@@ -7583,6 +7625,12 @@ int HouseClass::AI_Building(void)
 		// rush (base not attacked, tank/vehicle parity). Parity repair for
 		// already-built planes is still allowed below so planes never crash.
 		bool airWingExpand = LLMStrategist_AirWingExpansionAllowed(this);
+		// AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy): the ground-rush
+		// tank cash reserve. Non-critical structures may only be selected from the
+		// surplus above it (see AI_RushCashEligible + the pick blocks below), so the
+		// APWR/FIX/MCV/refinery-spam chain of the 31.12 18:04 match can never drain
+		// the cash the tank doctrine is saving for. 0 = no rush / knob off.
+		int aibReserve = AI_TankRushReserve();
 		BuildingTypeClass const * b = NULL;
 		if (Enemy != HOUSE_NONE) {
 			enemy = HouseClass::As_Pointer(Enemy);
@@ -7732,8 +7780,18 @@ int HouseClass::AI_Building(void)
 			// so the anti-spam design of the potential-power test is preserved.
 			UrgencyType powerUrgency = (Power < Drain) ? URGENCY_CRITICAL : URGENCY_HIGH;
 
-			if (canAdvanced && factoryUp && Drain != 0) {
-				// After the first war factory + brownout + affordable -> APWR.
+			// AIBOOST 31.12 (user): match 18:04-18:09 - the bot took the APWR right
+			// after the first war factory while a 300-credit POWR would have covered
+			// the gap, draining the cash the tank queue needed. One simple plant adds
+			// +100 power, so a gap of <= 100 (Drain - created-plant potential) takes
+			// the cheap POWR; the APWR keeps its 26.12 slot (after the first factory,
+			// real gap) for deficits a simple plant cannot close, and stays the
+			// choice whenever the POWR itself cannot be built / afforded.
+			bool powrCoversGap = canPower && ((Drain - AIPotentialPower) <= 100);
+
+			if (canAdvanced && factoryUp && Drain != 0 && !powrCoversGap) {
+				// After the first war factory + brownout + affordable + the simple
+				// plant cannot close the gap -> APWR.
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
 					*choiceptr = BuildChoiceClass(powerUrgency, apwr->Type);
@@ -8910,6 +8968,44 @@ int HouseClass::AI_Building(void)
 							break;
 						}
 					}
+					// AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy): the
+					// GENERIC critical picker (strategic targets / pads) obeys the
+					// tank cash reserve - a strategic building must not eat the cash
+					// the tank queue is saving for. The NAMED critical pickers above
+					// (economy floor / brownout power / silo / war factory) are
+					// exempt: they are the income and throughput investments, and
+					// blocking a below-floor recovery refinery could freeze income
+					// for good (harvesters lost -> no cash -> reserve blocks the
+					// refinery -> deadlock).
+					if (pick >= 0 && aibReserve > 0
+						&& !AI_RushCashEligible(money, aibReserve, BuildChoice.Ptr(pick)->Structure)) {
+						int alt = -1;
+						for (int index = 0; index < BuildChoice.Count(); index++) {
+							if (BuildChoice.Ptr(index)->Urgency == URGENCY_CRITICAL
+								&& !Is_Build_Banned(BuildChoice.Ptr(index)->Structure)
+								&& AI_RushCashEligible(money, aibReserve, BuildChoice.Ptr(index)->Structure)) {
+								alt = index;
+								break;
+							}
+						}
+						if (alt < 0) {
+							// Nothing critical fits the reserve - hold the ConYard
+							// this tick instead of draining the tank savings
+							// (throttled log).
+							static unsigned long last_reserve_hold_log = 0;
+							unsigned long nowt = GetTickCount();
+							if ((unsigned long)(nowt - last_reserve_hold_log) >= 5000u) {
+								last_reserve_hold_log = nowt;
+								if (AILog.IsEnabled()) {
+									AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+										"AI_Building tank-reserve hold (CRITICAL): house=%d money=%d reserve=%d",
+										(int)ID, money, aibReserve);
+								}
+							}
+							return(TICKS_PER_SECOND);
+						}
+						pick = alt;
+					}
 				}
 				if (pick < 0) pick = 0;
 				bestindex = pick;
@@ -9058,6 +9154,39 @@ int HouseClass::AI_Building(void)
 						}
 					}
 				}
+				// AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy): the
+				// ground-rush tank cash reserve. The tie-break winner may only be
+				// built from the surplus above it; if it is not affordable without
+				// eating the tank savings, the first eligible HIGH choice wins, and
+				// if none exists the ConYard holds this tick (the tank doctrine is
+				// saving, the buildings wait - "очередь танков без остановки").
+				// STRUCT_WEAP is exempt inside AI_RushCashEligible (throughput).
+				if (aibReserve > 0
+					&& !AI_RushCashEligible(money, aibReserve, BuildChoice.Ptr(bestindex)->Structure)) {
+					int alt = -1;
+					for (int index = 0; index < BuildChoice.Count(); index++) {
+						if (BuildChoice.Ptr(index)->Urgency == best
+							&& !Is_Build_Banned(BuildChoice.Ptr(index)->Structure)
+							&& AI_RushCashEligible(money, aibReserve, BuildChoice.Ptr(index)->Structure)) {
+							alt = index;
+							break;
+						}
+					}
+					if (alt < 0) {
+						static unsigned long last_reserve_hold_log2 = 0;
+						unsigned long nowt = GetTickCount();
+						if ((unsigned long)(nowt - last_reserve_hold_log2) >= 5000u) {
+							last_reserve_hold_log2 = nowt;
+							if (AILog.IsEnabled()) {
+								AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+									"AI_Building tank-reserve hold (HIGH): house=%d money=%d reserve=%d pick=%d",
+									(int)ID, money, aibReserve, (int)BuildChoice.Ptr(bestindex)->Structure);
+							}
+						}
+						return(TICKS_PER_SECOND);
+					}
+					bestindex = alt;
+				}
 				BuildStructure = BuildChoice.Ptr(bestindex)->Structure;
 
 				if (AILog.IsEnabled()) {
@@ -9069,10 +9198,13 @@ int HouseClass::AI_Building(void)
 			else {
 				// It's URGENCY_MEDIUM or URGENCY_LOW, we pick a random one
 				// (reservoir sampling over non-banned entries; if all are banned, skip).
+				// AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy): entries
+				// that would eat the ground-rush tank cash reserve are skipped too.
 				int count = 0;
 				int picked = -1;
 				for (int index = 0; index < BuildChoice.Count(); index++) {
 					if (Is_Build_Banned(BuildChoice.Ptr(index)->Structure)) continue;
+					if (aibReserve > 0 && !AI_RushCashEligible(money, aibReserve, BuildChoice.Ptr(index)->Structure)) continue;
 					count++;
 					if (Random_Pick(0, count - 1) == 0) {
 						picked = index;
@@ -9270,10 +9402,18 @@ int HouseClass::AI_Unit(void)
 		// production requires it. The ==1 test (instead of the doctrine limit)
 		// guarantees exactly ONE extra MCV: no runaway base expansion, and a lost
 		// MCV is rebuilt.
+		// AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy): under a ground
+		// rush the expansion MCV is only queued from the surplus above the tank
+		// cash reserve - the 31.12 18:04 match burned the FIX+MCV chain on credit
+		// while the tank doctrine held the factory. The base-recovery MCV (no
+		// ConYard and no MCV in hand) and the naval expansion MCV stay exempt.
+		int aibMcvReserve = AI_TankRushReserve();
+		bool aibMcvCashOk = (aibMcvReserve <= 0)
+			|| (Available_Money() >= (int)(UnitTypeClass::As_Reference(UNIT_MCV).Cost_Of() * CostBias) + aibMcvReserve);
 		bool aibChainMCV = (Session.Type != GAME_NORMAL) && (int)BQuantity[STRUCT_REPAIR] > 0
 			&& ((UQuantity[UNIT_MCV] + BQuantity[STRUCT_CONST]) == 1)
-			&& NotAtConYardLimit && MCVProductionIsPossible;
-		if (NavalMCVRequested || aibChainMCV || (MCVProductionIsPossible && NotAtConYardLimit && (Percent_Chance(33) || HaveNoConYardAndNoMCV))) {
+			&& NotAtConYardLimit && MCVProductionIsPossible && aibMcvCashOk;
+		if (NavalMCVRequested || aibChainMCV || (MCVProductionIsPossible && NotAtConYardLimit && (HaveNoConYardAndNoMCV || (aibMcvCashOk && Percent_Chance(33))))) {
 			BuildUnit = UNIT_MCV;
 			return(TICKS_PER_SECOND);
 		}
@@ -10191,6 +10331,14 @@ int HouseClass::AI_Infantry(void)
 			enemy = HouseClass::As_Pointer(Enemy);
 		}
 
+		// AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy): the ground-rush
+		// tank cash reserve - barracks infantry beyond the defensive triggers (enemy
+		// parity / air threat) is produced only from the surplus above the main tank
+		// reserve, so the infantry trickle of the 31.12 18:04 match (~20 men on the
+		// same credits the tanks needed) cannot eat the tank savings. Mode 5 /
+		// campaign / non-rush games get reserve 0 = old behaviour.
+		int aibInfReserve = AI_TankRushReserve();
+
 		/*
 		**	This structure is used to keep track of the list of infantry types that should be
 		**	built. The infantry type and the value assigned to it is recorded.
@@ -10204,18 +10352,29 @@ int HouseClass::AI_Infantry(void)
 		for (InfantryType index = INFANTRY_FIRST; index < INFANTRY_COUNT; index++) {
 			if (Can_Build(&InfantryTypeClass::As_Reference(index), ActLike) && InfantryTypeClass::As_Reference(index).Level <= (unsigned)Control.TechLevel) {
 				typetrack[count].Value = 0;
+				// AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy): the
+				// defensive triggers (enemy infantry parity / air-threat rocket
+				// soldiers) stay free; the cash-driven branches (money over the
+				// infantry reserve / the building quota) additionally require the
+				// surplus above the ground-rush tank cash reserve. reserve <= 0
+				// (no rush / knob off) keeps the exact old condition.
+				bool aibInfCashGate = (aibInfReserve <= 0
+					|| Available_Money() >= InfantryTypeClass::As_Reference(index).Cost_Of() + aibInfReserve)
+					&& (Available_Money() > Rule.InfantryReserve || CurInfantry < CurBuildings * Rule.InfantryBaseMult);
 #ifdef FIXIT_CSII	//	checked - ajw 9/28/98 This looks like a potential bug. It is prob. for save game format compatibility.
 				int clipindex = index;
 				if (clipindex >= INFANTRY_RA_COUNT) clipindex -= INFANTRY_RA_COUNT;
-				if ((enemy != NULL && enemy->IQuantity[clipindex] > IQuantity[clipindex]) || Available_Money() > Rule.InfantryReserve || CurInfantry < CurBuildings * Rule.InfantryBaseMult
+				if ((enemy != NULL && enemy->IQuantity[clipindex] > IQuantity[clipindex])
 					// AIBoost 30.12 (user): rocket soldiers answer ANY air threat even
 					// when the economic gate below would otherwise silence the barracks.
-					|| (airthreat && index == INFANTRY_E3)) {
+					|| (airthreat && index == INFANTRY_E3)
+					|| aibInfCashGate) {
 #else
-				if ((enemy != NULL && enemy->IQuantity[index] > IQuantity[index]) || Available_Money() > Rule.InfantryReserve || CurInfantry < CurBuildings * Rule.InfantryBaseMult
+				if ((enemy != NULL && enemy->IQuantity[index] > IQuantity[index])
 					// AIBoost 30.12 (user): rocket soldiers answer ANY air threat even
 					// when the economic gate below would otherwise silence the barracks.
-					|| (airthreat && index == INFANTRY_E3)) {
+					|| (airthreat && index == INFANTRY_E3)
+					|| aibInfCashGate) {
 #endif
 
 					// AIBoost 26.12 (user): AIInfantryRush flag (AIBOOST.INI [AIBoost], default OFF).

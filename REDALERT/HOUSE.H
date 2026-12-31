@@ -569,6 +569,14 @@ class HouseClass {
 		// yields to both while they are unmet.
 		int AI_Economy_RefineryFloor(void) const;
 		int AI_Economy_HarvesterQuota(void) const;
+		// AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy): the cash the
+		// ground-rush economy keeps in hand for the main tank queue - the main
+		// battle tank's price (same CostBias estimate AI_Unit's tank doctrine
+		// uses) scaled by Rule.AITankRushReservePercent. 0 = no reservation (no
+		// rush active / campaign / infantry rush / knob off). Non-critical
+		// structures, expansion MCVs and non-defensive infantry may only be
+		// queued from the surplus above it, so the tank queue never starves.
+		int AI_TankRushReserve(void) const;
 		// Watchdog helpers: true if any live building of this house can produce the
 		// given RTTI, respectively is currently producing an object of that RTTI.
 		// Used to detect stale Build*/InProduction state after a producer dies.
