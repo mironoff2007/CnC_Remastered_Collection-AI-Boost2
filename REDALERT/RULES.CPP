@@ -365,12 +365,14 @@ bool RulesClass::Process(CCINIClass & ini)
 
 
 /***********************************************************************************************
- * RulesClass::LoadTestFlags -- Process the optional AI test-flag file (AITESTFLAGS.INI).       *
+ * RulesClass::LoadTestFlags -- Process the optional AI test-flag file.                         *
  *                                                                                             *
- *    This routine reads the [AITestFlags] section of the OPTIONAL, separate AITESTFLAGS.INI.   *
- *    The file is a testing aid: each key DISABLES one AI feature. When the file (or the        *
- *    section, or a single key) is absent the flags keep their compiled defaults (false =       *
- *    feature ENABLED), so "no file" means "everything is on".                                  *
+ *    This routine reads the [AITestFlags] section of the OPTIONAL, separate STRATEGY_SETTINGS  *
+ *    file (formerly AITESTFLAGS.INI, renamed AIBOOST 31.12 - the same file also carries the   *
+ *    [StrategySettings] section read by ProcessStrategySettings). The file is a testing aid:   *
+ *    each key DISABLES one AI feature. When the file (or the section, or a single key) is      *
+ *    absent the flags keep their compiled defaults (false = feature ENABLED), so "no file"     *
+ *    means "everything is on".                                                                 *
  *                                                                                             *
  * INPUT:   ini  -- Reference to the (possibly empty) test-flag INI database.                   *
  * OUTPUT:  bool; Was the [AITestFlags] section found and applied?                              *
@@ -389,7 +391,7 @@ bool RulesClass::LoadTestFlags(CCINIClass & ini)
 		AITestForceInfantryRush = false;
 		AITestDisableInfantryRush = false;
 		AILog.Log(AI_LOG_INFO, AI_MOD_RULES,
-			"RulesClass::LoadTestFlags: AITESTFLAGS.INI [AITestFlags] not found - all AI test features ENABLED (defaults)");
+			"RulesClass::LoadTestFlags: STRATEGY_SETTINGS.INI [AITestFlags] not found - all AI test features ENABLED (defaults)");
 		return(false);
 	}
 
@@ -401,12 +403,118 @@ bool RulesClass::LoadTestFlags(CCINIClass & ini)
 	AITestDisableInfantryRush     = ini.Get_Bool(AITESTFLAGS, "DisableInfantryRush", false);
 
 	AILog.Log(AI_LOG_INFO, AI_MOD_RULES,
-		"RulesClass::LoadTestFlags: AITESTFLAGS.INI loaded -> DisableTanyaDrop=%d DisableAlliedHelicopters=%d DisableSovietPlanes=%d ForceInfantryRush=%d DisableInfantryRush=%d (1=feature disabled / rush forced)",
+		"RulesClass::LoadTestFlags: STRATEGY_SETTINGS.INI loaded -> DisableTanyaDrop=%d DisableAlliedHelicopters=%d DisableSovietPlanes=%d ForceInfantryRush=%d DisableInfantryRush=%d (1=feature disabled / rush forced)",
 		AITestDisableTanyaDrop ? 1 : 0, AITestDisableAlliedHelicopters ? 1 : 0, AITestDisableSovietPlanes ? 1 : 0,
 		AITestForceInfantryRush ? 1 : 0, AITestDisableInfantryRush ? 1 : 0);
 	if (AITestForceInfantryRush && AITestDisableInfantryRush) {
 		AILog.Log(AI_LOG_WARN, AI_MOD_RULES,
 			"RulesClass::LoadTestFlags: BOTH ForceInfantryRush and DisableInfantryRush are set - FORCE wins (infantry rush hard-enabled)");
+	}
+	return(true);
+}
+
+
+/***********************************************************************************************
+ * RulesClass::ProcessStrategySettings -- Process the mod's strategy / LLM settings file.       *
+ *                                                                                             *
+ *    STRATEGY_SETTINGS.INI (formerly AITESTFLAGS.INI, renamed AIBOOST 31.12) collects every    *
+ *    strategy and LM Studio (LLM) knob that this fork added on top of the original AI-Boost    *
+ *    3.2: the [StrategySettings] section (infantry / tank rush doctrine, strike waves,         *
+ *    harvester gem priority, small-map doctrine, truck-hunt radii, tank-rush economy gates,    *
+ *    AIUseLLM + the whole AILLM* block) plus the [AITestFlags] section (LoadTestFlags). These  *
+ *    keys used to live in AIBOOST.INI [AIBoost]; AIBOOST.INI keeps only the original 3.2       *
+ *    settings. The file is OPTIONAL: when it (or the section) is absent every key keeps its    *
+ *    compiled default, i.e. the mod behaves exactly as coded (LM Studio off, all features on). *
+ *                                                                                             *
+ * INPUT:   ini  -- Reference to the (possibly empty) strategy-settings INI database.           *
+ * OUTPUT:  bool; Was the [StrategySettings] section found and applied?                        *
+ * WARNINGS:   none                                                                            *
+ *=============================================================================================*/
+bool RulesClass::ProcessStrategySettings(CCINIClass & ini)
+{
+	static char const * const STRATEGY = "StrategySettings";
+
+	// No file loaded, or the file has no [StrategySettings] section -> compiled defaults win.
+	// Reset explicitly so a stale value can never survive: absent file == defaults (LLM off).
+	if (!ini.Is_Present(STRATEGY)) {
+		AIHarvesterGemPriority = 1;
+		AIHarvesterGemDistanceFactor = 99;
+		AISmallMapMaxCells = 9216;
+		AITruckHuntContestRadius = 6;
+		AITruckHuntBaseRadius = 10;
+		AIInfantryRush = false;
+		AITankWaveMin = 4;
+		AIStrikeWaveMin = 6;
+		AIStrikeSamMarginPerSite = 2;
+		AITankRushReservePercent = 100;
+		AITankRushMinTanksBeforeExpansion = 3;
+		AIUseLLM = false;
+		AILLMDebug = false;
+		AILLMSendMapImage = true;
+		AILLMApplyStrategy = true;
+		AILLMTimeoutMs = 60000;
+		AILLMMaxTokens = 8192;
+		AILLMOnlyNavyMinWaterPercent = 10;
+		AILLMInfantryRushMaxBaseDist = 40;
+		AIInfantryRushChance = 50;
+		AILLMEndpoint[0] = 0;
+		AILLMModel[0] = 0;
+		AILLMApiKey[0] = 0;
+		AILog.Log(AI_LOG_INFO, AI_MOD_RULES,
+			"RulesClass::ProcessStrategySettings: STRATEGY_SETTINGS.INI [StrategySettings] not found - compiled defaults (LM Studio OFF)");
+		return(false);
+	}
+
+	// --- strategy knobs (moved from AIBOOST.INI [AIBoost], AIBOOST 31.12) ---
+	AIHarvesterGemPriority = ini.Get_Int(STRATEGY, "AIHarvesterGemPriority", 1);
+	AIHarvesterGemDistanceFactor = ini.Get_Int(STRATEGY, "AIHarvesterGemDistanceFactor", 99);
+	AISmallMapMaxCells = ini.Get_Int(STRATEGY, "AISmallMapMaxCells", 9216);
+	// AIBoost 31.12 (user): truck-hunt threat gate - radii in cells for
+	// "the truck occupies the resources the bot mines / is close to its base".
+	AITruckHuntContestRadius = ini.Get_Int(STRATEGY, "AITruckHuntContestRadius", 6);
+	AITruckHuntBaseRadius = ini.Get_Int(STRATEGY, "AITruckHuntBaseRadius", 10);
+	AIInfantryRush = ini.Get_Bool(STRATEGY, "AIInfantryRush", false);
+	AITankWaveMin = ini.Get_Int(STRATEGY, "AITankWaveMin", 4);
+	AIStrikeWaveMin = ini.Get_Int(STRATEGY, "AIStrikeWaveMin", 6);
+	AIStrikeSamMarginPerSite = ini.Get_Int(STRATEGY, "AIStrikeSamMarginPerSite", 2);
+	// AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy): tank cash reserve knob.
+	AITankRushReservePercent = ini.Get_Int(STRATEGY, "AITankRushReservePercent", 100);
+	// AIBOOST 31.12 (user follow-up): FIX->MCV deferral tank threshold.
+	AITankRushMinTanksBeforeExpansion = ini.Get_Int(STRATEGY, "AITankRushMinTanksBeforeExpansion", 3);
+
+	// --- LM Studio (LLM) strategy analysis (moved from AIBOOST.INI [AIBoost]) ---
+	AIUseLLM = ini.Get_Bool(STRATEGY, "AIUseLLM", false);
+	AILLMDebug = ini.Get_Bool(STRATEGY, "AILLMDebug", false);
+	AILLMSendMapImage = ini.Get_Bool(STRATEGY, "AILLMSendMapImage", true);
+	AILLMApplyStrategy = ini.Get_Bool(STRATEGY, "AILLMApplyStrategy", true);
+	AILLMTimeoutMs = ini.Get_Int(STRATEGY, "AILLMTimeoutMs", 60000);
+	AILLMMaxTokens = ini.Get_Int(STRATEGY, "AILLMMaxTokens", 8192);
+	AILLMOnlyNavyMinWaterPercent = ini.Get_Int(STRATEGY, "AILLMOnlyNavyMinWaterPercent", 10);
+	AILLMInfantryRushMaxBaseDist = ini.Get_Int(STRATEGY, "AILLMInfantryRushMaxBaseDist", 40);
+	// AIBOOST 31.12 (user): deterministic start-of-match infantry-rush
+	// chance (percent, no LLM). 0 = never, 100 = always.
+	AIInfantryRushChance = ini.Get_Int(STRATEGY, "AIInfantryRushChance", 50);
+	ini.Get_String(STRATEGY, "AILLMEndpoint", "http://localhost:1234/v1/chat/completions", AILLMEndpoint, sizeof(AILLMEndpoint));
+	ini.Get_String(STRATEGY, "AILLMModel", "local-model", AILLMModel, sizeof(AILLMModel));
+	ini.Get_String(STRATEGY, "AILLMApiKey", "lm-studio", AILLMApiKey, sizeof(AILLMApiKey));
+
+	// Dump the effective LM Studio configuration so the action log shows exactly
+	// what the mod will use (and whether AIUseLLM ended up enabled).
+	AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+		"RulesClass::ProcessStrategySettings: LLM config -> AIUseLLM=%d AILLMDebug=%d AILLMSendMapImage=%d AILLMApplyStrategy=%d",
+		AIUseLLM ? 1 : 0, AILLMDebug ? 1 : 0, AILLMSendMapImage ? 1 : 0, AILLMApplyStrategy ? 1 : 0);
+	AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+		"RulesClass::ProcessStrategySettings: LLM config -> endpoint='%s' model='%s' apikey_set=%d",
+		AILLMEndpoint[0] ? AILLMEndpoint : "(empty)",
+		AILLMModel[0] ? AILLMModel : "(empty)",
+		AILLMApiKey[0] ? 1 : 0);
+	AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+		"RulesClass::ProcessStrategySettings: LLM config -> timeout_ms=%d max_tokens=%d only_navy_min_water=%d%% infantry_rush_max_base_dist=%d infantry_rush_chance=%d%% AIStrategyMode=%d AIInfantryRush=%d AITankWaveMin=%d (navy + infantry-rush analyses are ONE-TIME at map start)",
+		AILLMTimeoutMs, AILLMMaxTokens, AILLMOnlyNavyMinWaterPercent, AILLMInfantryRushMaxBaseDist, AIInfantryRushChance, AIStrategyMode, AIInfantryRush ? 1 : 0, AITankWaveMin);
+
+	if (!AIUseLLM) {
+		AILog.Log(AI_LOG_WARN, AI_MOD_LLM,
+			"RulesClass::ProcessStrategySettings: AIUseLLM is FALSE - LM Studio will NOT be contacted");
 	}
 	return(true);
 }
@@ -571,13 +679,15 @@ bool RulesClass::General(CCINIClass & ini)
 	}
 
 	// Diagnostic: tell whether the mod's [AIBoost] section was found at all. When it
-	// is missing every AIUseLLM / AILLM* value keeps its compiled default (false),
-	// which silently disables the LM Studio integration.
+	// is missing every AIBOOST.INI value keeps its compiled default. (AIBOOST 31.12:
+	// the strategy / LM Studio keys moved to STRATEGY_SETTINGS.INI [StrategySettings]
+	// and are dumped by ProcessStrategySettings, so an absent [AIBoost] here no
+	// longer implies "LLM silently disabled".)
 	// AIBOOST 26.12: General() runs three times per load (RULES.INI, AFTRMATH.INI,
 	// AIBOOST.INI) and only the last file carries [AIBoost], so a per-file MISSING
 	// is normal noise, not a misconfiguration - log it at INFO with that note.
-	// A genuinely absent mod config is still visible: no "LLM config ->" line ever
-	// follows, and AIUseLLM keeps its false default.
+	// AIBOOST 31.12: the LLM config dump moved to ProcessStrategySettings
+	// (STRATEGY_SETTINGS.INI [StrategySettings]), so it no longer follows this line.
 	bool moreqol_present = ini.Is_Present(MOREQOL);
 	AILog.Log(AI_LOG_INFO, AI_MOD_RULES,
 		"RulesClass::General: [%s] section %s in rules INI",
@@ -605,13 +715,9 @@ bool RulesClass::General(CCINIClass & ini)
 
 		AllowTechStealing = ini.Get_Bool(MOREQOL, "AllowTechStealing", true);
 		AIHarvesterMemoryValue = ini.Get_Int(MOREQOL, "AIHarvesterMemoryValue", 50);
-		AIHarvesterGemPriority = ini.Get_Int(MOREQOL, "AIHarvesterGemPriority", 1);
-		AIHarvesterGemDistanceFactor = ini.Get_Int(MOREQOL, "AIHarvesterGemDistanceFactor", 99);
-		AISmallMapMaxCells = ini.Get_Int(MOREQOL, "AISmallMapMaxCells", 9216);
-		// AIBoost 31.12 (user): truck-hunt threat gate - radii in cells for
-		// "the truck occupies the resources the bot mines / is close to its base".
-		AITruckHuntContestRadius = ini.Get_Int(MOREQOL, "AITruckHuntContestRadius", 6);
-		AITruckHuntBaseRadius = ini.Get_Int(MOREQOL, "AITruckHuntBaseRadius", 10);
+		// AIBOOST 31.12: AIHarvesterGemPriority / AIHarvesterGemDistanceFactor /
+		// AISmallMapMaxCells / AITruckHuntContestRadius / AITruckHuntBaseRadius moved
+		// to STRATEGY_SETTINGS.INI [StrategySettings] (RulesClass::ProcessStrategySettings).
 
 		InfantryGroupSize = ini.Get_Int(MOREQOL, "InfantryGroupSize", 5);
 		AIBoostIQLevel = ini.Get_Int(MOREQOL, "AIBoostIQLevel", 3);
@@ -622,43 +728,10 @@ bool RulesClass::General(CCINIClass & ini)
 		AIMoreStartingCash = ini.Get_Int(MOREQOL, "AIMoreStartingCash", 0);
 		AIMoreStartingUnits = ini.Get_Int(MOREQOL, "AIMoreStartingUnits", 0);
 		AIStrategyMode = ini.Get_Int(MOREQOL, "AIStrategyMode", 1); // default no random strategy (in case .ini file not found or corrupt)
-		AIInfantryRush = ini.Get_Bool(MOREQOL, "AIInfantryRush", false);
-		AITankWaveMin = ini.Get_Int(MOREQOL, "AITankWaveMin", 4);
-		AIUseLLM = ini.Get_Bool(MOREQOL, "AIUseLLM", false);
-		AILLMDebug = ini.Get_Bool(MOREQOL, "AILLMDebug", false);
-		AILLMSendMapImage = ini.Get_Bool(MOREQOL, "AILLMSendMapImage", true);
-		AILLMApplyStrategy = ini.Get_Bool(MOREQOL, "AILLMApplyStrategy", true);
-		AILLMTimeoutMs = ini.Get_Int(MOREQOL, "AILLMTimeoutMs", 60000);
-		AILLMMaxTokens = ini.Get_Int(MOREQOL, "AILLMMaxTokens", 8192);
-		AILLMOnlyNavyMinWaterPercent = ini.Get_Int(MOREQOL, "AILLMOnlyNavyMinWaterPercent", 10);
-		AILLMInfantryRushMaxBaseDist = ini.Get_Int(MOREQOL, "AILLMInfantryRushMaxBaseDist", 40);
-		// AIBOOST 31.12 (user): deterministic start-of-match infantry-rush
-		// chance (percent, no LLM). 0 = never, 100 = always.
-		AIInfantryRushChance = ini.Get_Int(MOREQOL, "AIInfantryRushChance", 50);
-		AIStrikeWaveMin = ini.Get_Int(MOREQOL, "AIStrikeWaveMin", 6);
-		AIStrikeSamMarginPerSite = ini.Get_Int(MOREQOL, "AIStrikeSamMarginPerSite", 2);
-		ini.Get_String(MOREQOL, "AILLMEndpoint", "http://localhost:1234/v1/chat/completions", AILLMEndpoint, sizeof(AILLMEndpoint));
-		ini.Get_String(MOREQOL, "AILLMModel", "local-model", AILLMModel, sizeof(AILLMModel));
-		ini.Get_String(MOREQOL, "AILLMApiKey", "lm-studio", AILLMApiKey, sizeof(AILLMApiKey));
-
-		// Dump the effective LM Studio configuration so the action log shows exactly
-		// what the mod will use (and whether AIUseLLM ended up enabled).
-		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
-			"RulesClass::General: LLM config -> AIUseLLM=%d AILLMDebug=%d AILLMSendMapImage=%d AILLMApplyStrategy=%d",
-			AIUseLLM ? 1 : 0, AILLMDebug ? 1 : 0, AILLMSendMapImage ? 1 : 0, AILLMApplyStrategy ? 1 : 0);
-		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
-			"RulesClass::General: LLM config -> endpoint='%s' model='%s' apikey_set=%d",
-			AILLMEndpoint[0] ? AILLMEndpoint : "(empty)",
-			AILLMModel[0] ? AILLMModel : "(empty)",
-			AILLMApiKey[0] ? 1 : 0);
-		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
-			"RulesClass::General: LLM config -> timeout_ms=%d max_tokens=%d only_navy_min_water=%d%% infantry_rush_max_base_dist=%d infantry_rush_chance=%d%% AIStrategyMode=%d AIInfantryRush=%d AITankWaveMin=%d (navy + infantry-rush analyses are ONE-TIME at map start)",
-			AILLMTimeoutMs, AILLMMaxTokens, AILLMOnlyNavyMinWaterPercent, AILLMInfantryRushMaxBaseDist, AIInfantryRushChance, AIStrategyMode, AIInfantryRush ? 1 : 0, AITankWaveMin);
-
-		if (!AIUseLLM) {
-			AILog.Log(AI_LOG_WARN, AI_MOD_LLM,
-				"RulesClass::General: AIUseLLM is FALSE - LM Studio will NOT be contacted");
-		}
+		// AIBOOST 31.12: AIInfantryRush / AITankWaveMin / AIUseLLM + the whole AILLM*
+		// block / AIInfantryRushChance / AIStrikeWave* moved to STRATEGY_SETTINGS.INI
+		// [StrategySettings] - RulesClass::ProcessStrategySettings runs right after
+		// Rule.Process(MoreQoLINI) in INIT.CPP and dumps the effective LLM config.
 		//AIBOostIQLevelMCVFallback = ini.Get_Int(MOREQOL, "AIBOostIQLevelMCVFallback", 2);
 		AIAttackInterval = ini.Get_Int(MOREQOL, "AIAttackInterval", 5);
 		AIAttackFirstTime = ini.Get_Int(MOREQOL, "AIAttackFirstTime", 5);
@@ -755,10 +828,8 @@ bool RulesClass::General(CCINIClass & ini)
 		AIMaxAirNaval = ini.Get_Int(MOREQOL, "AIMaxAirNaval", 75);
 		AIGroundUnitSlowDown = ini.Get_Int(MOREQOL, "AIGroundUnitSlowDown", 98);
 		AIRefineryLimitOverwrite = ini.Get_Int(MOREQOL, "AIRefineryLimitOverwrite", 10);
-		// AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy): tank cash reserve knob.
-		AITankRushReservePercent = ini.Get_Int(MOREQOL, "AITankRushReservePercent", 100);
-		// AIBOOST 31.12 (user follow-up): FIX->MCV deferral tank threshold.
-		AITankRushMinTanksBeforeExpansion = ini.Get_Int(MOREQOL, "AITankRushMinTanksBeforeExpansion", 3);
+		// AIBOOST 31.12: AITankRushReservePercent / AITankRushMinTanksBeforeExpansion
+		// moved to STRATEGY_SETTINGS.INI [StrategySettings].
 
 		AISpeedRush = ini.Get_Int(MOREQOL, "AISpeedRush", 0);
 		AIDogHouseSpeed = ini.Get_Int(MOREQOL, "AIDogHouseSpeed", 1);

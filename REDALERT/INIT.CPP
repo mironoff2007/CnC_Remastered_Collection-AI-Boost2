@@ -328,11 +328,14 @@ bool Init_Game(int , char * [])
 	if (MoreQoLINI.Load(CCFileClass("AIBOOST.INI"), false)) {
 		Rule.Process(MoreQoLINI);
 	}
-	// AIBoost test flags: OPTIONAL separate AITESTFLAGS.INI ([AITestFlags]). Load() tolerates
-	// a missing file (false param); LoadTestFlags() resets all flags to their defaults when the
-	// file or the section is absent, so "no file" == "every feature enabled".
-	AITestFlagsINI.Load(CCFileClass("AITESTFLAGS.INI"), false);
-	Rule.LoadTestFlags(AITestFlagsINI);
+	// Strategy / LLM settings + AI test flags: OPTIONAL separate STRATEGY_SETTINGS.INI
+	// (formerly AITESTFLAGS.INI, renamed AIBOOST 31.12). Load() tolerates a missing file
+	// (false param); ProcessStrategySettings() / LoadTestFlags() reset everything to its
+	// compiled defaults when the file or a section is absent, so "no file" == "compiled
+	// defaults, every feature enabled".
+	StrategySettingsINI.Load(CCFileClass("STRATEGY_SETTINGS.INI"), false);
+	Rule.ProcessStrategySettings(StrategySettingsINI);
+	Rule.LoadTestFlags(StrategySettingsINI);
 
 	Session.MaxPlayers = Rule.MaxPlayers;
 

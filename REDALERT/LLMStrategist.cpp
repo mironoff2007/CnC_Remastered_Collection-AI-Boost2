@@ -8781,7 +8781,7 @@ static void StratApplyDirective(HouseClass* house)
 	// AIBoost 25.12 (user): the drop only runs where it makes sense. On a small
 	// land map (no water, enemy reachable on foot) Tanya walks with the tank
 	// wave instead of being flown by a Chinook - see StratTanyaDropJustified.
-	// AIBoost test flag (AITESTFLAGS.INI [AITestFlags] DisableTanyaDrop=true): the
+	// AIBoost test flag (STRATEGY_SETTINGS.INI [AITestFlags] DisableTanyaDrop=true): the
 	// Chinook drop operation is off - Tanya degrades to the on-foot walk attack
 	// (she keeps fighting on the ground; only the airdrop is suppressed).
 	if (!Rule.AITestDisableTanyaDrop && StratTanyaDropJustified(house)) {

@@ -248,8 +248,9 @@ CCINIClass RuleINI;
 CCINIClass AftermathINI;
 #endif
 CCINIClass MoreQoLINI;
-// AIBoost test flags: optional separate INI (AITESTFLAGS.INI). Absent file => defaults (all enabled).
-CCINIClass AITestFlagsINI;
+// Strategy / LLM settings + AI test flags: optional separate INI (STRATEGY_SETTINGS.INI,
+// formerly AITESTFLAGS.INI). Absent file => defaults (LM Studio off, all features enabled).
+CCINIClass StrategySettingsINI;
 
 /***************************************************************************
 **	This points to the benchmark objects that are allocated only if the

@@ -1065,7 +1065,7 @@ void HouseClass::AI(void)
 	if (!IsHuman) {
 		// SPEC 2026-12-30: one-shot start-of-match INFANTRY RUSH decision.
 		// Deliberately OUTSIDE the Rule.AIUseLLM gate below: the hard test flags
-		// in AITESTFLAGS.INI (ForceInfantryRush / DisableInfantryRush) must work
+		// in STRATEGY_SETTINGS.INI (ForceInfantryRush / DisableInfantryRush) must work
 		// even with the LLM disabled. The LLM path inside additionally requires
 		// AIUseLLM + AILLMApplyStrategy + AIStrategyMode==0 and only queries when
 		// the two starting bases are close (AILLMInfantryRushMaxBaseDist).
@@ -10416,7 +10416,7 @@ int HouseClass::AI_Infantry(void)
 					|| aibInfCashGate) {
 #endif
 
-					// AIBoost 26.12 (user): AIInfantryRush flag (AIBOOST.INI [AIBoost], default OFF).
+					// AIBoost 26.12 (user): AIInfantryRush flag (STRATEGY_SETTINGS.INI [StrategySettings], default OFF; moved out of AIBOOST.INI AIBOOST 31.12).
 					// OFF = garrison maintenance - the barracks keeps only a minimal defensive squad
 					// (up to 5 riflemen + 4 rocket soldiers, replenished from the LIVE counts when
 					// defenders die; at cap the weight is 0, so there is no infinite re-order) and
@@ -10670,7 +10670,7 @@ int HouseClass::AI_Aircraft(void)
 		// AIBoost 24.12 (user): NOT rebuilt while the LLM runs a pure ground rush -
 		// the two idle Chinooks of the 24.12 21:28 match were dead weight; the drop
 		// capability resumes with TANYA_DROP / any chinook-flagged directive.
-		// AIBoost test flag (AITESTFLAGS.INI [AITestFlags] DisableTanyaDrop=true): the
+		// AIBoost test flag (STRATEGY_SETTINGS.INI [AITestFlags] DisableTanyaDrop=true): the
 		// Chinook IS the Tanya-drop transport - no Chinook, no drop. Flag off (default)
 		// keeps the standing Chinook capability.
 		if (!Rule.AITestDisableTanyaDrop &&
@@ -13366,7 +13366,7 @@ void HouseClass::AI_UpdateLLMNavyAnalysis(void)
 		if (!warned) {
 			warned = true;
 			AILog.Log(AI_LOG_WARN, AI_MOD_AI_NAVY,
-				"AI_UpdateLLMNavyAnalysis: skipped for house %d - Rule.AIUseLLM is FALSE (check [AIBoost] in rules INI)",
+				"AI_UpdateLLMNavyAnalysis: skipped for house %d - Rule.AIUseLLM is FALSE (check STRATEGY_SETTINGS.INI [StrategySettings])",
 				(int)ID);
 		}
 		return;
@@ -13510,7 +13510,7 @@ static bool AI_ApplyInfantryRushDoctrine(HouseClass* house, bool force, const ch
 * one-shot start-of-match INFANTRY RUSH decision (deterministic).            *
 *                                                                              *
 *    Called every AI tick from HouseClass::AI for computer houses (OUTSIDE the*
-*    Rule.AIUseLLM gate so the AITESTFLAGS.INI hard flags work). Per-house    *
+*    Rule.AIUseLLM gate so STRATEGY_SETTINGS.INI hard flags work). Per-house  *
 *    state machine (all state lives in LLMStrategy.cpp module arrays, reset   *
 *    every match - HouseClass layout is frozen):                              *
 *      1. ForceInfantryRush test flag   -> apply the doctrine, close.          *
@@ -13545,7 +13545,7 @@ void HouseClass::AI_UpdateLLMRushAnalysis(void)
 	unsigned long now = (unsigned long)GetTickCount();
 	if (!LLMStrategy_RushThrottleOK((int)ID, now)) return;
 
-	// --- 1/2. Hard test flags (AITESTFLAGS.INI [AITestFlags]) ---------------
+	// --- 1/2. Hard test flags (STRATEGY_SETTINGS.INI [AITestFlags]) ---------
 	if (Rule.AITestForceInfantryRush) {
 		if (Rule.AITestDisableInfantryRush) {
 			AILog.Log(AI_LOG_WARN, AI_MOD_LLM,
@@ -13602,7 +13602,7 @@ void HouseClass::AI_UpdateLLMRushAnalysis(void)
 	}
 
 	// Close bases: ONE dice roll per house per match (AIInfantryRushChance
-	// percent, AIBOOST.INI [AIBoost], default 50). Yes -> INFANTRY_RUSH
+	// percent, STRATEGY_SETTINGS.INI [StrategySettings], default 50). Yes -> INFANTRY_RUSH
 	// doctrine (mode 5); no -> normal build order. The roll is logged so
 	// the action log shows exactly why a house did or did not rush.
 	if (Percent_Chance(Rule.AIInfantryRushChance)) {

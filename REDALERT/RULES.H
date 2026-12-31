@@ -75,9 +75,15 @@ class RulesClass {
 		bool Objects(CCINIClass & ini);
 		bool Difficulty(CCINIClass & ini);
 
-		// AIBoost test flags: read the OPTIONAL separate AITESTFLAGS.INI ([AITestFlags]).
+		// AIBoost test flags: read the OPTIONAL separate STRATEGY_SETTINGS.INI ([AITestFlags]).
 		// Missing file / section => flags keep their defaults (false = every feature enabled).
 		bool LoadTestFlags(CCINIClass & ini);
+
+		// AIBOOST 31.12: strategy / LM Studio (LLM) settings, moved out of AIBOOST.INI
+		// into the OPTIONAL separate STRATEGY_SETTINGS.INI ([StrategySettings] section;
+		// the same file also carries the [AITestFlags] section above). Missing file /
+		// section => keys keep their compiled defaults (LM Studio off).
+		bool ProcessStrategySettings(CCINIClass & ini);
 
 		//By Bast75
 		bool AIBoostDebug = false;
@@ -92,16 +98,18 @@ class RulesClass {
 		int AIStrategyMode = 0;
 		// AIBoost 26.12 (user): AIInfantryRush - OFF (default) keeps the AI barracks at a
 		// minimal defensive garrison (5 riflemen + 4 rocket soldiers, replenished on loss);
-		// ON = full infantry-rush spam (original heavy weights). Read from AIBOOST.INI.
+		// ON = full infantry-rush spam (original heavy weights). Read from
+		// STRATEGY_SETTINGS.INI [StrategySettings] (AIBOOST 31.12: moved out of AIBOOST.INI).
 		bool AIInfantryRush = false;
 		// AIBoost 26.12 (user): AITankWaveMin - the tank wave only leaves the base
 		// when this many combat vehicles are ready; below that they mass at home
 		// (no more single-tank trickles into the enemy). Default 4.
 		int AITankWaveMin = 4;
-		// AIBoost test flags - read from the OPTIONAL separate AITESTFLAGS.INI ([AITestFlags]
-		// section). Default false = feature ENABLED. If AITESTFLAGS.INI is absent (or the
+		// AIBoost test flags - read from the OPTIONAL separate STRATEGY_SETTINGS.INI
+		// ([AITestFlags] section; formerly AITESTFLAGS.INI, renamed AIBOOST 31.12).
+		// Default false = feature ENABLED. If STRATEGY_SETTINGS.INI is absent (or the
 		// section/key is missing) all three stay false, i.e. "no file" == "everything on".
-		// Set a key to true in AITESTFLAGS.INI to DISABLE that feature for testing.
+		// Set a key to true in STRATEGY_SETTINGS.INI to DISABLE that feature for testing.
 		bool AITestDisableTanyaDrop = false;          // Chinook + Tanya airdrop tactic (TANYA_DROP)
 		bool AITestDisableAlliedHelicopters = false;  // Allied Longbow (Apache gunship) helicopter wing
 		bool AITestDisableSovietPlanes = false;       // Soviet MiG attack-plane wing
@@ -155,7 +163,8 @@ class RulesClass {
 		fixed AIHarvesterMultiplier;
 		int AIHarvesterMemoryValue = 50;
 		// AIBoost 31.12: harvesters prefer valuable gem (crystal) fields over
-		// cheap gold ore (AIBOOST.INI [MOREQOL], see Goto_Tiberium).
+		// cheap gold ore (STRATEGY_SETTINGS.INI [StrategySettings], see Goto_Tiberium;
+		// moved out of AIBOOST.INI AIBOOST 31.12).
 		// AIBoost 31.12 fix (user: "не поехал он за кристаллами в центр"):
 		// default raised 3 -> 99 - gems are worth ~12x ore per cell (440 vs
 		// 35), so a gem field ANYWHERE inside the scan radius outranks a
