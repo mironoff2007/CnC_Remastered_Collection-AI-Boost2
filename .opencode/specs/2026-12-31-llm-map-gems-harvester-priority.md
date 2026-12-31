@@ -217,3 +217,42 @@ DRIVE.CPP:1126-1135); `Reduce_Wall` снимает оверлей — земля
    минуту: «sealed by indestructible terrain»).
 
 Сборка Release|Win32 (0 errors), DLL 1586176 bytes 21:53 задеплоена.
+
+## 8. Фикс 31.12 (4) — краш AV (write 0xFFFFFF80): переполнение статической таблицы `_offsets` в Goto_Clear_Spot
+
+Краш `aiboost-crash.log` #1 (2026-12-31 22:36:10): ACCESS_VIOLATION
+(C0000005), запись по адресу 0xFFFFFF80, fault addr REDALERT.DLL+0x108A5E.
+Стек разрешён нативным dbghelp-резолвером с PDB: `memset+0x5E` ←
+`StratHarvReachability` (UNIT.CPP:2599) ← `UnitClass::Goto_Tiberium` ←
+`Mission_Harvest` ← AI-тик. Регистры подтверждены дизассемблером:
+EDI=EBX=0xFFFFFF80 (=reach), ECX=0x3F80 (16384 = sizeof(bool)*128*128).
+
+**Причина (мина 2022 года + триггер 31.12):**
+1. `UnitClass::Goto_Clear_Spot` (UNIT.CPP:1721, коммит `ddd4f2e9`, май 2022,
+   патч MCV-скана): `static int _offsets[] = { 0 };` — массив на ОДИН
+   элемент (4 байта), но цикл заполнения пишет 394 инта (~1576 байт) в .data
+   при КАЖДОМ вызове. По PDB `_offsets` @ 0x104F9F04, `reach` @ 0x104F9F08,
+   `queue` @ 0x104F9F0C — переполнение бьёт ровно по статикам
+   `StratHarvReachability`: reach := -(MAP_CELL_W) = 0xFFFFFF80.
+   Терминатора 0 в таблице нет — сканы `while (*ptr)` (UNIT.CPP:1758/1774)
+   тоже убегали за пределы массива по .data в поиске нуля.
+2. Баг был латентным 4 года (в зоне переполнения не было критичных
+   данных), но коммит `d4be65b8` (FIX-31.12(2), BFS-достижимость харвестера)
+   поместил ЖИВЫЕ указатели в зону порчи — следующий тик харвестера вызвал
+   `memset(0xFFFFFF80, 0, 16384)` → AV. Сам `StratHarvReachability` корректен,
+   он — жертва.
+
+**Фиксы (UNIT.CPP):**
+1. `Goto_Clear_Spot`: массив получил реальный размер
+   `2 + 8*(MCVScanRange-1) + 1` = 395 интов + явный терминатор
+   `_offsets[k] = 0` (k == 394) для сканов `while (*ptr)`.
+2. `StratHarvReachability`: окно скана ограничено прямоугольником 128×128
+   (nidx индексирует булеву карту АБСОЛЮТНОЙ координатой `ny*MAP_CELL_W+nx` —
+   на широкой/смещённой карте возможен OOB read/write; хостинг-край
+   x0/y0/x1/y1 клампится к карте).
+3. Выделение `reach`/`queue` — `std::nothrow` + NULL-проверка: при неудаче
+   деградация в «без фильтра достижимости» (Goto_Tiberium трактует NULL как
+   absence-фильтра), а не `std::bad_alloc` внутри AI-тика.
+
+Сборка Release|Win32 (0 errors), DLL 1587200 bytes 23:36 задеплоена в папку
+мода, хэши DLL+PDB сверены.

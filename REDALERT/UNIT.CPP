@@ -99,6 +99,7 @@
 
 #include	"function.h"
 #include "COORDA.h"
+#include <new>	// AIBoost FIX-31.12(4): std::nothrow for StratHarvReachability buffers
 //#include "CFEDEBUG.H"
 
 extern void Logic_Switch_Player_Context(ObjectClass *object);
@@ -1717,8 +1718,21 @@ bool UnitClass::Goto_Clear_Spot(void)
 		//If value=10 -> it scans -10 left, 10 right, 10 up and 10 down
 		int k = 0;
 		int Loopy = 0;
-		int MCVScanRange = 50;
-		static int _offsets[] = { 0 };
+		const int MCVScanRange = 50;
+		/*
+		**	AIBoost FIX-31.12(4): this used to be `static int _offsets[] = { 0 };` -
+		**	a ONE-element array (4 bytes) that the fill loop below overruns by 393
+		**	ints (1572 bytes) into .data on EVERY call. Whatever statics the linker
+		**	placed after the array were smashed with scan offsets: on 31.12 22:36
+		**	those were StratHarvReachability's `reach`/`queue` pointers (they sat at
+		**	_offsets[1]/_offsets[2] per the PDB), reach became -(MAP_CELL_W) =
+		**	0xFFFFFF80 and the next harvester tick died in memset
+		**	(ACCESS_VIOLATION write to 0xFFFFFF80, aiboost-crash.log).
+		**	Correct size: 2 entries for the Loopy==0 ring + 8 per remaining ring,
+		**	plus one 0 terminator so the `while (*ptr)` scans below stop at the end
+		**	instead of running off through .data looking for a zero that never came.
+		*/
+		static int _offsets[2 + 8 * (MCVScanRange - 1) + 1];
 		while (Loopy < MCVScanRange) {
 			if (Loopy == 0) {
 				_offsets[k] = (MAP_CELL_W);
@@ -1746,6 +1760,7 @@ bool UnitClass::Goto_Clear_Spot(void)
 			}
 			Loopy++;
 		}
+		_offsets[k] = 0;	// 0-terminate the table (k == 394 == last slot) for the while (*ptr) scans
 
 		if (House->AllowExtraBaseAtWaypoint) {
 			//Loop through waypoints:
@@ -2591,8 +2606,18 @@ static const bool* StratHarvReachability(CELL start, UnitClass const* self)
 	static bool* reach = NULL;
 	static CELL* queue = NULL;
 	if (reach == NULL) {
-		reach = new bool[MAP_CELL_W * MAP_CELL_H];
-		queue = new CELL[MAP_CELL_W * MAP_CELL_H];
+		/*
+		**	AIBoost FIX-31.12(4): nothrow - a failed allocation degrades to "no
+		**	reachability filter" (Goto_Tiberium treats a NULL result as unfiltered),
+		**	never throws std::bad_alloc inside the AI tick.
+		*/
+		reach = new (std::nothrow) bool[MAP_CELL_W * MAP_CELL_H];
+		queue = new (std::nothrow) CELL[MAP_CELL_W * MAP_CELL_H];
+		if (reach == NULL || queue == NULL) {
+			delete[] reach; reach = NULL;
+			delete[] queue; queue = NULL;
+			return NULL;
+		}
 	}
 	memset(reach, 0, sizeof(bool) * MAP_CELL_W * MAP_CELL_H);
 
@@ -2602,9 +2627,21 @@ static const bool* StratHarvReachability(CELL start, UnitClass const* self)
 	int mapH = (int)Map.MapCellHeight;
 	if (mapW <= 0 || mapH <= 0) return NULL;
 
+	/*
+	**	AIBoost FIX-31.12(4): reach/queue are MAP_CELL_W*MAP_CELL_H arrays indexed by
+	**	the ABSOLUTE cell coordinate (ny * MAP_CELL_W + nx), so clamp the scan window
+	**	to the bitmap - on a wider or offset map nidx would otherwise run off the
+	**	heap blocks (OOB read/write).
+	*/
+	int x0 = (ox < 0) ? 0 : ox;
+	int y0 = (oy < 0) ? 0 : oy;
+	int x1 = ox + mapW;	if (x1 > MAP_CELL_W) x1 = MAP_CELL_W;
+	int y1 = oy + mapH;	if (y1 > MAP_CELL_H) y1 = MAP_CELL_H;
+	if (x0 >= x1 || y0 >= y1) return NULL;
+
 	int sx = Cell_X(start);
 	int sy = Cell_Y(start);
-	if (sx < ox || sy < oy || sx >= ox + mapW || sy >= oy + mapH) return NULL;
+	if (sx < x0 || sy < y0 || sx >= x1 || sy >= y1) return NULL;
 
 	static const int dx[4] = {1, -1, 0, 0};
 	static const int dy[4] = {0, 0, 1, -1};
@@ -2620,7 +2657,7 @@ static const bool* StratHarvReachability(CELL start, UnitClass const* self)
 		for (int dir = 0; dir < 4; dir++) {
 			int nx = cx + dx[dir];
 			int ny = cy + dy[dir];
-			if (nx < ox || ny < oy || nx >= ox + mapW || ny >= oy + mapH) continue;
+			if (nx < x0 || ny < y0 || nx >= x1 || ny >= y1) continue;
 			int nidx = ny * MAP_CELL_W + nx;
 			if (reach[nidx]) continue;
 			CELL nc = XY_Cell(nx, ny);
