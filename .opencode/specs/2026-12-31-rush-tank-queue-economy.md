@@ -93,6 +93,34 @@ AI_Infantry generic-блок (10210/10215, обе #ifdef-ветки): защит
   строится только когда касса позволяет и танкам, и FIX.
 - HouseClass layout frozen — только метод + локальные переменные, новых полей нет.
 
+### Фикс-ап 31.12 (фидбек юзера после первого деплоя): отсрочка FIX→MCV
+Юзер: «потерянный MCV / отсутствие ConYard восстанавливаются бесплатно — не надо,
+надо как у игрока; просто это FIX→MCV надо отложить немного после накопления
+танков, а на слишком маленьких картах можно и не делать».
+
+Изменения относительно первой итерации:
+- **Убрана «бесплатная» ветка восстановления MCV** (`HaveNoConYardAndNoMCV`):
+  теперь ВСЕ ветки MCV требуют `aibMcvCashOk` (деньги сверх резерва) — как у
+  игрока: перестройка платная. Ветка пропускает только tank-count/small-map гейт.
+- **Новый хелпер `AI_ExpansionChainAllowed()`** (HOUSE.H/HOUSE.CPP): вне раш-
+  системы (human/campaign/mode 5/нет ground-rush директивы) — всегда true (старое
+  поведение); под наземным рашем — false на маленьких картах (`LLMStrategist_IsSmallMap()`,
+  новый экспорт обёртка над static `StratIsSmallMap`, кэш на матч) и пока
+  `combatTanks < Rule.AITankRushMinTanksBeforeExpansion` (сумма LTANK+MTANK+MTANK2+HTANK,
+  тот же прецедент 3 танков, что и у гейта второго WEAP в AI_BuildOrderBlocked).
+- **Очередь FIX (блок repair bay, ~8312)**: `&& AI_ExpansionChainAllowed()`.
+- **Фаза 8 build order (~12417)**: то же условие — фаза ПРОПУСКАЕТСЯ пока цепочка
+  отложена, поэтому фазы 9/10 (PROC#4, WEAP#2) не заложники отложенной цепочки;
+  когда танки накопились, фаза 8 возобновляется и цепочка идёт в исходном порядке
+  26.12 (FIX → MCV → PROC#4 → WEAP#2). На малых картах фаза 8 не активна никогда.
+- **MCV-блок AI_Unit (~9410)**: `aibChainMCV` и 33%-ветка дополнительно требуют
+  `aibExpansionOk`; recovery-ветка — только деньги.
+- **Новая кнопка `AITankRushMinTanksBeforeExpansion`** (default 3, [MOREQOL],
+  RULES.H/CPP + AIBOOST.INI): 0 = без tank-гейта (только денежный).
+- Таблицы STRUCT_REPAIR в AI_Raise_Power/AI_Raise_Money (7280/7355) — очереди на
+  ПРОДАЖУ, не тронуты. `AI_BUILD_ORDER_DONE = 11`: второй FIX (stPhase=DONE)
+  фазово открыт после завершения цепочки, но проходит через новый гейт.
+
 ## Tasks
 - [x] T1. SPEC создан.
 - [x] T2. RULES.H/RULES.CPP: `AITankRushReservePercent` (default 100, [MOREQOL]).
@@ -106,6 +134,12 @@ AI_Infantry generic-блок (10210/10215, обе #ifdef-ветки): защит
 - [x] T9. Build Release|Win32 (0 errors).
 - [x] T10. Deploy DLL + INI в папку мода, сверить размеры/время.
 - [x] T11. Commit (SPEC-ID).
+- [x] T12. Фикс-ап: экспорт `LLMStrategist_IsSmallMap()` (LLMStrategist.cpp/h).
+- [x] T13. Фикс-ап: кнопка `AITankRushMinTanksBeforeExpansion` (RULES.H/CPP + INI).
+- [x] T14. Фикс-ап: `AI_ExpansionChainAllowed()` (HOUSE.H/CPP) + гейты FIX-очереди,
+      фазы 8 и MCV-блока; убрана бесплатная recovery-ветка MCV.
+- [x] T15. Фикс-ап: Build Release|Win32 + деплой DLL/INI.
+- [x] T16. Фикс-ап: Commit + push.
 
 ## Verification
 - Компиляция Release|Win32 без ошибок.

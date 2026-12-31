@@ -577,6 +577,12 @@ class HouseClass {
 		// structures, expansion MCVs and non-defensive infantry may only be
 		// queued from the surplus above it, so the tank queue never starves.
 		int AI_TankRushReserve(void) const;
+		// AIBOOST 31.12 (user follow-up): FIX->MCV expansion deferral gate. True
+		// when the repair depot + expansion MCV chain may be queued: outside the
+		// ground-rush system always (old behaviour); under a rush only after
+		// Rule.AITankRushMinTanksBeforeExpansion combat tanks are fielded, and
+		// never on small maps.
+		bool AI_ExpansionChainAllowed(void) const;
 		// Watchdog helpers: true if any live building of this house can produce the
 		// given RTTI, respectively is currently producing an object of that RTTI.
 		// Used to detect stale Build*/InProduction state after a producer dies.

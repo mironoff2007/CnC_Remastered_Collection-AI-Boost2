@@ -3365,6 +3365,17 @@ static bool StratIsSmallMap(void)
 }
 
 //----------------------------------------------------------------------------
+// AIBoost 31.12 (user follow-up): the FIX->MCV deferral (HOUSE.CPP
+// AI_ExpansionChainAllowed) needs the small-map classification outside the
+// strategist module - "на слишком маленьких картах можно и не делать". Thin
+// exported wrapper over the per-match cached StratIsSmallMap.
+//----------------------------------------------------------------------------
+bool LLMStrategist_IsSmallMap(void)
+{
+	return(StratIsSmallMap());
+}
+
+//----------------------------------------------------------------------------
 // AIBoost 31.12 (user): "искать окно для атаки на базу" - the wave must not
 // slam into the strongest wall / turret line. Scan a Chebyshev ring (radius
 // 4..16 cells) around the enemy base for a ground-passable cell that is NOT

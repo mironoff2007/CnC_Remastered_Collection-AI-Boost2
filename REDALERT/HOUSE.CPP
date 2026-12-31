@@ -3373,6 +3373,33 @@ int HouseClass::AI_TankRushReserve(void) const
 }
 
 /*
+**	AIBOOST 31.12 (user follow-up on the 18:04 bankruptcy fix): FIX->MCV
+**	expansion deferral. "не надо [бесплатного восстановления], надо как у
+**	игрока, просто это FIX->MCV надо отложить немного после накопления
+**	танков, а на слишком маленьких картах можно и не делать". Under an
+**	active ground rush:
+**	  - small maps NEVER build the chain (bases sit within one march; the
+**	    depot + MCV only delay the tank stream);
+**	  - otherwise the chain waits until Rule.AITankRushMinTanksBeforeExpansion
+**	    combat tanks are fielded - the same unit sum / 3-tank precedent as the
+**	    second-war-factory gate in AI_BuildOrderBlocked.
+**	Outside the rush system (human / campaign / infantry rush / no ground-rush
+**	directive) the answer is always true = old behaviour. The cash half stays
+**	in AI_TankRushReserve / the AI_Building surplus filter: even once allowed,
+**	FIX and the expansion MCV are paid from the surplus, like the player.
+=============================================================================================*/
+bool HouseClass::AI_ExpansionChainAllowed(void) const
+{
+	if (IsHuman || Session.Type == GAME_NORMAL) return(true);
+	if (AIPersonalStrategyMode == 5) return(true);
+	if (!LLMStrategist_GroundRushActive()) return(true);
+	if (LLMStrategist_IsSmallMap()) return(false);
+	int tanks = (int)UQuantity[UNIT_LTANK] + (int)UQuantity[UNIT_MTANK]
+				+ (int)UQuantity[UNIT_MTANK2] + (int)UQuantity[UNIT_HTANK];
+	return(tanks >= Rule.AITankRushMinTanksBeforeExpansion);
+}
+
+/*
 **	NOTE: BuildingTypeClass::ToBuild uses the *type* RTTI values (RTTI_BUILDINGTYPE,
 **	RTTI_UNITTYPE, RTTI_VESSELTYPE, RTTI_INFANTRYTYPE, RTTI_AIRCRAFTTYPE), while
 **	TechnoClass::What_Am_I() returns the *instance* values (RTTI_BUILDING, RTTI_UNIT, ...).
@@ -8309,7 +8336,12 @@ int HouseClass::AI_Building(void)
 		//repair bay
 		// AIBoost rigid build order: the repair bay (phase 7, Service Depot / MCV prereq)
 		// waits for the dock and the second refinery.
-		if (BQuantity[STRUCT_REPAIR] < AIRepairBayLimit && !AI_BuildOrderBlocked(STRUCT_REPAIR)) {
+		// AIBOOST 31.12 (user follow-up): under a ground rush the depot waits for
+		// the tank accumulation and never appears on small maps
+		// (AI_ExpansionChainAllowed); phase 8 of the build order defers with it,
+		// so PROC#4 / WEAP#2 are not held hostage by the deferred chain.
+		if (BQuantity[STRUCT_REPAIR] < AIRepairBayLimit && !AI_BuildOrderBlocked(STRUCT_REPAIR)
+			&& AI_ExpansionChainAllowed()) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_REPAIR);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 				choiceptr = BuildChoice.Alloc();
@@ -9402,18 +9434,25 @@ int HouseClass::AI_Unit(void)
 		// production requires it. The ==1 test (instead of the doctrine limit)
 		// guarantees exactly ONE extra MCV: no runaway base expansion, and a lost
 		// MCV is rebuilt.
-		// AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy): under a ground
-		// rush the expansion MCV is only queued from the surplus above the tank
-		// cash reserve - the 31.12 18:04 match burned the FIX+MCV chain on credit
-		// while the tank doctrine held the factory. The base-recovery MCV (no
-		// ConYard and no MCV in hand) and the naval expansion MCV stay exempt.
+		// AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy + user
+		// follow-up): under a ground rush the MCV is never free. The expansion
+		// MCV (deterministic chain + 33% branch) additionally waits for
+		// AI_ExpansionChainAllowed() - the FIX->MCV chain is deferred until the
+		// tanks accumulate and never happens on small maps. The base-recovery
+		// MCV (no ConYard and no MCV in hand) is NO LONGER exempt from the cash
+		// reserve either ("как у игрока" - the player pays for the rebuild
+		// too); it only skips the tank-count / small-map gate. The naval
+		// expansion MCV stays exempt (separate doctrine).
 		int aibMcvReserve = AI_TankRushReserve();
 		bool aibMcvCashOk = (aibMcvReserve <= 0)
 			|| (Available_Money() >= (int)(UnitTypeClass::As_Reference(UNIT_MCV).Cost_Of() * CostBias) + aibMcvReserve);
+		bool aibExpansionOk = AI_ExpansionChainAllowed();
 		bool aibChainMCV = (Session.Type != GAME_NORMAL) && (int)BQuantity[STRUCT_REPAIR] > 0
 			&& ((UQuantity[UNIT_MCV] + BQuantity[STRUCT_CONST]) == 1)
-			&& NotAtConYardLimit && MCVProductionIsPossible && aibMcvCashOk;
-		if (NavalMCVRequested || aibChainMCV || (MCVProductionIsPossible && NotAtConYardLimit && (HaveNoConYardAndNoMCV || (aibMcvCashOk && Percent_Chance(33))))) {
+			&& NotAtConYardLimit && MCVProductionIsPossible && aibMcvCashOk && aibExpansionOk;
+		if (NavalMCVRequested || aibChainMCV
+			|| (MCVProductionIsPossible && NotAtConYardLimit && aibMcvCashOk
+				&& (HaveNoConYardAndNoMCV || (aibExpansionOk && Percent_Chance(33))))) {
 			BuildUnit = UNIT_MCV;
 			return(TICKS_PER_SECOND);
 		}
@@ -12414,7 +12453,13 @@ int HouseClass::AI_Build_Order_Phase(void) const
 		if (AIRefineryLimit >= 3 && refHave < 3 && !Is_Build_Banned(STRUCT_REFINERY)) return(7);
 		// Phase 8: repair bay (Service Depot) - the MCV prerequisite (AI_Unit
 		// queues the MCV deterministically once the depot exists).
-		if (AIRepairBayLimit > 0 && (int)BQuantity[STRUCT_REPAIR] < 1 && !Is_Build_Banned(STRUCT_REPAIR)) return(8);
+		// AIBOOST 31.12 (user follow-up): under a ground rush this phase is
+		// SKIPPED until the tanks accumulate (and skipped entirely on small
+		// maps), so phases 9/10 (PROC#4, WEAP#2) keep flowing while the FIX->MCV
+		// chain waits; once AI_ExpansionChainAllowed() flips, phase 8 resumes
+		// and the chain proceeds in the original 26.12 order.
+		if (AIRepairBayLimit > 0 && (int)BQuantity[STRUCT_REPAIR] < 1 && !Is_Build_Banned(STRUCT_REPAIR)
+			&& AI_ExpansionChainAllowed()) return(8);
 		// Phase 9: FOURTH ore refinery (after the MCV).
 		if (AIRefineryLimit >= 4 && refHave < 4 && !Is_Build_Banned(STRUCT_REFINERY)) return(9);
 		// Phase 10: second war factory.

@@ -205,6 +205,14 @@ class RulesClass {
 		// to 9 while the tank doctrine held the factory). 0 = reserve disabled
 		// (old behaviour); 100 = the full main tank cost.
 		int AITankRushReservePercent = 100;
+		// AIBOOST 31.12 (user follow-up): FIX->MCV expansion deferral. Under a
+		// ground rush the repair depot + expansion MCV ("потом ремонтный завод,
+		// еще mcv") wait until this many combat tanks are fielded - "отложить
+		// немного после накопления танков, как у игрока". Same sum / 3-tank
+		// precedent as the second-war-factory gate (AI_BuildOrderBlocked).
+		// Small maps skip the chain entirely. 0 = no tank requirement (cash
+		// gate only).
+		int AITankRushMinTanksBeforeExpansion = 3;
 
 		//Basic (Ground war)
 		int AIDogHouseLimitBasic = 2;

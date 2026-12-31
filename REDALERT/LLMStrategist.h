@@ -143,6 +143,11 @@ bool LLMStrategist_AIChronoTrapOwns(HouseClass* house);
 // the directive still reads TANK_RUSH (tanks keep being built for defence).
 bool LLMStrategist_GroundRushActive(void);
 
+// AIBoost 31.12: small-map classification exported for the production gates
+// (HOUSE.CPP AI_ExpansionChainAllowed defers / skips the FIX->MCV chain on
+// small maps). Per-match cached; false until the map is loaded.
+bool LLMStrategist_IsSmallMap(void);
+
 // Island-map detection ("они по сути разделены на островах"): a land BFS from
 // our base to the enemy base. True when NO passable land path exists, i.e. the
 // bases are water-separated and the match must be played through the air and

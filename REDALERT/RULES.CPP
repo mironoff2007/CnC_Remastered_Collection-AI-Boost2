@@ -753,6 +753,8 @@ bool RulesClass::General(CCINIClass & ini)
 		AIRefineryLimitOverwrite = ini.Get_Int(MOREQOL, "AIRefineryLimitOverwrite", 10);
 		// AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy): tank cash reserve knob.
 		AITankRushReservePercent = ini.Get_Int(MOREQOL, "AITankRushReservePercent", 100);
+		// AIBOOST 31.12 (user follow-up): FIX->MCV deferral tank threshold.
+		AITankRushMinTanksBeforeExpansion = ini.Get_Int(MOREQOL, "AITankRushMinTanksBeforeExpansion", 3);
 
 		AISpeedRush = ini.Get_Int(MOREQOL, "AISpeedRush", 0);
 		AIDogHouseSpeed = ini.Get_Int(MOREQOL, "AIDogHouseSpeed", 1);
