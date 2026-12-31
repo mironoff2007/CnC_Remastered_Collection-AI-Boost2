@@ -448,6 +448,8 @@ bool RulesClass::ProcessStrategySettings(CCINIClass & ini)
 		AIStrikeSamMarginPerSite = 2;
 		AITankRushReservePercent = 100;
 		AITankRushMinTanksBeforeExpansion = 3;
+		AIDropAirMaxDist = 30;
+		AIDropAirMinDefenses = 2;
 		AIUseLLM = false;
 		AILLMDebug = false;
 		AILLMSendMapImage = true;
@@ -457,6 +459,7 @@ bool RulesClass::ProcessStrategySettings(CCINIClass & ini)
 		AILLMOnlyNavyMinWaterPercent = 10;
 		AILLMInfantryRushMaxBaseDist = 40;
 		AIInfantryRushChance = 50;
+		AITankFallbackWaves = 2;
 		AILLMEndpoint[0] = 0;
 		AILLMModel[0] = 0;
 		AILLMApiKey[0] = 0;
@@ -481,6 +484,23 @@ bool RulesClass::ProcessStrategySettings(CCINIClass & ini)
 	AITankRushReservePercent = ini.Get_Int(STRATEGY, "AITankRushReservePercent", 100);
 	// AIBOOST 31.12 (user follow-up): FIX->MCV deferral tank threshold.
 	AITankRushMinTanksBeforeExpansion = ini.Get_Int(STRATEGY, "AITankRushMinTanksBeforeExpansion", 3);
+	// SPEC 2027-01-01 (user: "сократи до 2х волн, потом танковый раш" +
+	// "AIB_TANK_FALLBACK_WAVES вынеси в ini"): the number of infantry waves
+	// before the mode-5 tank fallback arms. Clamped to >= 1 (0 waves would
+	// pivot to armor before a single wave leaves).
+	AITankFallbackWaves = ini.Get_Int(STRATEGY, "AITankFallbackWaves", 2);
+	if (AITankFallbackWaves < 1) {
+		AILog.Log(AI_LOG_WARN, AI_MOD_RULES,
+			"RulesClass::ProcessStrategySettings: AITankFallbackWaves=%d invalid - clamped to 1",
+			AITankFallbackWaves);
+		AITankFallbackWaves = 1;
+	}
+	// SPEC 2027-01-01 (strategy pipeline): the deterministic Tanya-drop delivery
+	// algorithm (no LLM): AIR when the bases are farther apart than
+	// AIDropAirMaxDist cells OR the enemy holds >= AIDropAirMinDefenses defensive
+	// structures; GROUND (Tanya walks with the wave) otherwise.
+	AIDropAirMaxDist = ini.Get_Int(STRATEGY, "AIDropAirMaxDist", 30);
+	AIDropAirMinDefenses = ini.Get_Int(STRATEGY, "AIDropAirMinDefenses", 2);
 
 	// --- LM Studio (LLM) strategy analysis (moved from AIBOOST.INI [AIBoost]) ---
 	AIUseLLM = ini.Get_Bool(STRATEGY, "AIUseLLM", false);
@@ -509,8 +529,8 @@ bool RulesClass::ProcessStrategySettings(CCINIClass & ini)
 		AILLMModel[0] ? AILLMModel : "(empty)",
 		AILLMApiKey[0] ? 1 : 0);
 	AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
-		"RulesClass::ProcessStrategySettings: LLM config -> timeout_ms=%d max_tokens=%d only_navy_min_water=%d%% infantry_rush_max_base_dist=%d infantry_rush_chance=%d%% AIStrategyMode=%d AIInfantryRush=%d AITankWaveMin=%d (navy + infantry-rush analyses are ONE-TIME at map start)",
-		AILLMTimeoutMs, AILLMMaxTokens, AILLMOnlyNavyMinWaterPercent, AILLMInfantryRushMaxBaseDist, AIInfantryRushChance, AIStrategyMode, AIInfantryRush ? 1 : 0, AITankWaveMin);
+		"RulesClass::ProcessStrategySettings: LLM config -> timeout_ms=%d max_tokens=%d only_navy_min_water=%d%% infantry_rush_max_base_dist=%d infantry_rush_chance=%d%% AIStrategyMode=%d AIInfantryRush=%d AITankWaveMin=%d drop_air_max_dist=%d drop_air_min_defenses=%d tank_fallback_waves=%d (navy + infantry-rush analyses are ONE-TIME at map start)",
+		AILLMTimeoutMs, AILLMMaxTokens, AILLMOnlyNavyMinWaterPercent, AILLMInfantryRushMaxBaseDist, AIInfantryRushChance, AIStrategyMode, AIInfantryRush ? 1 : 0, AITankWaveMin, AIDropAirMaxDist, AIDropAirMinDefenses, AITankFallbackWaves);
 
 	if (!AIUseLLM) {
 		AILog.Log(AI_LOG_WARN, AI_MOD_LLM,

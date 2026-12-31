@@ -1016,7 +1016,12 @@ extern void Recalculate_Placement_Distances();
 // fbe62084); it resets to zero on process restart / save load, which is
 // acceptable - the fallback simply re-arms after that many more waves.
 // ---------------------------------------------------------------------------
-#define AIB_TANK_FALLBACK_WAVES 3
+// SPEC 2027-01-01 (user): "сократи до 2х волн, потом танковый раш" - the
+// infantry-rush doctrine pivots to armor after TWO waves instead of three.
+// SPEC 2027-01-01 (user): "AIB_TANK_FALLBACK_WAVES вынеси в ini" - the
+// threshold now lives in STRATEGY_SETTINGS.INI [StrategySettings] as
+// AITankFallbackWaves (default 2, clamped to >= 1 in ProcessStrategySettings).
+#define AIB_TANK_FALLBACK_WAVES Rule.AITankFallbackWaves
 // AIBOOST 31.12 (user, round 7): "волну надо не растягивать, их надо иногда
 // подсобирать в кучу, бегут с разной скоростью" - every AIB_RALLY_PERIOD
 // seconds the hammer opens a one-second rally window (stateless timing via
@@ -1024,6 +1029,10 @@ extern void Recalculate_Placement_Distances();
 #define AIB_RALLY_PERIOD 20 // seconds
 static int  aibRushWavesSent[HOUSE_COUNT] = {0};
 static bool aibTankFallbackAnnounced[HOUSE_COUNT] = {false};
+// SPEC 2027-01-01 (strategy pipeline): one-shot log mask for the mode-5 release
+// (tank fallback + radar -> back to the dynamic game). Module array because the
+// HouseClass layout is frozen.
+static bool aibRushReleased[HOUSE_COUNT] = {false};
 
 static inline bool AIB_TankFallback(HouseClass * house) {
 	return (house != NULL && house->ID >= 0 && house->ID < HOUSE_COUNT &&
@@ -1070,6 +1079,12 @@ void HouseClass::AI(void)
 		// AIUseLLM + AILLMApplyStrategy + AIStrategyMode==0 and only queries when
 		// the two starting bases are close (AILLMInfantryRushMaxBaseDist).
 		AI_UpdateLLMRushAnalysis();
+		// SPEC 2027-01-01 (strategy pipeline): the deterministic Tanya-drop delivery
+		// advice (2nd war factory + radar trigger; base distance + enemy defensive
+		// structures -> AIR Chinook drop or GROUND walk). Deliberately OUTSIDE the
+		// Rule.AIUseLLM gate below - user: "дроп выбирает чисто алгоритм (дистанция+
+		// доты, без LLM)". Throttled internally to one evaluation per ~5 s per house.
+		LLMStrategist_UpdateDropAdvice(this);
 	}
 	if (!IsHuman && Rule.AIUseLLM) {
 		// One-time global tactic decision (play navy or not): ALWAYS request the
@@ -8409,7 +8424,14 @@ int HouseClass::AI_Building(void)
 		// AIBoost test flags: the air-combat term only feeds the Allied Longbow wing
 		// (DisableAlliedHelicopters), the Chinook/Tanya terms and the water-separated
 		// drop route only feed the drop tactic (DisableTanyaDrop).
-		if (((BQuantity[STRUCT_CAMOPILLBOX] + BQuantity[STRUCT_PILLBOX]) > 0 ||
+		// SPEC 2027-01-01 (user, match 01.01 01:39): Soviet houses NEVER use this
+		// allied pad gate - the 01:39 match (USSR house 13) built 4 helipads
+		// through it (WantsAirCombat + WantsTanyaDrop + water-separated, cap
+		// AIHelipadAlliedLimit >= 3) while the agreed doctrine is ONE Soviet
+		// support pad (the cap-1 gate below). User: "для ссср только одна нужна".
+		bool aibAlliedPadGate = !(ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD);
+		if (aibAlliedPadGate &&
+			((BQuantity[STRUCT_CAMOPILLBOX] + BQuantity[STRUCT_PILLBOX]) > 0 ||
 			(!Rule.AITestDisableAlliedHelicopters && LLMStrategist_WantsAirCombat()) ||
 			(!Rule.AITestDisableTanyaDrop && (LLMStrategist_WantsChinookTanya() || LLMStrategist_WantsTanyaDrop())) ||
 			(!Rule.AITestDisableTanyaDrop && LLMStrategist_BasesWaterSeparated(this)))
@@ -9799,6 +9821,20 @@ int HouseClass::AI_Vessel(void)
 		}
 	}
 
+	// SPEC 2027-01-01 (user, match 01.01 01:39): drop-cargo priority. Under the
+	// algorithmic AIR drop advice with the Chinook already up but the Tanya
+	// payload still missing (< 2), the dock must NOT spend the economy on a fleet
+	// - the 01:39 match burned everything on 7 LST + 10 subs + 10 POWER while the
+	// Chinook stood payload-less and Tanya (1500) stayed unaffordable. Naval
+	// production resumes as soon as the cargo is assembled or the advice flips.
+	// The barracks requirement prevents a deadlock when no barracks survives.
+	if (!IsHuman && LLMStrategist_DropAdviceAir(this)
+		&& (int)AQuantity[AIRCRAFT_TRANSPORT] > 0
+		&& (int)IQuantity[INFANTRY_TANYA] < 2
+		&& (BQuantity[STRUCT_BARRACKS] > 0 || BQuantity[STRUCT_TENT] > 0)) {
+		return(TICKS_PER_SECOND);
+	}
+
 	if (BuildVessel != VESSEL_NONE) return(TICKS_PER_SECOND);
 
 	//If vessel is in production, skip - Mini Franki
@@ -10480,7 +10516,8 @@ int HouseClass::AI_Infantry(void)
 						// AIBoost 26.12 (user, nuance 1): engineers LOCKED (0) in garrison mode - the
 						// 26.12 07:36 match queued 5 of them (2500) while the tanks starved.
 						// TANYA_DROP / PHASE_INFILTRATION unlocks them with the original support weight.
-						if (aibGarrison && !LLMStrategist_WantsTanyaDrop()) {
+						// SPEC 2027-01-01: the algorithmic AIR drop advice unlocks them too.
+						if (aibGarrison && !LLMStrategist_WantsTanyaDrop() && !LLMStrategist_DropAdviceAir(this)) {
 							break;
 						}
 						if ((int)IQuantity[INFANTRY_RENOVATOR] < Rule.AIMaxEngineers) {
@@ -10494,8 +10531,14 @@ int HouseClass::AI_Infantry(void)
 						// after the TANK_RUSH directive arrived, and she costs a tank.
 						// TANYA_GROUND keeps her (she walks with the wave); TANYA_DROP
 						// (GroundRushActive false) keeps the drop payload.
+						// SPEC 2027-01-01 (strategy pipeline): the deterministic drop
+						// advice (2nd WF + radar trigger) unlocks Tanya production under
+						// a ground-rush directive too: AIR -> she is the Chinook payload,
+						// GROUND -> she walks with the wave (StratOrderTanyaWalk runs
+						// under every directive).
 						if (LLMStrategist_GroundRushActive()
-							&& !LLMStrategist_StrategyIs(LLM_STRAT_TANYA_GROUND)) {
+							&& !LLMStrategist_StrategyIs(LLM_STRAT_TANYA_GROUND)
+							&& LLMStrategist_DropAdvice(this) < 0) {
 							break;
 						}
 						// Tanya is dual-role: she fights on the ground like normal infantry
@@ -10507,7 +10550,16 @@ int HouseClass::AI_Infantry(void)
 						if (LLMStrategist_WantsTanyaGround(this) && (int)IQuantity[INFANTRY_TANYA] < 6) {
 							typetrack[count].Value = 20;
 						} else if (!IsHuman && (int)IQuantity[INFANTRY_TANYA] < 4) {
-							typetrack[count].Value = (LLMStrategist_WantsTanyaDrop() || LLMStrategist_WantsChinookTanya()) ? 18 : 6;
+							// SPEC 2027-01-01 (user, match 01.01 01:39): under the
+							// algorithmic AIR drop advice with the Chinook already up,
+							// Tanya IS the win condition - weight 30 so she outranks
+							// engineers (8) / support infantry and the barracks never
+							// starves her. The 01:39 match queued 10 engineers and ONE
+							// Tanya, 16 s before the match ended; the Chinook stood
+							// payload-less the whole time.
+							typetrack[count].Value =
+								(LLMStrategist_DropAdviceAir(this) && (int)AQuantity[AIRCRAFT_TRANSPORT] > 0 && (int)IQuantity[INFANTRY_TANYA] < 2) ? 30 :
+								((LLMStrategist_WantsTanyaDrop() || LLMStrategist_WantsChinookTanya() || LLMStrategist_DropAdviceAir(this)) ? 18 : 6);
 						} else if ((int)IQuantity[INFANTRY_TANYA] < 2) {
 							typetrack[count].Value = 2;
 						}
@@ -10674,8 +10726,21 @@ int HouseClass::AI_Aircraft(void)
 		// Chinook IS the Tanya-drop transport - no Chinook, no drop. Flag off (default)
 		// keeps the standing Chinook capability.
 		if (!Rule.AITestDisableTanyaDrop &&
-			(!LLMStrategist_GroundRushActive() || llmWantTransport) &&
+			// SPEC 2027-01-01 (strategy pipeline): the deterministic drop advice
+			// (2nd WF + radar; distance + enemy defenses -> AIR) unlocks the standing
+			// Chinook even under a ground-rush directive - the algorithm owns the
+			// drop decision, the LLM does not.
+			(!LLMStrategist_GroundRushActive() || llmWantTransport || LLMStrategist_DropAdviceAir(this)) &&
 			BQuantity[STRUCT_HELIPAD] > 0 &&
+			// SPEC 2027-01-01 (user, match 01.01 01:39): the drop chain is
+			// radar -> tech centre -> helipad -> Chinook + Tanya. The 01:39 match
+			// queued the Chinook 4 minutes BEFORE the tech centre even started
+			// (the strategic-target chain waits for the full ordered buildout and
+			// the navy overbuild), and the transport stood payload-less for the
+			// rest of the match. Under the drop doctrine the Chinook now waits for
+			// the faction tech centre (unless the tech centre is build-banned).
+			(BQuantity[(ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD) ? STRUCT_SOVIET_TECH : STRUCT_ADVANCED_TECH] > 0
+				|| Is_Build_Banned((ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD) ? STRUCT_SOVIET_TECH : STRUCT_ADVANCED_TECH)) &&
 			(int)AQuantity[AIRCRAFT_TRANSPORT] < 1 &&
 			aibHarvOk &&
 			Available_Money() >= (int)AircraftTypeClass::As_Reference(AIRCRAFT_TRANSPORT).Cost_Of() &&
@@ -14005,6 +14070,24 @@ void HouseClass::AI_CalcDynamics(void)
 		7: Defender, all factories max 1, but 3x defense buildings like turrets, teslacoils, etc.
 
 		***/
+		// SPEC 2027-01-01 (strategy pipeline): mode-5 release ("tank fallback как
+		// сейчас + разблокировка по триггеру"). The dice-rolled infantry-rush
+		// doctrine used to be a life-long lock (barracks-only; WF / helipads /
+		// defences = 0). Once the rush has sent its waves (AIB_TankFallback:
+		// 3 waves -> the tank pivot) AND the radar is up, the house returns to the
+		// full dynamic game: second war factory, late-game air wing (2nd WF +
+		// radar trigger), superweapons and the LLM strategy layer.
+		if (AIPersonalStrategyMode == 5 && LLMStrategy_RushApplied((int)ID)
+			&& AIB_TankFallback(this) && BQuantity[STRUCT_RADAR] > 0) {
+			if (!aibRushReleased[ID]) {
+				aibRushReleased[ID] = true;
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+					"AI_CalcDynamics: house=%d infantry-rush RELEASED (tank fallback + radar) -> mode 1 dynamic game (WF2 / air wing / superweapons / LLM open)",
+					(int)ID);
+			}
+			AIPersonalStrategyMode = 1;
+		}
+
 		//We overwrite the limits depending on the strategy the house has:
 
 		//Default dynamic game like we always have/had
@@ -14410,7 +14493,14 @@ void HouseClass::AI_StrategySwitcher(void)
 
 	/*
 	This allowes the AI to select a random strategy to use for a house.
-	0: Not set, the AI is allowed to select a random one
+	0: Not set - SPEC 2027-01-01 (strategy pipeline): the DEFAULT is mode 1
+	   ("всегда танковый раш стратегия": dynamic build with the phase order
+	   power -> barracks -> refinery -> war factory; the barracks ALWAYS exist
+	   and the support infantry shields the base "без нагрузки на экономику",
+	   while the LLM TANK_RUSH directive drives the tank stream). The old
+	   Random_Pick(1,7) lottery is GONE - the hard doctrines (3/4/5/6/7) are
+	   reachable only via the INI pin, the dice infantry-rush (mode 5, AIInfantryRushChance)
+	   or the LLM navy pick (useNavy -> mode 3).
 	1: Default dynamic strategy like we always have/had
 	2: Default dynamic strategy like we always have/had but with naval allowed not to wait for human
 	3: Naval rush. Build naval, no barracks/tents, warfactories or air stuff
@@ -14433,14 +14523,17 @@ void HouseClass::AI_StrategySwitcher(void)
 	else {
 		bool SetOtherStrategy = true;
 		while (SetOtherStrategy) {
-			if (Rule.AIStrategyMode == 0 && AIPersonalStrategyMode == 0) { //random selection didn't run yet
+			if (Rule.AIStrategyMode == 0 && AIPersonalStrategyMode == 0) { //default selection didn't run yet
 				SetOtherStrategy = true;
-				AIPersonalStrategyMode = Random_Pick(1, 7); //Select a new random.
+				// SPEC 2027-01-01 (strategy pipeline): default mode 1 (dynamic
+				// tank-rush opening via the LLM directive), NOT Random_Pick(1,7).
+				AIPersonalStrategyMode = 1;
 			}
 			else if (AIDetectedNavalWar && (AIPersonalStrategyMode == 5 || AIPersonalStrategyMode == 6)
 				&& !LLMStrategy_RushApplied((int)ID)) { // ground rushes don't combine with naval wars because of possible islands, re-random selection (SPEC 2026-12-30: an APPLIED infantry-rush doctrine is locked and must survive)
 				SetOtherStrategy = true;
-				AIPersonalStrategyMode = Random_Pick(1, 7); //Select a new random.
+				// SPEC 2027-01-01: the re-roll lands on the same default (mode 1).
+				AIPersonalStrategyMode = 1;
 			}
 			else if (!AIDetectedNavalWar && AIPersonalStrategyMode == 3) {
 				//AI uses naval rush, but human currently not.

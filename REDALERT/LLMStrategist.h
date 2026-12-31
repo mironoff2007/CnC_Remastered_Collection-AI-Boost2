@@ -154,6 +154,22 @@ bool LLMStrategist_IsSmallMap(void);
 // the sea. Cached per match; false until both bases are placed.
 bool LLMStrategist_BasesWaterSeparated(HouseClass* house);
 
+// SPEC 2027-01-01 (strategy pipeline): the deterministic Tanya-drop delivery
+// algorithm - NO LLM (user: "дроп тани по воздуху или по земле по алгоритмам
+// расстояния и наличия дотов вышек огненных"). Updated per house every ~5 s
+// from HouseClass::AI (outside the Rule.AIUseLLM gate). Values:
+//   -1 = no advice (midgame trigger not reached: 2nd war factory + radar)
+//    0 = GROUND - Tanya walks with the tank wave (StratOrderTanyaWalk)
+//    1 = AIR    - Chinook drop (Chinook/Tanya production unlocked, drop op runs)
+// AIR when the bases are water-separated, farther apart than
+// Rule.AIDropAirMaxDist cells (Chebyshev), or the enemy holds at least
+// Rule.AIDropAirMinDefenses defensive structures (pillbox / gun turret /
+// flame tower / tesla coil).
+void LLMStrategist_UpdateDropAdvice(HouseClass* house);
+int  LLMStrategist_DropAdvice(HouseClass* house);   // -1 / 0 / 1
+bool LLMStrategist_DropAdviceAir(HouseClass* house);
+bool LLMStrategist_DropAdviceGround(HouseClass* house);
+
 // AIBoost 28.12.2026 (user: "ПОСТОЯННО ЗАГРУЖАЮТСЯ И РАЗГРУЖАЮТСЯ"): ownership
 // predicates for the amphibious op, consumed by the vanilla house AI
 // (HouseClass::AI_Attack). The vanilla naval loop scattered every LST every

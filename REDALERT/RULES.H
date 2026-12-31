@@ -142,6 +142,22 @@ class RulesClass {
 		// rolls this percent chance ONCE -> yes = INFANTRY_RUSH doctrine
 		// (mode 5), no = normal build order. 0 = never rush, 100 = always.
 		int AIInfantryRushChance = 50;
+		// SPEC 2027-01-01 (strategy pipeline, user: "сократи до 2х волн, потом
+		// танковый раш" + "AIB_TANK_FALLBACK_WAVES вынеси в ini"): how many
+		// composed infantry waves the mode-5 rush sends before it pivots to the
+		// tank fallback (WF cap 1 + 30-tank cap). Was the compile-time constant
+		// AIB_TANK_FALLBACK_WAVES = 3, then 2, now configurable. Clamped to >= 1.
+		int AITankFallbackWaves = 2;
+		// SPEC 2027-01-01 (strategy pipeline): the Tanya-drop delivery algorithm
+		// (purely deterministic, NO LLM - user: "дроп тани по воздуху или по
+		// земле по алгоритмам расстояния и наличия дотов вышек огненных"). Once
+		// the midgame trigger (2nd war factory + radar) is up, each AI house
+		// re-evaluates every ~5 s: bases farther apart than AIDropAirMaxDist
+		// cells (Chebyshev) OR the enemy holding at least AIDropAirMinDefenses
+		// defensive structures (pillbox / gun turret / flame tower / tesla) ->
+		// AIR drop (Chinook); otherwise GROUND (Tanya walks with the wave).
+		int AIDropAirMaxDist = 30;
+		int AIDropAirMinDefenses = 2;
 		// Homogeneous strike-wave doctrine: an air strike only launches when at
 		// least AIStrikeWaveMin planes of ONE combat type are ready (MiG / Longbow
 		// / Hind), plus AIStrikeSamMarginPerSite extra per enemy SAM/AA site.

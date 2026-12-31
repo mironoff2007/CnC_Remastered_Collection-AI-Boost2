@@ -68,6 +68,16 @@ static volatile LONG	g_LastOrderFrame[HOUSE_COUNT];
 static volatile LONG	g_ActiveHouseId = -1;
 static volatile LONG	g_DirectivePublishedMs = 0;
 
+// SPEC 2027-01-01 (strategy pipeline): the deterministic Tanya-drop delivery
+// advice - purely algorithmic, NO LLM. Per house: -1 = no advice (midgame
+// trigger not reached), 0 = GROUND (Tanya walks with the wave), 1 = AIR
+// (Chinook drop). Recomputed at most every ~5 s by LLMStrategist_UpdateDropAdvice
+// (called from HouseClass::AI, outside the Rule.AIUseLLM gate). The match stamp
+// invalidates stale values after a new match starts.
+static volatile LONG	g_DropAdvice[HOUSE_COUNT];
+static volatile LONG	g_DropAdviceMatch[HOUSE_COUNT];
+static ULONG			g_DropAdviceTick[HOUSE_COUNT];
+
 // One-shot radar tactic plan (USSR). Asked once per house per match when the
 // radar goes up; the worker thread publishes a ranked 3-tactic plan that is
 // never refreshed. The plan only steers build/production priorities.
@@ -2068,6 +2078,7 @@ static const char* StratSystemPrompt(void)
 		"Allowed attack_side values: NORTH, SOUTH, EAST, WEST, NE, NW, SE, SW.\n"
 		"FACTION NOTES: the soviet faction has NO siege cruiser - never choose CRUISER_SIEGE for soviet (prefer AIR_STRIKE, TANK_RUSH, TANYA_GROUND, PHASE_INFILTRATION or CHRONO_FLANK). The CHRONOSPHERE trap is ALLIES ONLY - never choose it for soviet.\n"
 		"Both factions can build a radar, then a tech centre, a helipad (Longbow/Hind/Chinook) and an airfield (MiG/Yak); AIR_STRIKE, TANYA_DROP and PHASE_INFILTRATION require those.\n"
+		"LATE GAME: once the second war factory and the radar are up, the tactical layer maintains a standing strike wing (6+ MiG for soviet / 6+ Longbow for allies) and superweapons become buildable (soviet: Nuke silo + Iron Curtain; allies: Chronosphere). CHRONOSPHERE, AIR_STRIKE and TANYA_DROP stay strong late-game picks - do not stay on TANK_RUSH forever just because it opened the match.\n"
 		"NO WASTE RULE: never build a tech centre, helipad or Chinook unless your chosen strategy (or a build flag below) actually requires it. On small maps with a reachable enemy, the tech-centre+helipad+Chinook chain starves the tank production that wins the game.\n"
 		"TARGET PRIORITY: CONYARD (stops enemy production) > SILOS_REF (refinery/silo, cripples economy) > POWER (defenses/radar) > HARVESTERS (economy). If the preferred target is heavily defended (look at pink/purple range circles), choose a softer high-value target instead; the whole army and air force will focus air_target_type.\n"
 		"STRATEGY PERSISTENCE: your directive is applied for at least 90 seconds before a different strategy can replace it. Choose ONE plan and keep it; do not flip strategies every turn. AIR_STRIKE and TANYA_DROP need minutes to build the aircraft/helipad, Chinook and Tanya, so keep them for several turns. TANK_RUSH and TANYA_GROUND pay off immediately - prefer them when in doubt.\n"
@@ -2964,6 +2975,11 @@ void LLMStrategist_NewMatch(void)
 		// AIBoost 30.12 (SPEC 2026-12-29 R3): the sticky attack side is per match.
 		g_RushSide[i].clear();
 		g_RushSideFlipLogged[i] = false;
+		// SPEC 2027-01-01: the drop advice is per match (the match stamp makes
+		// stale values unreadable even before the next UpdateDropAdvice runs).
+		InterlockedExchange(&g_DropAdvice[i], -1);
+		InterlockedExchange(&g_DropAdviceMatch[i], 0);
+		g_DropAdviceTick[i] = 0;
 	}
 	{
 		std::lock_guard<std::mutex> lock(g_MailboxMutex);
@@ -3198,7 +3214,13 @@ bool LLMStrategist_AirWingExpansionAllowed(HouseClass* house)
 	// the tank rush (LLMStrategist_GroundRushActive), and pure ground strategies
 	// never invest in an air wing. Only an explicit air/drop directive (which makes
 	// GroundRushActive false) re-opens the air-wing infrastructure.
-	if (LLMStrategist_GroundRushActive()) return false;
+	// SPEC 2027-01-01 (strategy pipeline): the mid/late-game trigger - 2nd war
+	// factory + radar - opens the strike-wing infrastructure EVEN under the
+	// ground-rush doctrine ("лейтгейм 6++ мигов и 6+ логбоу"). The economy /
+	// army gates below still apply (the 26.12 bankruptcy protection stays).
+	bool lateGameTrigger = ((int)house->QuantityB(STRUCT_WEAP) >= 2 &&
+	                        (int)house->QuantityB(STRUCT_RADAR) >= 1);
+	if (!lateGameTrigger && LLMStrategist_GroundRushActive()) return false;
 
 	// AIBoost 26.12 (user): island maps and explicit air directives open the
 	// airstrip WITHOUT the economy gates below - on an island the air wing is the
@@ -8639,6 +8661,103 @@ bool LLMStrategist_AIChronoTrapOwns(HouseClass* house)
 }
 
 //----------------------------------------------------------------------------
+// SPEC 2027-01-01 (strategy pipeline): the deterministic Tanya-drop delivery
+// algorithm - NO LLM (user: "дроп тани по воздуху или по земле по алгоритмам
+// расстояния и наличия дотов вышек огненных"). Recomputed per house at most
+// every ~5 s by HouseClass::AI (outside the Rule.AIUseLLM gate):
+//   - Midgame trigger (user: "после установки 2ого военного завода и радара"):
+//     second war factory + radar. Below the trigger -> advice -1 (none) and
+//     the legacy one-shot map scan keeps gating drops (big / water / island
+//     maps must not regress while waiting for the second WF).
+//   - Bases water-separated -> AIR (the strongest justification, 26.12).
+//   - Otherwise: Chebyshev base distance + the enemy's defensive structure
+//     count (pillbox / gun turret / flame tower / tesla coil):
+//     AIR when dist > Rule.AIDropAirMaxDist OR defenses >= Rule.AIDropAirMinDefenses,
+//     GROUND otherwise (Tanya walks with the tank wave - StratOrderTanyaWalk).
+//----------------------------------------------------------------------------
+#define DROP_ADVICE_PERIOD_MS 5000
+
+void LLMStrategist_UpdateDropAdvice(HouseClass* house)
+{
+	if (house == NULL || house->IsHuman) return;
+	int id = (int)house->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return;
+
+	ULONG now = GetTickCount();
+	if (g_DropAdviceTick[id] != 0 && (LONG)(now - g_DropAdviceTick[id]) < DROP_ADVICE_PERIOD_MS) return;
+	g_DropAdviceTick[id] = now;
+
+	LONG cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	LONG prevMatch = InterlockedCompareExchange(&g_DropAdviceMatch[id], 0, 0);
+	int prev = (prevMatch == cur) ? (int)InterlockedCompareExchange(&g_DropAdvice[id], 0, 0) : -99;
+
+	// --- Midgame trigger: 2nd war factory + radar ----------------------------
+	if ((int)house->QuantityB(STRUCT_WEAP) < 2 || (int)house->QuantityB(STRUCT_RADAR) < 1) {
+		if (prev != -1) {
+			InterlockedExchange(&g_DropAdvice[id], -1);
+			InterlockedExchange(&g_DropAdviceMatch[id], cur);
+			if (prev >= 0) {
+				StratLogInfo("DropAdvice: house=%d match=%ld trigger LOST (WF<2 or no radar) - advice cleared, legacy map scan gates the drop",
+					id, (long)cur);
+			}
+		}
+		return;
+	}
+
+	// --- Decision -------------------------------------------------------------
+	int advice = 0;			// GROUND
+	int dist = -1;
+	int defenses = 0;
+	bool separated = LLMStrategist_BasesWaterSeparated(house);
+	HouseClass* enemy = StratFindEnemyHouse(house);
+	if (separated) {
+		advice = 1;			// AIR - the ground wave can never cross
+	} else if (enemy != NULL) {
+		int mx = 0, my = 0, ex = 0, ey = 0;
+		if (LLMStrategist_FindBaseCell(house, mx, my) && LLMStrategist_FindBaseCell(enemy, ex, ey)) {
+			int dx = mx - ex; if (dx < 0) dx = -dx;
+			int dy = my - ey; if (dy < 0) dy = -dy;
+			dist = (dx > dy) ? dx : dy;
+		}
+		defenses = (int)enemy->QuantityB(STRUCT_PILLBOX)
+			     + (int)enemy->QuantityB(STRUCT_TURRET)
+			     + (int)enemy->QuantityB(STRUCT_FLAME_TURRET)
+			     + (int)enemy->QuantityB(STRUCT_TESLA);
+		if ((dist >= 0 && dist > Rule.AIDropAirMaxDist) || defenses >= Rule.AIDropAirMinDefenses) {
+			advice = 1;		// AIR
+		}
+	}
+
+	InterlockedExchange(&g_DropAdvice[id], advice);
+	InterlockedExchange(&g_DropAdviceMatch[id], cur);
+	if (prev != advice) {
+		StratLogInfo("DropAdvice: house=%d match=%ld trigger=WF2+RADAR dist=%d enemy_defenses=%d water_separated=%d -> %s",
+			id, (long)cur, dist, defenses, separated ? 1 : 0,
+			advice == 1 ? "AIR (Chinook drop)" : "GROUND (Tanya walks with the wave)");
+	}
+}
+
+int LLMStrategist_DropAdvice(HouseClass* house)
+{
+	if (house == NULL || house->IsHuman) return -1;
+	int id = (int)house->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return -1;
+	LONG cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	if (InterlockedCompareExchange(&g_DropAdviceMatch[id], 0, 0) != cur) return -1;
+	return (int)InterlockedCompareExchange(&g_DropAdvice[id], 0, 0);
+}
+
+bool LLMStrategist_DropAdviceAir(HouseClass* house)
+{
+	return (LLMStrategist_DropAdvice(house) == 1);
+}
+
+bool LLMStrategist_DropAdviceGround(HouseClass* house)
+{
+	return (LLMStrategist_DropAdvice(house) == 0);
+}
+
+//----------------------------------------------------------------------------
 // AIBoost 25.12 (user): "он почему-то дропнул таню, хотя можно было по земле"
 // - a Chinook drop only pays off when the enemy cannot be reached on foot: a
 // large map or water-separated bases. On a small land map Tanya walks with the
@@ -8648,6 +8767,18 @@ bool LLMStrategist_AIChronoTrapOwns(HouseClass* house)
 //----------------------------------------------------------------------------
 static bool StratTanyaDropJustified(HouseClass* house)
 {
+	// SPEC 2027-01-01 (strategy pipeline): once the midgame trigger (2nd war
+	// factory + radar) is up, the deterministic drop-advice algorithm decides
+	// the delivery (distance + enemy defensive structures; user: "дроп тани по
+	// воздуху или по земле по алгоритмам расстояния и наличия дотов вышек
+	// огненных"). Before the trigger the legacy one-shot map scan below keeps
+	// gating (big / water / island maps must not regress while waiting for the
+	// second war factory).
+	int advice = LLMStrategist_DropAdvice(house);
+	if (advice >= 0) {
+		return (advice == 1);
+	}
+
 	static long cachedMatchId = -1;
 	static bool cached = false;
 	long cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
