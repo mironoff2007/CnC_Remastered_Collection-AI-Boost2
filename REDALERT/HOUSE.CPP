@@ -1733,7 +1733,28 @@ void HouseClass::AI(void)
 			}
 			aibCand[aibCandN++] = e;
 		}
-		if (aibCandN > 0) {
+		// AIBOOST 31.12 (user, round 5): "ракетчикам - приоритизируй стрельбу
+		// по огненным вышкам и дотам". Flame towers burn the whole wave down,
+		// so every hunting ROCKET SOLDIER (INFANTRY_E3) aims at the nearest
+		// enemy FLAME TURRET / PILLBOX (ДОТ, incl. camo) within
+		// aibInterceptRange cells FIRST - it outranks the infantry interceptor
+		// below. Once the tower is dead / out of radius, Greatest_Threat
+		// re-acquires the wave's building objective as usual. Camo pillboxes
+		// that are not legal targets yet are skipped (Target_Legal).
+		BuildingClass * aibDef[64];
+		int aibDefN = 0;
+		for (int ii = 0; ii < Buildings.Count() && aibDefN < 64; ii++) {
+			BuildingClass * b = Buildings.Ptr(ii);
+			if (b == NULL || b->IsInLimbo || b->Strength <= 0) continue;
+			HouseClass * owner = b->House;
+			if (owner == NULL || owner == this || owner->Is_Ally(this) || owner->IsDefeated) continue;
+			StructType bt = b->Class->Type;
+			if (bt != STRUCT_FLAME_TURRET && bt != STRUCT_PILLBOX && bt != STRUCT_CAMOPILLBOX) {
+				continue;
+			}
+			aibDef[aibDefN++] = b;
+		}
+		if (aibCandN > 0 || aibDefN > 0) {
 			for (int index = 0; index < Infantry.Count(); index++) {
 				InfantryClass * i = Infantry.Ptr(index);
 				if (i == NULL || i->IsInLimbo || !(i->House == this) || i->Strength <= 0 ||
@@ -1741,6 +1762,25 @@ void HouseClass::AI(void)
 					continue;
 				}
 				COORDINATE ic = i->Center_Coord();
+				// Rocket soldiers: flame turret / pillbox first.
+				if (i->Class->Type == INFANTRY_E3 && aibDefN > 0) {
+					BuildingClass * bestB = NULL;
+					int bestBD = aibInterceptRange + 1;
+					for (int c = 0; c < aibDefN; c++) {
+						int dist = Lepton_To_Cell(::Distance(ic, aibDef[c]->Center_Coord()));
+						if (dist < bestBD) {
+							bestBD = dist;
+							bestB = aibDef[c];
+						}
+					}
+					if (bestB != NULL && Target_Legal(bestB->As_Target())) {
+						if (i->TarCom != bestB->As_Target()) {
+							i->Assign_Target(bestB->As_Target());
+						}
+						continue; // priority target locked - no infantry interceptor this tick
+					}
+				}
+				if (aibCandN == 0) continue;
 				InfantryClass * best = NULL;
 				int bestDist = aibInterceptRange + 1;
 				for (int c = 0; c < aibCandN; c++) {
