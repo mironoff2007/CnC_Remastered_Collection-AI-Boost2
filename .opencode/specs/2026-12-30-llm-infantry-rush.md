@@ -491,5 +491,49 @@ Greatest_Threat возвращает волну к главной цели. Со
 Собрано Release|Win32 (0 errors), задеплоено (1587200 байт, 31.12
 12:36), игра была закрыта.
 
+### 6.9. Детерминированный выбор пехотного раша: расстояние + вероятность, без LLM (31.12, партия 14:49 → фикс)
+
+Проблема партии 14:49 (пользователь: «почему не выбрал пехотный раш?»):
+(a) `ForceInfantryRush` затёрся дефолтным `false` при Workshop-ресинхроне
+мода при запуске (файл изменён в 14:49:06, за 6 с до старта; шапка самого
+AITESTFLAGS.INI предупреждает об этом); (b) без флага решение отдавалось
+LLM-анализу, но у домика-противника базы оказались в 34 клетках > 32
+(`AILLMInfantryRushMaxBaseDist`) → запрос даже не отправлялся («no
+infantry-rush query, normal build»), а живой страт-директив LLM выдал
+TANK_RUSH.
+
+Решение пользователя: «сделай без ллм по расстоянию и параметр
+вероятности 50% в ini выбора этой стратегии».
+
+Реализация:
+
+- **RULES.H / RULES.CPP**: новый параметр `AIInfantryRushChance`
+  (секция [AIBoost] AIBOOST.INI, default 50, 0 = никогда, 100 = всегда);
+  добавлен в лог конфигурации (`infantry_rush_chance=%d%%`).
+- **HOUSE.CPP `AI_UpdateLLMRushAnalysis`**: шаг 3 переписан - LLM больше
+  НЕ участвует в решении. Порядок: (1) ForceInfantryRush - доктрина,
+  close; (2) DisableInfantryRush - close; (3) `AIStrategyMode != 0`
+  (пин из INI) - close, режим и так задан AI_StrategySwitcher;
+  (4) Чебышёв-дистанция баз (тихий ретрай, пока базы не расставлены,
+  троттл 5 с): `> AILLMInfantryRushMaxBaseDist` → close «normal build»;
+  иначе ОДИН бросок `Percent_Chance(AIInfantryRushChance)` на дом за
+  матч: YES → `AI_ApplyInfantryRushDoctrine` (режим 5) + лог
+  «chance roll SUCCEEDED», NO → лог «chance roll FAILED - keeping the
+  normal build order». Gейты `AIUseLLM`/`AILLMApplyStrategy` удалены -
+  решение работает и без LLM.
+- Старый LLM-путь (`LLMStrategy_RequestRushAnalysis` /
+  `LLMStrategy_GetRushDecision` в LLMStrategist.cpp) стал недостижимым -
+  оставлен как есть (dead code, нулевой риск).
+- **AIBOOST.INI** (WorkshopContent + папка мода): ключ
+  `AIInfantryRushChance=50` + комментарий у
+  `AILLMInfantryRushMaxBaseDist` обновлён (решение больше не за LLM).
+  Порог дистанции оставлен 32 (партия 14:49 была 34 - на такой карте
+  раша по-прежнему не будет; поднять можно правкой INI).
+- HouseClass layout не тронут: бросок одноразовый, latch через
+  существующий `LLMStrategy_MarkRushProcessed`.
+
+Собрано Release|Win32 (0 errors), задеплоено (1576960 байт, 31.12
+15:11) + AIBOOST.INI, игра была закрыта.
+
 Собрано Release|Win32 (0 errors), задеплоено в папку мода (1583616 байт,
 31.12 00:01), commit e0e3d656 запушен в origin/lmstudio. Проверка — T12.

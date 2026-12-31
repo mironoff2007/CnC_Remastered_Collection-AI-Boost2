@@ -126,6 +126,13 @@ class RulesClass {
 		// when the two starting construction yards are at most this many cells
 		// apart (Chebyshev distance). Bases farther apart than this never query.
 		int AILLMInfantryRushMaxBaseDist = 32;
+		// AIBOOST 31.12 (user): "сделай без ллм по расстоянию и параметр
+		// вероятности 50% в ini выбора этой стратегии" - the start-of-match
+		// infantry-rush decision is DETERMINISTIC (no LLM query): when the
+		// bases are within AILLMInfantryRushMaxBaseDist cells, each AI house
+		// rolls this percent chance ONCE -> yes = INFANTRY_RUSH doctrine
+		// (mode 5), no = normal build order. 0 = never rush, 100 = always.
+		int AIInfantryRushChance = 50;
 		// Homogeneous strike-wave doctrine: an air strike only launches when at
 		// least AIStrikeWaveMin planes of ONE combat type are ready (MiG / Longbow
 		// / Hind), plus AIStrikeSamMarginPerSite extra per enemy SAM/AA site.

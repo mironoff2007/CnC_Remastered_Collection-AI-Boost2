@@ -627,6 +627,9 @@ bool RulesClass::General(CCINIClass & ini)
 		AILLMMaxTokens = ini.Get_Int(MOREQOL, "AILLMMaxTokens", 8192);
 		AILLMOnlyNavyMinWaterPercent = ini.Get_Int(MOREQOL, "AILLMOnlyNavyMinWaterPercent", 10);
 		AILLMInfantryRushMaxBaseDist = ini.Get_Int(MOREQOL, "AILLMInfantryRushMaxBaseDist", 32);
+		// AIBOOST 31.12 (user): deterministic start-of-match infantry-rush
+		// chance (percent, no LLM). 0 = never, 100 = always.
+		AIInfantryRushChance = ini.Get_Int(MOREQOL, "AIInfantryRushChance", 50);
 		AIStrikeWaveMin = ini.Get_Int(MOREQOL, "AIStrikeWaveMin", 6);
 		AIStrikeSamMarginPerSite = ini.Get_Int(MOREQOL, "AIStrikeSamMarginPerSite", 2);
 		ini.Get_String(MOREQOL, "AILLMEndpoint", "http://localhost:1234/v1/chat/completions", AILLMEndpoint, sizeof(AILLMEndpoint));
@@ -644,8 +647,8 @@ bool RulesClass::General(CCINIClass & ini)
 			AILLMModel[0] ? AILLMModel : "(empty)",
 			AILLMApiKey[0] ? 1 : 0);
 		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
-			"RulesClass::General: LLM config -> timeout_ms=%d max_tokens=%d only_navy_min_water=%d%% infantry_rush_max_base_dist=%d AIStrategyMode=%d AIInfantryRush=%d AITankWaveMin=%d (navy + infantry-rush analyses are ONE-TIME at map start)",
-			AILLMTimeoutMs, AILLMMaxTokens, AILLMOnlyNavyMinWaterPercent, AILLMInfantryRushMaxBaseDist, AIStrategyMode, AIInfantryRush ? 1 : 0, AITankWaveMin);
+			"RulesClass::General: LLM config -> timeout_ms=%d max_tokens=%d only_navy_min_water=%d%% infantry_rush_max_base_dist=%d infantry_rush_chance=%d%% AIStrategyMode=%d AIInfantryRush=%d AITankWaveMin=%d (navy + infantry-rush analyses are ONE-TIME at map start)",
+			AILLMTimeoutMs, AILLMMaxTokens, AILLMOnlyNavyMinWaterPercent, AILLMInfantryRushMaxBaseDist, AIInfantryRushChance, AIStrategyMode, AIInfantryRush ? 1 : 0, AITankWaveMin);
 
 		if (!AIUseLLM) {
 			AILog.Log(AI_LOG_WARN, AI_MOD_LLM,

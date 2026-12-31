@@ -13302,22 +13302,28 @@ static bool AI_ApplyInfantryRushDoctrine(HouseClass* house, bool force, const ch
 }
 
 /*******************************************************************************
-* HouseClass::AI_UpdateLLMRushAnalysis -- SPEC 2026-12-30: one-shot            *
-* start-of-match INFANTRY RUSH decision.                                       *
+* HouseClass::AI_UpdateLLMRushAnalysis -- SPEC 2026-12-30 / AIBOOST 31.12:   *
+* one-shot start-of-match INFANTRY RUSH decision (deterministic).            *
 *                                                                              *
-*    Called every AI tick from HouseClass::AI for computer houses (OUTSIDE the *
-*    Rule.AIUseLLM gate so the AITESTFLAGS.INI hard flags work without the     *
-*    LLM). Per-house state machine (all state lives in LLMStrategy.cpp module  *
-*    arrays, reset every match - HouseClass layout is frozen):                 *
+*    Called every AI tick from HouseClass::AI for computer houses (OUTSIDE the*
+*    Rule.AIUseLLM gate so the AITESTFLAGS.INI hard flags work). Per-house    *
+*    state machine (all state lives in LLMStrategy.cpp module arrays, reset   *
+*    every match - HouseClass layout is frozen):                              *
 *      1. ForceInfantryRush test flag   -> apply the doctrine, close.          *
 *      2. DisableInfantryRush test flag -> close (never rush).                 *
-*      3. LLM path (AIUseLLM + AILLMApplyStrategy + AIStrategyMode==0):        *
-*         wait for both base anchors, compute the Chebyshev base distance;     *
-*         farther than AILLMInfantryRushMaxBaseDist -> close (no query, the    *
-*         distance is the TRIGGER, never the decision);                        *
-*         otherwise poll / (re)send the one-shot infantryRush query and apply  *
-*         the answer (YES -> doctrine, NO -> keep normal build order).         *
-*    Poll / request windows are throttled to one per ~5 s.                     *
+*      3. AIStrategyMode pin (>0)       -> close (the rules INI owns the       *
+*         strategy; AI_StrategySwitcher already set the mode).                 *
+*      4. DETERMINISTIC decision (user 31.12: "сделай без ллм по расстоянию    *
+*         и параметр вероятности 50% в ini выбора этой стратегии"): wait for   *
+*         both base anchors, compute the Chebyshev base distance; farther      *
+*         than AILLMInfantryRushMaxBaseDist -> close (normal build order).     *
+*         Otherwise ONE dice roll of AIInfantryRushChance percent -> yes =     *
+*         INFANTRY_RUSH doctrine (mode 5), no = keep normal build order.       *
+*         The LLM is no longer queried for this decision at all (the old       *
+*         LLMStrategy_RequestRushAnalysis / GetRushDecision path is dead       *
+*         code, left in place).                                                *
+*    Windows are throttled to one per ~5 s (bases may not be placed yet        *
+*    at match start).                                                          *
 *                                                                              *
 * INPUT:   none.                                                               *
 * OUTPUT:  none.                                                               *
@@ -13354,16 +13360,16 @@ void HouseClass::AI_UpdateLLMRushAnalysis(void)
 		return;
 	}
 
-	// --- 3. LLM path ----------------------------------------------------------
-	if (!Rule.AIUseLLM) {
-		return;	// no LLM and no test flags: nothing to decide (cheap re-check)
-	}
-	if (!Rule.AILLMApplyStrategy || Rule.AIStrategyMode != 0) {
-		// Same contract as the useNavy analysis: the rules INI must leave the
-		// strategy free for an LLM decision to steer it. Close with one log.
+	// --- 3. Deterministic path (AIBOOST 31.12, user): "сделай без ллм по
+	// расстоянию и параметр вероятности 50% в ini выбора этой стратегии".
+	// The LLM is no longer queried for the start-of-match rush decision.
+	// Only the AIStrategyMode pin still gates: a pinned strategy (>0) is
+	// owned by the rules INI (AI_StrategySwitcher already applied it), so
+	// we must not override it with a rush.
+	if (Rule.AIStrategyMode != 0) {
 		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
-			"AI_UpdateLLMRushAnalysis: house %d - infantry-rush query skipped (AILLMApplyStrategy=%d AIStrategyMode=%d; the LLM only steers the strategy when AIStrategyMode=0)",
-			(int)ID, Rule.AILLMApplyStrategy ? 1 : 0, Rule.AIStrategyMode);
+			"AI_UpdateLLMRushAnalysis: house %d - infantry-rush decision skipped (AIStrategyMode=%d is pinned in the INI)",
+			(int)ID, Rule.AIStrategyMode);
 		LLMStrategy_MarkRushProcessed((int)ID);
 		return;
 	}
@@ -13381,42 +13387,31 @@ void HouseClass::AI_UpdateLLMRushAnalysis(void)
 	int dy = my - ey; if (dy < 0) dy = -dy;
 	int dist = (dx > dy) ? dx : dy;
 
-	// Proximity is the TRIGGER for the query, not the decision: bases farther
-	// apart than the rule limit never ask (normal build order).
+	// Bases farther apart than the rule limit never roll (normal build
+	// order) - the distance is the TRIGGER, the chance roll is the decision.
 	if (dist > Rule.AILLMInfantryRushMaxBaseDist) {
 		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
-			"AI_UpdateLLMRushAnalysis: house %d - bases %d cells apart > max %d (AILLMInfantryRushMaxBaseDist) - no infantry-rush query, normal build",
+			"AI_UpdateLLMRushAnalysis: house %d - bases %d cells apart > max %d (AILLMInfantryRushMaxBaseDist) - no infantry rush, normal build",
 			(int)ID, dist, Rule.AILLMInfantryRushMaxBaseDist);
 		LLMStrategy_MarkRushProcessed((int)ID);
 		return;
 	}
 
-	// Decision already in? Apply it (YES) or keep the normal build order (NO).
-	int decision = LLMStrategy_GetRushDecision((int)ID);
-	if (decision != LLM_RUSH_UNKNOWN) {
-		if (decision == LLM_RUSH_YES) {
-			AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
-				"AI_UpdateLLMRushAnalysis: house %d - LLM infantryRush=infantry_rush (bases %d cells apart)",
-				(int)ID, dist);
-			AI_ApplyInfantryRushDoctrine(this, false, "LLM infantryRush=infantry_rush");
-		} else {
-			AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
-				"AI_UpdateLLMRushAnalysis: house %d - LLM infantryRush=normal (bases %d cells apart) - keeping the normal build order",
-				(int)ID, dist);
-		}
-		LLMStrategy_MarkRushProcessed((int)ID);
-		return;
-	}
-
-	// No decision yet: (re)send the one-shot query. Failures (worker busy /
-	// cooldown / map render error) are logged inside the module and retried in
-	// the next window.
-	int faction_is_soviet = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || ActLike == HOUSE_BAD) ? 1 : 0;
-	if (LLMStrategy_RequestRushAnalysis((int)ID, faction_is_soviet, dist)) {
+	// Close bases: ONE dice roll per house per match (AIInfantryRushChance
+	// percent, AIBOOST.INI [AIBoost], default 50). Yes -> INFANTRY_RUSH
+	// doctrine (mode 5); no -> normal build order. The roll is logged so
+	// the action log shows exactly why a house did or did not rush.
+	if (Percent_Chance(Rule.AIInfantryRushChance)) {
 		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
-			"AI_UpdateLLMRushAnalysis: house %d - infantry-rush query SENT to LLM (faction=%s, bases %d cells apart)",
-			(int)ID, faction_is_soviet ? "USSR" : "Allies", dist);
+			"AI_UpdateLLMRushAnalysis: house %d - bases %d <= %d cells, chance roll %d%% SUCCEEDED - applying INFANTRY_RUSH doctrine",
+			(int)ID, dist, Rule.AILLMInfantryRushMaxBaseDist, Rule.AIInfantryRushChance);
+		AI_ApplyInfantryRushDoctrine(this, false, "base proximity + AIInfantryRushChance roll");
+	} else {
+		AILog.Log(AI_LOG_INFO, AI_MOD_LLM,
+			"AI_UpdateLLMRushAnalysis: house %d - bases %d <= %d cells, chance roll %d%% FAILED - keeping the normal build order",
+			(int)ID, dist, Rule.AILLMInfantryRushMaxBaseDist, Rule.AIInfantryRushChance);
 	}
+	LLMStrategy_MarkRushProcessed((int)ID);
 }
 
 void HouseClass::AI_CalcDynamics(void)
