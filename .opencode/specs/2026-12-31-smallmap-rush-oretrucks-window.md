@@ -132,3 +132,75 @@ playable_cells=4096 small=no (max=9216)` — 48x48 = 2304 <= 9216 должен �
 Width/Height<=0 — false без кэша. Теперь 48x48/64x64/96x96 → small=yes и
 доктрина (охота на ore trucks + окно) включается. Сборка чистая, DLL 1579520
 bytes 18:23 задеплоена.
+
+## 6. Фикс 31.12 (вторая итерация): охота только на УГРОЖАЮЩие траки
+
+Запрос пользователя: «атака танками ore траков должна быть если траки
+занимают ресурс, добываемый ботом, или близко к его базе, а то в прошлой игре
+атаковал ore траки мои, но игнорировал базу, а они были прям рядом с моей
+базой».
+
+Лог матча 20:01-20:07 (SCM05EA, карта 48x48, house=13): LLM выбрал
+`ground_target=BUILDINGS`, но малая-карта доктрина перекрыла выбор -
+`wave away - 4 tanks ready, ground_target=BUILDINGS [small-map: hunting ore
+trucks]` - и волна гонялась за траками игрока, которые добывали руду ПРЯМО
+РЯДОМ С БАЗОЙ ИГРОКА ( IGNORING the base itself). Старая доктрина охотилась
+на ЛЮБОЙ живый truck врага (`StratFindHarvesterFarthestFromTurrets(enemy)`
+без фильтра).
+
+### 6.1. Правило угрозы экономике — `StratHarvesterThreatensEconomy(house, harv)`
+
+Наземные силы охотятся на харвестер врага ТОЛЬКО когда truck угрожает нашей
+экономике:
+- **(a) Занимает ресурс, добываемый ботом**: в пределах
+  `Rule.AITruckHuntContestRadius` (default 6 клеток) от ЛЮБОГО живого
+  харвестера НАШЕЙ дома - наши харвестеры и есть те, кто добывает «наш»
+  ресурс; truck рядом с ними стоит на том же поле. Покрывает и дальние gem-
+  поля, куда наши траки доехали (доктрина AIHarvesterGemPriority).
+- **(b) Близко к базе бота**: в пределах `Rule.AITruckHuntBaseRadius`
+  (default 10 клеток) от ЛЮБОГО живого здания нашего дома.
+
+Truck, который косит руду вдали рядом с базой врага, НЕ атакуется - волна
+держит цель LLM (BUILDINGS/UNITS) или ломает базу через «окно» (раздел 2.3).
+
+### 6.2. Точки применения (все три наземных пути охоты)
+
+1. `StratOrderTankRush`, малая-карта ветка: `truckTgt` теперь ищет через
+   `StratFindHarvesterFarthestFromTurrets(enemy, house)` - из КВАЛИФИЦИРОВанных
+   траков выбирается самый подальше от орудий врага (та же scoring-формула).
+   Нет квалифицированных → truckTgt=NONE → штурм базы через окно (как раньше
+   когда траков не осталось вовсе).
+2. `StratOrderTankRush`, `ground_target == "HARVESTERS"`: вместо фильтра
+   «exposed» (>12 клеток от зданий врага) - то же правило угрозы; нет
+   квалифицированных → волна держит building target.
+3. `StratOrderHuntHarvesters` (стратегия HUNT_HARVESTERS): тот же фильтр; нет
+   квалифицированных → наземная сила держится (не тратится на траки у базы
+   врага). Воздушные цели HARVESTERS (air_target_type) и ChronoTrap НЕ
+   тронуты - пользователь просил про танки.
+
+### 6.3. Диагностика и конфиг
+
+- Лог (раз в 30 с на дом, внутри
+  `StratFindHarvesterFarthestFromTurrets`): `TruckHunt: house=%d %d enemy
+  truck(s) alive, none threatens our economy (contestR=%d baseR=%d) - wave
+  keeps its target` - проверка в aiboost-action.log.
+- `SmallMap gate` лог: «rush harasses threatened ore trucks».
+- Новые [MOREQOL] кнопки AIBOOST.INI: `AITruckHuntContestRadius=6`,
+  `AITruckHuntBaseRadius=10` (0 = built-in default); RULES.H/CPP +
+  WorkshopContent INI + INI в папке мода.
+- System prompt обновлён: описание HUNT_HARVESTERS и EXCEPTION про малые
+  карты теперь объясняют LLM правило угрозы (иначе LLM выбирал бы стратегии,
+  которых тактический слой не выполнит).
+
+### 6.4. Задачи
+
+- [x] T7. RULES.H/RULES.CPP/AIBOOST.INI: `AITruckHuntContestRadius` (6),
+      `AITruckHuntBaseRadius` (10).
+- [x] T8. LLMStrategist.cpp: `StratHarvesterThreatensEconomy` +
+      `StratLogTruckHuntSkip` + фильтр в
+      `StratFindHarvesterFarthestFromTurrets(owner, threatener)`.
+- [x] T9. Три наземных пути охоты (small-map ветка TankRush, HARVESTERS
+      ground_target, StratOrderHuntHarvesters) - через фильтр угрозы.
+- [x] T10. System prompt + логи.
+- [x] T11. Сборка (Release|Win32) + деплой (skill build-deploy-mod).
+- [x] T12. Коммит.

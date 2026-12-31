@@ -164,9 +164,21 @@ class RulesClass {
 		int AIHarvesterGemDistanceFactor = 99;
 		// AIBoost 31.12: small-map tank-rush doctrine gate - a match whose
 		// playable area (in cells) is at most this is a "small map": the rush
-		// wave hunts enemy ore trucks while they live and attacks the base
-		// through a weak window (LLMStrategist.cpp StratIsSmallMap).
+		// wave hunts enemy ore trucks that threaten our economy (see the
+		// truck-hunt radii below) and attacks the base through a weak window
+		// (LLMStrategist.cpp StratIsSmallMap).
 		int AISmallMapMaxCells = 9216;
+		// AIBoost 31.12 (user): "атака танками ore траков должна быть если
+		// траки занимают ресурс, добываемый ботом, или близко к его базе" -
+		// the ground wave hunts an enemy harvester ONLY when the truck
+		// threatens our economy: within AITruckHuntContestRadius cells of one
+		// of our harvesters (it sits on the ore our trucks mine) OR within
+		// AITruckHuntBaseRadius cells of any of our buildings (it is at our
+		// base). Trucks farming far away next to the enemy base are left
+		// alone (31.12 20:04 match: the wave chased trucks parked at the
+		// player's own base while ignoring the base). 0 = default (6 / 10).
+		int AITruckHuntContestRadius = 6;
+		int AITruckHuntBaseRadius = 10;
 		int AIHarvesterMaxLimit = 10;
 		int AIHarvesterHuntMadness = 5;
 		int AIBuildingsMultiplier = 2;

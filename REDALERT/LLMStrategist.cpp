@@ -1240,16 +1240,78 @@ static UnitClass* StratFindAnyHarvester(HouseClass* owner, bool* exposedOnly = N
 	return farthest;
 }
 
+//----------------------------------------------------------------------------
+// AIBoost 31.12 (user): "атака танками ore траков должна быть если траки
+// занимают ресурс, добываемый ботом, или близко к его базе". The 31.12 20:04
+// match log shows the small-map hunt sending the whole wave after trucks
+// parked at the ENEMY base ("они были прям рядом с моей базой") while the
+// LLM had asked for BUILDINGS. A ground force may now hunt an enemy harvester
+// ONLY when that truck threatens our economy:
+//   (a) it works the ore our own harvesters mine - within
+//       Rule.AITruckHuntContestRadius cells of one of our trucks, or
+//   (b) it sits at our base - within Rule.AITruckHuntBaseRadius cells of any
+//       of our buildings.
+// Trucks farming far away next to the enemy base are left alone; the wave
+// keeps its LLM-chosen target (or cracks the base through the window).
+//----------------------------------------------------------------------------
+static bool StratHarvesterThreatensEconomy(HouseClass* house, UnitClass* harv)
+{
+	if (house == NULL || harv == NULL) return false;
+
+	// (a) Contested ore: our harvesters are the ones mining "our" resources -
+	// a truck next to one of them sits on the same field.
+	int contestR = (Rule.AITruckHuntContestRadius > 0) ? Rule.AITruckHuntContestRadius : 6;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (u->Class->Type != UNIT_HARVESTER) continue;
+		if (u == harv) continue;
+		if (StratCoordGridDist(harv->Center_Coord(), u->Center_Coord()) <= contestR) return true;
+	}
+
+	// (b) At our base: close to any of our buildings.
+	int baseR = (Rule.AITruckHuntBaseRadius > 0) ? Rule.AITruckHuntBaseRadius : 10;
+	for (int bi = 0; bi < Buildings.Count(); bi++) {
+		BuildingClass* b = Buildings.Ptr(bi);
+		if (!StratObjectAlive(b) || StratHouseOf(b) != house) continue;
+		if (StratCoordGridDist(harv->Center_Coord(), b->Center_Coord()) <= baseR) return true;
+	}
+	return false;
+}
+
+// Throttled diagnostic for the truck-hunt threat gate: enemy trucks alive but
+// none qualifies - the wave keeps its non-truck plan. Once per 30 s per house.
+static void StratLogTruckHuntSkip(HouseClass* house, int aliveTrucks)
+{
+	if (house == NULL) return;
+	int id = house->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return;
+	static ULONG lastSkipLogMs[HOUSE_COUNT] = {};
+	ULONG nowMs = GetTickCount();
+	if ((long)(nowMs - lastSkipLogMs[id]) < 30000L) return;
+	lastSkipLogMs[id] = nowMs;
+	StratLogInfo("TruckHunt: house=%d %d enemy truck(s) alive, none threatens our economy (contestR=%d baseR=%d) - wave keeps its target",
+		id, aliveTrucks,
+		(Rule.AITruckHuntContestRadius > 0) ? Rule.AITruckHuntContestRadius : 6,
+		(Rule.AITruckHuntBaseRadius > 0) ? Rule.AITruckHuntBaseRadius : 10);
+}
+
 // Picks the enemy harvester farthest away from enemy defensive structures
 // (Tesla coils, gun turrets, pillboxes, flame turrets).
-static UnitClass* StratFindHarvesterFarthestFromTurrets(HouseClass* owner)
+// AIBoost 31.12 (user): when `threatener` is set, only harvesters that pass
+// StratHarvesterThreatensEconomy(threatener, u) qualify - trucks safe at the
+// enemy base are never picked, and the skip is logged (throttled).
+static UnitClass* StratFindHarvesterFarthestFromTurrets(HouseClass* owner, HouseClass* threatener = NULL)
 {
 	UnitClass* best = NULL;
 	int bestScore = -1;
+	int alive = 0;
 	for (int i = 0; i < Units.Count(); i++) {
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != owner) continue;
 		if (u->Class->Type != UNIT_HARVESTER) continue;
+		alive++;
+		if (threatener != NULL && !StratHarvesterThreatensEconomy(threatener, u)) continue;
 
 		int minDist = 9999;
 		for (int bi = 0; bi < Buildings.Count(); bi++) {
@@ -1266,6 +1328,9 @@ static UnitClass* StratFindHarvesterFarthestFromTurrets(HouseClass* owner)
 			bestScore = minDist;
 			best = u;
 		}
+	}
+	if (best == NULL && alive > 0 && threatener != NULL) {
+		StratLogTruckHuntSkip(threatener, alive);
 	}
 	return best;
 }
@@ -1983,7 +2048,7 @@ static const char* StratSystemPrompt(void)
 		"STRATEGY OPTIONS:\n"
 		"- TANK_RUSH: mass tanks and assault the enemy construction yard/war factory. The default strong answer on small maps and whenever the economy is weak or credits are low: put every war factory on tanks the moment a factory exists. No tech centre, no helipad, no Chinook, no aircraft needed. Pure tank rush is a complete strategy by itself - do not stack Tanya or air units on top of it unless the economy is strong. Set ground_target to choose what the wave strikes first: HARVESTERS starves the enemy economy, BUILDINGS grinds production down, UNITS destroys the enemy army first. The tactical layer masses the wave at your base (single tanks never trickle in alone) before it strikes. NEVER choose TANK_RUSH when bases_water_separated=true - the wave would pile up on the water and never fire a shot.\n"
 		"- TANYA_GROUND: Tanya fights ON FOOT together with the tank wave (no Chinook, no helipad, no tech centre). Choose ONLY when the economy is reliable (healthy income, credits not starving) and you already have a solid tank force; she leads and finishes the ground push.\n"
-		"- HUNT_HARVESTERS: send mobile ground forces to destroy enemy harvesters, prioritizing harvesters farthest from enemy turrets.\n"
+		"- HUNT_HARVESTERS: send mobile ground forces to destroy enemy harvesters - but ONLY harvesters that threaten our economy (mining the ore near our base or on the fields our own harvesters work); trucks safe next to the enemy base are never hunted and the force holds instead. Among qualifying trucks the one farthest from enemy turrets is struck first.\n"
 		"- AIR_STRIKE: build helipad/airfield and combat aircraft, then strike the chosen air_target_type.\n"
 		"- TANYA_DROP: build a Chinook transport and Tanya/engineers, drop them behind enemy lines. EXPENSIVE and SLOW (tech centre + helipad + Chinook + Tanya). Choose ONLY when ground cannot reach or cannot win: (a) bases_water_separated=true - the bases are islands and this is THE map type for this tactic, or the map is large (map.width_cells/height_cells big) or your base is separated from the enemy by water/long distance, or (b) the enemy fields a large tank force (enemy_state.tanks high) that a ground push cannot break - bypass it by air. NEVER on small land-connected maps or against a weak enemy army with a land path: there TANK_RUSH or TANYA_GROUND win instead.\n"
 		"- DEFEND: turtle with defenses and keep mobile forces near our base.\n"
@@ -1999,7 +2064,7 @@ static const char* StratSystemPrompt(void)
 		"Allowed strategy values: TANK_RUSH, TANYA_GROUND, HUNT_HARVESTERS, AIR_STRIKE, TANYA_DROP, DEFEND, PHASE_INFILTRATION, CRUISER_SIEGE, SPY_SABOTAGE, CHRONO_FLANK, CHRONOSPHERE.\n"
 		"Allowed air_target_type values: CONYARD, SILOS_REF, POWER, HARVESTERS.\n"
 		"Allowed ground_target values: HARVESTERS, BUILDINGS, UNITS.\n"
-		"ground_target (TANK_RUSH / TANYA_GROUND): what the ground wave attacks first. HARVESTERS = starve the enemy economy (best when enemy_state.harvesters_total is high and the enemy keeps trucks in the field). BUILDINGS = grind down enemy production (safe default). UNITS = destroy the enemy army first (best when enemy_state.tanks clearly exceeds yours). You decide this per map - the tactical layer only executes the choice. EXCEPTION: on a SMALL map (map.width_cells/height_cells <= 96) the tactical layer auto-hunts enemy ore trucks during any ground rush no matter which value you pick (truck harassment is the small-map doctrine; our own trucks are guarded automatically), and it enters the enemy base through a gap in the defenses instead of the strongest wall.\n"
+		"ground_target (TANK_RUSH / TANYA_GROUND): what the ground wave attacks first. HARVESTERS = starve the enemy economy (best when enemy_state.harvesters_total is high and the enemy keeps trucks in the field). BUILDINGS = grind down enemy production (safe default). UNITS = destroy the enemy army first (best when enemy_state.tanks clearly exceeds yours). You decide this per map - the tactical layer only executes the choice. EXCEPTION: on a SMALL map (map.width_cells/height_cells <= 96) the tactical layer auto-hunts enemy ore trucks during any ground rush no matter which value you pick, but ONLY trucks that threaten our economy (at our base or on the ore our own harvesters mine - trucks safe next to the enemy base are ignored and the wave attacks the base through a gap in the defenses instead); our own trucks are guarded automatically.\n"
 		"Allowed attack_side values: NORTH, SOUTH, EAST, WEST, NE, NW, SE, SW.\n"
 		"FACTION NOTES: the soviet faction has NO siege cruiser - never choose CRUISER_SIEGE for soviet (prefer AIR_STRIKE, TANK_RUSH, TANYA_GROUND, PHASE_INFILTRATION or CHRONO_FLANK). The CHRONOSPHERE trap is ALLIES ONLY - never choose it for soviet.\n"
 		"Both factions can build a radar, then a tech centre, a helipad (Longbow/Hind/Chinook) and an airfield (MiG/Yak); AIR_STRIKE, TANYA_DROP and PHASE_INFILTRATION require those.\n"
@@ -3357,7 +3422,7 @@ static bool StratIsSmallMap(void)
 	long area = (long)inMap * step * step;
 	bool isSmall = (area <= (long)Rule.AISmallMapMaxCells);
 	StratLogInfo("SmallMap gate: match=%ld playable_cells=%d small=%s (max=%d)",
-		(long)cur, inMap, isSmall ? "yes - rush harasses ore trucks" : "no",
+		(long)cur, inMap, isSmall ? "yes - rush harasses threatened ore trucks" : "no",
 		Rule.AISmallMapMaxCells);
 	cached = isSmall;
 	cachedMatchId = cur;
@@ -3716,16 +3781,19 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 
 	// AIBoost 31.12 (user): "на такой мелкой карте при танковом раше бот должен
 	// атаковать ore track и защищать свои и искать окно для атаки на базу".
-	// Small-map doctrine: the wave hunts enemy ore trucks while they live (our
-	// own trucks stay behind the HarvGuards - StratUpdateHarvesterGuards runs
-	// under every directive), and when no enemy truck is left the base is
+	// Small-map doctrine: the wave hunts enemy ore trucks THAT THREATEN OUR
+	// ECONOMY (AIBoost 31.12 fix, user: "атака танками ore траков должна быть
+	// если траки занимают ресурс, добываемый ботом, или близко к его базе" -
+	// the 20:04 match chased trucks parked at the player's own base), our own
+	// trucks stay behind the HarvGuards (StratUpdateHarvesterGuards runs under
+	// every directive), and when no qualifying enemy truck is left the base is
 	// cracked through a "window" - a ground-passable gap away from the enemy
 	// guns - instead of the blind flank waypoint. Big maps keep the LLM-chosen
 	// ground_target and the flank waypoint unchanged.
 	bool smallMap = StratIsSmallMap();
 	TARGET truckTgt = TARGET_NONE;
 	if (smallMap) {
-		UnitClass* enemyHarv = StratFindHarvesterFarthestFromTurrets(enemy);
+		UnitClass* enemyHarv = StratFindHarvesterFarthestFromTurrets(enemy, house);
 		if (enemyHarv != NULL) truckTgt = enemyHarv->As_Target();
 	}
 
@@ -3771,8 +3839,11 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 		}
 		if (best != NULL) rushTgt = best->As_Target();
 	} else if (d.ground_target == "HARVESTERS") {
-		bool exposedOnly = true;
-		UnitClass* enemyHarv = StratFindAnyHarvester(enemy, &exposedOnly);
+		// AIBoost 31.12 (user): the economy-starvation choice hunts only the
+		// trucks that threaten OUR economy (contested ore / at our base);
+		// trucks safe at the enemy base are left alone and the wave keeps the
+		// building target.
+		UnitClass* enemyHarv = StratFindHarvesterFarthestFromTurrets(enemy, house);
 		if (enemyHarv != NULL) rushTgt = enemyHarv->As_Target();
 	}
 
@@ -3914,7 +3985,11 @@ static void StratOrderTanyaGround(HouseClass* house, HouseClass* enemy, const St
 
 static void StratOrderHuntHarvesters(HouseClass* house, HouseClass* enemy)
 {
-	UnitClass* harvester = StratFindHarvesterFarthestFromTurrets(enemy);
+	// AIBoost 31.12 (user): HUNT_HARVESTERS hunts only the trucks that
+	// threaten our economy (contested ore / at our base); with none
+	// qualifying the ground force holds instead of feeding itself into the
+	// enemy base after safe trucks.
+	UnitClass* harvester = StratFindHarvesterFarthestFromTurrets(enemy, house);
 	if (harvester == NULL) return;
 	TARGET ht = harvester->As_Target();
 

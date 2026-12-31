@@ -608,6 +608,10 @@ bool RulesClass::General(CCINIClass & ini)
 		AIHarvesterGemPriority = ini.Get_Int(MOREQOL, "AIHarvesterGemPriority", 1);
 		AIHarvesterGemDistanceFactor = ini.Get_Int(MOREQOL, "AIHarvesterGemDistanceFactor", 99);
 		AISmallMapMaxCells = ini.Get_Int(MOREQOL, "AISmallMapMaxCells", 9216);
+		// AIBoost 31.12 (user): truck-hunt threat gate - radii in cells for
+		// "the truck occupies the resources the bot mines / is close to its base".
+		AITruckHuntContestRadius = ini.Get_Int(MOREQOL, "AITruckHuntContestRadius", 6);
+		AITruckHuntBaseRadius = ini.Get_Int(MOREQOL, "AITruckHuntBaseRadius", 10);
 
 		InfantryGroupSize = ini.Get_Int(MOREQOL, "InfantryGroupSize", 5);
 		AIBoostIQLevel = ini.Get_Int(MOREQOL, "AIBoostIQLevel", 3);
