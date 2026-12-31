@@ -1017,6 +1017,11 @@ extern void Recalculate_Placement_Distances();
 // acceptable - the fallback simply re-arms after that many more waves.
 // ---------------------------------------------------------------------------
 #define AIB_TANK_FALLBACK_WAVES 3
+// AIBOOST 31.12 (user, round 7): "волну надо не растягивать, их надо иногда
+// подсобирать в кучу, бегут с разной скоростью" - every AIB_RALLY_PERIOD
+// seconds the hammer opens a one-second rally window (stateless timing via
+// the global ::Frame) and pulls stragglers back onto the pack's target.
+#define AIB_RALLY_PERIOD 20 // seconds
 static int  aibRushWavesSent[HOUSE_COUNT] = {0};
 static bool aibTankFallbackAnnounced[HOUSE_COUNT] = {false};
 
@@ -1735,19 +1740,20 @@ void HouseClass::AI(void)
 		}
 		// AIBOOST 31.12 (user, round 5): "ракетчикам - приоритизируй стрельбу
 		// по огненным вышкам и дотам". Flame towers burn the whole wave down,
-		// so every hunting soldier aims at the nearest enemy FLAME TURRET /
-		// PILLBOX (ДОТ, incl. camo) within aibInterceptRange cells FIRST - it
-		// outranks the infantry interceptor below. Once the tower is dead /
-		// out of radius, Greatest_Threat re-acquires the wave's building
-		// objective as usual. Camo pillboxes that are not legal targets yet
-		// are skipped (Target_Legal).
-		// AIBOOST 31.12 (user, round 6): "если доты стоят слать мимо них
-		// пулеметчиков змейком бесполезно, надо или кучу пулеметчиков на дот"
-		// - the rule now covers EVERY hunting soldier except dogs (round 5
-		// was E3-only): the wave is a big group by construction (10 E1 +
-		// 10 E2 + dogs released together), so the nearest tower gets
-		// focus-fired and dies instead of mowing riflemen down one by one
-		// as they snake past.
+		// so every hunting ROCKET SOLDIER (INFANTRY_E3) aims at the nearest
+		// enemy FLAME TURRET / PILLBOX (ДОТ, incl. camo) within
+		// aibInterceptRange cells FIRST - it outranks the infantry interceptor
+		// below. Once the tower is dead / out of radius, Greatest_Threat
+		// re-acquires the wave's building objective as usual. Camo pillboxes
+		// that are not legal targets yet are skipped (Target_Legal).
+		// AIBOOST 31.12 (user, round 7): "просто сжечь волну нет смысла,
+		// не останавливать надо если она может пройти" - round 6's
+		// whole-wave-stop-at-tower rule is REVERTED back to E3-only: the
+		// pack keeps moving to its objective (it goes out in batches now, so
+		// it is not mowed down one by one) and only the rocket soldiers peel
+		// off to burn the towers. The E3 production quota in AI_Infantry
+		// (round 7) makes sure every wave actually carries rocket soldiers
+		// when the enemy fields towers.
 		BuildingClass * aibDef[64];
 		int aibDefN = 0;
 		for (int ii = 0; ii < Buildings.Count() && aibDefN < 64; ii++) {
@@ -1769,12 +1775,11 @@ void HouseClass::AI(void)
 					continue;
 				}
 				COORDINATE ic = i->Center_Coord();
-				// Flame turret / pillbox first - round 5 (rocket soldiers)
-				// extended in round 6 to the whole wave except dogs (they are
-				// melee-only, a building target would strand them): "кучу
-				// пулеметчиков на дот" - the assembled wave focus-fires the
-				// nearest tower together instead of trickling past it.
-				if (i->Class->Type != INFANTRY_DOG && aibDefN > 0) {
+				// Flame turret / pillbox first - round 7 revert: rocket
+				// soldiers only (round 6 stopped the whole wave at the tower;
+				// user: "просто сжечь волну нет смысла" - the pack keeps
+				// moving, the E3s burn the towers).
+				if (i->Class->Type == INFANTRY_E3 && aibDefN > 0) {
 					BuildingClass * bestB = NULL;
 					int bestBD = aibInterceptRange + 1;
 					for (int c = 0; c < aibDefN; c++) {
@@ -1803,6 +1808,57 @@ void HouseClass::AI(void)
 				}
 				if (best != NULL && i->TarCom != best->As_Target()) {
 					i->Assign_Target(best->As_Target());
+				}
+			}
+		}
+
+		// AIBOOST 31.12 (user, round 7): "волну надо не растягивать, их надо
+		// иногда подсобирать в кучу, бегут с разной скоростью" - dogs sprint,
+		// riflemen plod, and the intercept / tower detours stretch the wave
+		// into a line that dies in detail. Every AIB_RALLY_PERIOD seconds the
+		// hammer opens a one-second RALLY WINDOW (stateless timing via the
+		// global ::Frame, ticked once per frame in CONQUER.CPP): compute the
+		// centroid of all hunting soldiers and re-target every straggler
+		// further than aibRallySpread cells from it onto the anchor's (the
+		// soldier nearest the centroid) current target - HUNT units walk
+		// toward their target, so stragglers converge back into the pack
+		// instead of snaking on alone. Needs >= 4 hunting soldiers (a real
+		// wave on the field) and a legal anchor target; skipped otherwise.
+		const int aibRallySpread = 6; // cells
+		if (Frame % ((long)AIB_RALLY_PERIOD * TICKS_PER_SECOND) < TICKS_PER_SECOND) {
+			InfantryClass * aibPack[256];
+			int aibPackN = 0;
+			LEPTON aibSumX = 0, aibSumY = 0;
+			for (int index = 0; index < Infantry.Count() && aibPackN < 256; index++) {
+				InfantryClass * i = Infantry.Ptr(index);
+				if (i == NULL || i->IsInLimbo || !(i->House == this) || i->Strength <= 0 ||
+					i->Mission != MISSION_HUNT) {
+					continue;
+				}
+				aibPack[aibPackN++] = i;
+				aibSumX += Coord_X(i->Center_Coord());
+				aibSumY += Coord_Y(i->Center_Coord());
+			}
+			if (aibPackN >= 4) {
+				COORDINATE aibCentroid = XY_Coord(aibSumX / aibPackN, aibSumY / aibPackN);
+				InfantryClass * aibAnchor = NULL;
+				int aibAnchorD = 0x7FFFFFFF;
+				for (int c = 0; c < aibPackN; c++) {
+					int d = Lepton_To_Cell(::Distance(aibCentroid, aibPack[c]->Center_Coord()));
+					if (d < aibAnchorD) {
+						aibAnchorD = d;
+						aibAnchor = aibPack[c];
+					}
+				}
+				if (aibAnchor != NULL && aibAnchor->TarCom != TARGET_NONE &&
+					Target_Legal(aibAnchor->TarCom)) {
+					for (int c = 0; c < aibPackN; c++) {
+						if (aibPack[c] == aibAnchor) continue;
+						int d = Lepton_To_Cell(::Distance(aibCentroid, aibPack[c]->Center_Coord()));
+						if (d > aibRallySpread && aibPack[c]->TarCom != aibAnchor->TarCom) {
+							aibPack[c]->Assign_Target(aibAnchor->TarCom);
+						}
+					}
 				}
 			}
 		}
@@ -10045,12 +10101,18 @@ int HouseClass::AI_Infantry(void)
 	// waves sent without breaking the enemy) the quota stops and AI_CalcDynamics
 	// quiets the barracks (reserve/mult), so every credit flows into the tank
 	// stream. Existing waiting infantry is still sent by the hammer.
+	// AIBOOST 31.12 (user, round 7): "да, но ... надо пачками" + "ждать
+	// ракетчиков" - when the enemy fields flame turrets / ДОТs, a 4-unit
+	// INFANTRY_E3 quota joins the mix (between E1 and E2): rocket soldiers
+	// are the wave's structure-killers and the sweep gives them tower
+	// priority (round 5/7). No towers -> classic 10+10+dogs wave, no delay.
 	if (!IsHuman && Session.Type != GAME_NORMAL && AIPersonalStrategyMode == 5 && IsBaseBuilding
 		&& !AIB_TankFallback(this)) {
 		const int aibWaveE1 = 10;
 		const int aibWaveE2 = 10;
 		const int aibWaveDogs = 2;
-		int aibE1w = 0, aibE2w = 0, aibDogw = 0, aibDogsAlive = 0;
+		const int aibWaveE3 = 4;
+		int aibE1w = 0, aibE2w = 0, aibE3w = 0, aibDogw = 0, aibDogsAlive = 0;
 		for (int index = 0; index < Infantry.Count(); index++) {
 			InfantryClass * i = Infantry.Ptr(index);
 			if (i == NULL || i->IsInLimbo || !(i->House == this) || i->Strength <= 0) continue;
@@ -10059,8 +10121,23 @@ int HouseClass::AI_Infantry(void)
 			switch (i->Class->Type) {
 				case INFANTRY_E1: aibE1w++; break;
 				case INFANTRY_E2: aibE2w++; break;
+				case INFANTRY_E3: aibE3w++; break;
 				case INFANTRY_DOG: aibDogw++; break;
 				default: break;
+			}
+		}
+		// Round 7: does the enemy field flame turrets / ДОТs? One hit is
+		// enough - scan bails out early. Drives the E3 quota below.
+		bool aibEnemyTowers = false;
+		for (int index = 0; index < Buildings.Count(); index++) {
+			BuildingClass * b = Buildings.Ptr(index);
+			if (b == NULL || b->IsInLimbo || b->Strength <= 0) continue;
+			HouseClass * owner = b->House;
+			if (owner == NULL || owner == this || owner->Is_Ally(this) || owner->IsDefeated) continue;
+			StructType bt = b->Class->Type;
+			if (bt == STRUCT_FLAME_TURRET || bt == STRUCT_PILLBOX || bt == STRUCT_CAMOPILLBOX) {
+				aibEnemyTowers = true;
+				break;
 			}
 		}
 		InfantryType aibPick = INFANTRY_NONE;
@@ -10079,6 +10156,16 @@ int HouseClass::AI_Infantry(void)
 			InfantryTypeClass::As_Reference(INFANTRY_E1).Cost_Of() <= Available_Money()) {
 			aibPick = INFANTRY_E1;
 		}
+		// 2b) rocket soldiers when the enemy fields towers (round 7) - they
+		//     are the wave's only structure-killers and the sweep gives them
+		//     tower priority. Quota 4 waiting, between E1 and E2 so the wave
+		//     gate (E1/E2/dogs) is delayed by at most these four units.
+		if (aibPick == INFANTRY_NONE && aibEnemyTowers && aibE3w < aibWaveE3 &&
+			Can_Build(&InfantryTypeClass::As_Reference(INFANTRY_E3), ActLike) &&
+			InfantryTypeClass::As_Reference(INFANTRY_E3).Level <= (unsigned)Control.TechLevel &&
+			InfantryTypeClass::As_Reference(INFANTRY_E3).Cost_Of() <= Available_Money()) {
+			aibPick = INFANTRY_E3;
+		}
 		if (aibPick == INFANTRY_NONE && aibE2w < aibWaveE2 &&
 			Can_Build(&InfantryTypeClass::As_Reference(INFANTRY_E2), ActLike) &&
 			InfantryTypeClass::As_Reference(INFANTRY_E2).Level <= (unsigned)Control.TechLevel &&
@@ -10089,8 +10176,8 @@ int HouseClass::AI_Infantry(void)
 			BuildInfantry = aibPick;
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
-					"AI_Infantry wave quota: house=%d, pick=%d, waiting E1=%d E2=%d dogs=%d (dogs alive=%d)",
-					(int)ID, (int)aibPick, aibE1w, aibE2w, aibDogw, aibDogsAlive);
+					"AI_Infantry wave quota: house=%d, pick=%d, waiting E1=%d E2=%d E3=%d dogs=%d (dogs alive=%d, enemy towers=%d)",
+					(int)ID, (int)aibPick, aibE1w, aibE2w, aibE3w, aibDogw, aibDogsAlive, (int)aibEnemyTowers);
 			}
 			return(TICKS_PER_SECOND);
 		}
