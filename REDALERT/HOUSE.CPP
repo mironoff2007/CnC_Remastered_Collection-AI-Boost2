@@ -1005,6 +1005,26 @@ extern bool MPSuperWeaponDisable;
  *=============================================================================================*/
 extern void Recalculate_Placement_Distances();
 
+// ---------------------------------------------------------------------------
+// AIBOOST 31.12 (user): INFANTRY RUSH (mode 5) tank fallback -
+// "если 2-3 волны пехоты не победили надо переходить в танки". When the
+// composed waves fail to break the enemy defence, the doctrine pivots to
+// armor: the war factory cap unlocks, the tank cap unlocks, the AI_Unit
+// main-battle-tank doctrine opens and the barracks goes quiet so every
+// credit flows into the tank stream. The wave counter lives in a MODULE
+// array because the HouseClass layout is frozen (save compatibility,
+// fbe62084); it resets to zero on process restart / save load, which is
+// acceptable - the fallback simply re-arms after that many more waves.
+// ---------------------------------------------------------------------------
+#define AIB_TANK_FALLBACK_WAVES 3
+static int  aibRushWavesSent[HOUSE_COUNT] = {0};
+static bool aibTankFallbackAnnounced[HOUSE_COUNT] = {false};
+
+static inline bool AIB_TankFallback(HouseClass * house) {
+	return (house != NULL && house->ID >= 0 && house->ID < HOUSE_COUNT &&
+		aibRushWavesSent[house->ID] >= AIB_TANK_FALLBACK_WAVES);
+}
+
 void HouseClass::AI(void)
 {
 	assert(Houses.ID(this) == ID);
@@ -1642,18 +1662,46 @@ void HouseClass::AI(void)
 		// never blocks the wave) and, once the kennel stands, the two dogs
 		// present OR already fighting (aliveDogs >= 4 - production caps there,
 		// so waiting for more would deadlock the wave).
-		bool aibWaveReady = (!aibCanE1 || aibE1w >= aibWaveE1) &&
+		// AIBOOST 31.12: once the tank fallback is armed the quotas are frozen
+		// (AI_Infantry stops producing them), so the gate opens unconditionally -
+		// every leftover waiting soldier rides out with the tanks instead of
+		// standing at the base forever.
+		bool aibWaveReady = AIB_TankFallback(this) ||
+			((!aibCanE1 || aibE1w >= aibWaveE1) &&
 			(!aibCanE2 || aibE2w >= aibWaveE2) &&
-			(!aibKennelUp || aibDogw >= aibWaveDogs || aibDogsAlive >= 4);
+			(!aibKennelUp || aibDogw >= aibWaveDogs || aibDogsAlive >= 4));
 		if (aibWaveReady) {
 			// The wave is assembled - send EVERYBODY waiting together, then the
 			// next cycle starts producing for wave two.
+			int aibSent = 0;
 			for (int index = 0; index < Infantry.Count(); index++) {
 				InfantryClass * i = Infantry.Ptr(index);
 				if (i != NULL && !i->IsInLimbo && i->House == this && i->Strength > 0 &&
 					i->Mission != MISSION_HUNT) {
 					if (i->Team) i->Team->Remove(i);
 					i->Assign_Mission(MISSION_HUNT);
+					aibSent++;
+				}
+			}
+			// AIBOOST 31.12 (user): TANK FALLBACK counter - "если 2-3 волны
+			// пехоты не победили надо переходить в танки". A real wave is 10+
+			// soldiers sent in one tick; count it. Once AIB_TANK_FALLBACK_WAVES
+			// waves have gone out without breaking the enemy, the pivot arms:
+			// AI_CalcDynamics unlocks the war factory + tank caps and quiets
+			// the barracks (AIB_TankFallback), the AI_Unit tank doctrine opens
+			// and the deterministic infantry quota in AI_Infantry stops. The
+			// dynamics pass is forced here so the pivot does not wait for the
+			// next rare AI_CalcDynamics run.
+			if (aibSent >= 10 && ID >= 0 && ID < HOUSE_COUNT) {
+				aibRushWavesSent[ID]++;
+				if (!aibTankFallbackAnnounced[ID] && AIB_TankFallback(this)) {
+					aibTankFallbackAnnounced[ID] = true;
+					AI_CalcDynamics();
+					if (AILog.IsEnabled()) {
+						AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+							"Infantry rush stalled after %d waves - house=%d switching to tanks (war factory + tank caps unlocked, barracks quieted)",
+							aibRushWavesSent[ID], (int)ID);
+					}
 				}
 			}
 		}
@@ -9228,14 +9276,18 @@ int HouseClass::AI_Unit(void)
 		// which still covers the next main tank. While the main tank is not
 		// affordable, the AI holds the queue and saves for it instead of
 		// draining credits on anything else.
-		// AIBOOST 31.12 (user): the infantry rush (mode 5) never buys tanks -
-		// "бот пошёл в танки и тд, надо продавить пехотой и не спускать деньги".
-		// The building side already blocks WEAP (AIWarFactoryLimit=0 + the
-		// preferred-structures clamp), so this gate is defence in depth for a
-		// pre-placed / captured factory: mode 5 falls through to the weighted
-		// pick, which can only reach infantry while no factory stands.
+		// AIBOOST 31.12 (user): the infantry rush (mode 5) never buys tanks
+		// WHILE THE RUSH IS THE PLAN - "бот пошёл в танки и тд, надо продавить
+		// пехотой и не спускать деньги". The building side blocks WEAP
+		// (AIWarFactoryLimit=0 + the preferred-structures clamp), so this gate
+		// is defence in depth for a pre-placed / captured factory.
+		// AIBOOST 31.12 (user, round 4): "если 2-3 волны пехоты не победили
+		// надо переходить в танки" - once the tank fallback arms
+		// (AIB_TANK_FALLBACK_WAVES waves sent without breaking the enemy) the
+		// mode-5 house buys main battle tanks like any other skirmish house;
+		// the HouseClass::AI hammer sends them out with the infantry.
 		if (!IsHuman && Session.Type != GAME_NORMAL && AILLMNavyDecision != LLM_NAVY_ONLY
-			&& AIPersonalStrategyMode != 5
+			&& (AIPersonalStrategyMode != 5 || AIB_TankFallback(this))
 			&& Has_Live_Producer(RTTI_UNITTYPE)) {
 			UnitType mainTank = AI_MainTankType();
 			// AIBOOST 26.12: if the main tank type is banned after repeated
@@ -9937,7 +9989,13 @@ int HouseClass::AI_Infantry(void)
 	// production starts the next cycle immediately -> second / third waves keep
 	// coming. WAITING = Mission != MISSION_HUNT, so soldiers already fighting
 	// never block the quotas (stateless, HouseClass layout frozen).
-	if (!IsHuman && Session.Type != GAME_NORMAL && AIPersonalStrategyMode == 5 && IsBaseBuilding) {
+	// AIBOOST 31.12: the deterministic wave quota runs only WHILE the rush is
+	// still the plan - once the tank fallback arms (AIB_TANK_FALLBACK_WAVES
+	// waves sent without breaking the enemy) the quota stops and AI_CalcDynamics
+	// quiets the barracks (reserve/mult), so every credit flows into the tank
+	// stream. Existing waiting infantry is still sent by the hammer.
+	if (!IsHuman && Session.Type != GAME_NORMAL && AIPersonalStrategyMode == 5 && IsBaseBuilding
+		&& !AIB_TankFallback(this)) {
 		const int aibWaveE1 = 10;
 		const int aibWaveE2 = 10;
 		const int aibWaveDogs = 2;
@@ -13703,6 +13761,22 @@ void HouseClass::AI_CalcDynamics(void)
 			AIMaxAirNr = 0;
 			Rule.InfantryReserve = 100; //Build unlimited infantry if more cash than this
 			Rule.InfantryBaseMult = 5000; // nr of infantry * nr of buildings
+			// AIBOOST 31.12 (user): TANK FALLBACK - "если 2-3 волны пехоты
+			// не победили надо переходить в танки". Once AIB_TANK_FALLBACK_WAVES
+			// waves went out without breaking the enemy: the war factory
+			// unlocks (limit 1), the tank cap unlocks (30), and the barracks
+			// goes QUIET - the huge infantry reserve + zero base multiplier
+			// kill BOTH vanilla infantry gates (AI_Infantry ~10014: money >
+			// reserve OR infantry < buildings * mult), so every credit flows
+			// into the AI_Unit main-battle-tank stream. The rest stays locked
+			// (no naval / heli / defence). Existing infantry keeps fighting -
+			// the HouseClass::AI hammer still sends it every tick.
+			if (AIB_TankFallback(this)) {
+				AIWarFactoryLimit = 1;
+				AIMaxTanksNr = 30;
+				Rule.InfantryReserve = 999999;
+				Rule.InfantryBaseMult = 0;
+			}
 		}
 
 		//Tank rush
