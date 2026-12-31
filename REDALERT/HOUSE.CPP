@@ -1735,12 +1735,19 @@ void HouseClass::AI(void)
 		}
 		// AIBOOST 31.12 (user, round 5): "ракетчикам - приоритизируй стрельбу
 		// по огненным вышкам и дотам". Flame towers burn the whole wave down,
-		// so every hunting ROCKET SOLDIER (INFANTRY_E3) aims at the nearest
-		// enemy FLAME TURRET / PILLBOX (ДОТ, incl. camo) within
-		// aibInterceptRange cells FIRST - it outranks the infantry interceptor
-		// below. Once the tower is dead / out of radius, Greatest_Threat
-		// re-acquires the wave's building objective as usual. Camo pillboxes
-		// that are not legal targets yet are skipped (Target_Legal).
+		// so every hunting soldier aims at the nearest enemy FLAME TURRET /
+		// PILLBOX (ДОТ, incl. camo) within aibInterceptRange cells FIRST - it
+		// outranks the infantry interceptor below. Once the tower is dead /
+		// out of radius, Greatest_Threat re-acquires the wave's building
+		// objective as usual. Camo pillboxes that are not legal targets yet
+		// are skipped (Target_Legal).
+		// AIBOOST 31.12 (user, round 6): "если доты стоят слать мимо них
+		// пулеметчиков змейком бесполезно, надо или кучу пулеметчиков на дот"
+		// - the rule now covers EVERY hunting soldier except dogs (round 5
+		// was E3-only): the wave is a big group by construction (10 E1 +
+		// 10 E2 + dogs released together), so the nearest tower gets
+		// focus-fired and dies instead of mowing riflemen down one by one
+		// as they snake past.
 		BuildingClass * aibDef[64];
 		int aibDefN = 0;
 		for (int ii = 0; ii < Buildings.Count() && aibDefN < 64; ii++) {
@@ -1762,8 +1769,12 @@ void HouseClass::AI(void)
 					continue;
 				}
 				COORDINATE ic = i->Center_Coord();
-				// Rocket soldiers: flame turret / pillbox first.
-				if (i->Class->Type == INFANTRY_E3 && aibDefN > 0) {
+				// Flame turret / pillbox first - round 5 (rocket soldiers)
+				// extended in round 6 to the whole wave except dogs (they are
+				// melee-only, a building target would strand them): "кучу
+				// пулеметчиков на дот" - the assembled wave focus-fires the
+				// nearest tower together instead of trickling past it.
+				if (i->Class->Type != INFANTRY_DOG && aibDefN > 0) {
 					BuildingClass * bestB = NULL;
 					int bestBD = aibInterceptRange + 1;
 					for (int c = 0; c < aibDefN; c++) {
