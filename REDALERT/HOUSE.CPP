@@ -13714,7 +13714,12 @@ void HouseClass::AI_CalcDynamics(void)
 
 		//Dynamic stuff
 		if (Rule.AIAllowDynamicBaseGrow) {
-			if (enemy != NULL) {
+			// AIBOOST 31.12 (crash fix): CountEnemiesForThisAI counts only houses with
+			// CurBuildings > 0; at game end the enemy house is defeated (0 buildings) while
+			// the 'enemy' pointer stays set, so the (x * N) / N scalings below divided by zero
+			// (INT_DIVIDE_BY_ZERO in AI_CalcDynamics, aiboost-crash.log 31.12 12:56, EIP +0x6C82E).
+			// N == 0 -> no living enemy infrastructure to scale against; skip the whole block.
+			if (enemy != NULL && CountEnemiesForThisAI > 0) {
 				// Note we do always '1 +' to be sure the value is never a 0
 				//Refineries
 				TempCalculation = (int)((enemy->BQuantity[STRUCT_REFINERY] * CountEnemiesForThisAI) / CountEnemiesForThisAI);
