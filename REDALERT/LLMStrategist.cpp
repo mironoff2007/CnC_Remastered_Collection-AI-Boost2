@@ -622,7 +622,7 @@ static void StratDrawCircle(uint8_t* buf, int w, int h, int cx, int cy, int radi
 // Snapshot rendering
 //============================================================================
 
-static void StratLandColor(LandType land, int& r, int& g, int& b)
+static void StratLandColor(LandType land, OverlayType overlay, int& r, int& g, int& b)
 {
 	// Dark palette keeps unit/building markers readable on the minimap.
 	switch (land) {
@@ -633,7 +633,16 @@ static void StratLandColor(LandType land, int& r, int& g, int& b)
 		case LAND_WALL:
 			r = 90; g = 90; b = 90; break;
 		case LAND_TIBERIUM:
-			r = 140; g = 120; b = 20; break;
+			// AIBoost 31.12: gems (crystals) are worth ~3x more than gold ore.
+			// Draw them icy white-blue so the strategist LLM can tell the
+			// valuable fields apart from the cheap ore - LandType lumps both
+			// together as LAND_TIBERIUM, only the overlay distinguishes them.
+			if (overlay >= OVERLAY_GEMS1 && overlay <= OVERLAY_GEMS4) {
+				r = 200; g = 240; b = 255;
+			} else {
+				r = 140; g = 120; b = 20;
+			}
+			break;
 		default:
 			r = 30; g = 30; b = 30; break;
 	}
@@ -651,8 +660,9 @@ static void StratRenderLeftMap(uint8_t* rgb, HouseClass* me, HouseClass* enemy)
 			int wy = Map.MapCellY + cy;
 			int r = 20, g = 20, b = 20;
 			if (StratCellInBounds(wx, wy)) {
-				LandType land = Map[XY_Cell(wx, wy)].Land_Type();
-				StratLandColor(land, r, g, b);
+				CELL c = XY_Cell(wx, wy);
+				LandType land = Map[c].Land_Type();
+				StratLandColor(land, Map[c].Overlay, r, g, b);
 			}
 			int px = cx * 2;
 			int py = cy * 2;
@@ -835,8 +845,9 @@ static void StratRenderRightZoom(uint8_t* rgb, HouseClass* me, HouseClass* enemy
 			int wy = originY + zy;
 			int r = 15, g = 15, b = 15;
 			if (StratCellInBounds(wx, wy)) {
-				LandType land = Map[XY_Cell(wx, wy)].Land_Type();
-				StratLandColor(land, r, g, b);
+				CELL c = XY_Cell(wx, wy);
+				LandType land = Map[c].Land_Type();
+				StratLandColor(land, Map[c].Overlay, r, g, b);
 				// Slightly darken the zoom terrain so overlays stand out.
 				r = r / 2 + 8; g = g / 2 + 8; b = b / 2 + 8;
 			}
@@ -1807,10 +1818,20 @@ static std::string StratBuildStateJson(HouseClass* my, HouseClass* enemy, const 
 	long mapW = (Map.MapCellWidth > 0) ? (long)Map.MapCellWidth : 0L;
 	long mapH = (Map.MapCellHeight > 0) ? (long)Map.MapCellHeight : 0L;
 	long waterCells = 0;
+	long oreCells = 0;
+	long gemCells = 0;
 	for (long cy = 0; cy < mapH; cy++) {
 		for (long cx = 0; cx < mapW; cx++) {
-			LandType land = Map[XY_Cell((int)(Map.MapCellX + cx), (int)(Map.MapCellY + cy))].Land_Type();
-			if (land == LAND_WATER || land == LAND_RIVER) waterCells++;
+			CELL c = XY_Cell((int)(Map.MapCellX + cx), (int)(Map.MapCellY + cy));
+			LandType land = Map[c].Land_Type();
+			if (land == LAND_WATER || land == LAND_RIVER) {
+				waterCells++;
+			} else if (land == LAND_TIBERIUM) {
+				// AIBoost 31.12: tell the LLM how much cheap ore vs valuable
+				// gems the map holds (gems are worth ~3x more credits per load).
+				if (Map[c].Overlay >= OVERLAY_GEMS1 && Map[c].Overlay <= OVERLAY_GEMS4) gemCells++;
+				else oreCells++;
+			}
 		}
 	}
 	long totalCells = (mapW > 0 && mapH > 0) ? mapW * mapH : 1L;
@@ -1826,6 +1847,8 @@ static std::string StratBuildStateJson(HouseClass* my, HouseClass* enemy, const 
 	StratJsonInt(s, "width_cells", mapW, true);
 	StratJsonInt(s, "height_cells", mapH, true);
 	StratJsonInt(s, "water_pct", (long)waterPct, true);
+	StratJsonInt(s, "ore_cells", oreCells, true);
+	StratJsonInt(s, "gem_cells", gemCells, true);
 	// AIBoost 26.12 (user): hard fact for the strategist - the two bases sit on
 	// separate land masses (islands). When true a ground wave can never reach
 	// the enemy and the match must be played through the air and the sea.
@@ -1950,12 +1973,12 @@ static const char* StratSystemPrompt(void)
 		"You command a computer-controlled faction while a tactical layer (AI Boost 3.2) handles micro, pathfinding, base economy and unit production.\n"
 		"Each turn you receive a JSON state of both sides plus a 512x256 composite image:\n"
 		"- LEFT 256x256: full map, 1 cell = 2x2 pixels, dark sector grid every 8x8 sectors (32 px).\n"
-		"  Colors: dark gray = land, blue = water, gray = rock, yellow-brown = ore/gems, green = our units, red = enemy combat units, bright yellow 4x4 = enemy harvesters, cyan = our buildings, white = enemy construction yard, light gray = other enemy buildings.\n"
+		"  Colors: dark gray = land, blue = water, gray = rock, yellow-brown = cheap ore (gold), ice-white = valuable gems (crystals, worth ~3x more credits per load - our harvesters prioritize gem fields over ore), green = our units, red = enemy combat units, bright yellow 4x4 = enemy harvesters, cyan = our buildings, white = enemy construction yard, light gray = other enemy buildings.\n"
 		"- RIGHT 256x256: 32x32 cell zoom of the enemy base at 8x8 pixels per cell (centered on the enemy construction yard).\n"
 		"  Enemy buildings: red = construction yard, orange = refinery/storage, light blue = power plants, magenta = war factory/barracks/airfield/helipad, gray = other.\n"
 		"  Enemy dogs = orange 4x4, enemy rocket infantry = red, enemy vehicles = red, enemy harvesters = yellow, our units = green.\n"
 		"  Range circles: pink = enemy ground defenses (Tesla/turret/pillbox/flame turret), purple = enemy anti-air (SAM/AA gun/rocket infantry).\n"
-		"The JSON also contains map:{width_cells,height_cells,water_pct,bases_water_separated}. bases_water_separated=true is a HARD FACT: the two bases sit on separate land masses (islands) and NO land path between them exists - ground units (tanks, foot Tanya, harvester hunts) physically cannot reach the enemy. Use water_pct with the image to judge the map: a small map has both bases close and reachable on foot; a large map or water-separated bases cannot be reached by ground alone.\n"
+		"The JSON also contains map:{width_cells,height_cells,water_pct,ore_cells,gem_cells,bases_water_separated}. ore_cells/gem_cells count the tiberium cells on the map: gems (ice-white in the image) are worth ~3x more credits per load than ore (yellow-brown), so a map rich in gem_cells means a stronger economy once the harvesters reach those fields. bases_water_separated=true is a HARD FACT: the two bases sit on separate land masses (islands) and NO land path between them exists - ground units (tanks, foot Tanya, harvester hunts) physically cannot reach the enemy. Use water_pct with the image to judge the map: a small map has both bases close and reachable on foot; a large map or water-separated bases cannot be reached by ground alone.\n"
 		"You must adapt your macro strategy to this specific game state and map.\n"
 		"STRATEGY OPTIONS:\n"
 		"- TANK_RUSH: mass tanks and assault the enemy construction yard/war factory. The default strong answer on small maps and whenever the economy is weak or credits are low: put every war factory on tanks the moment a factory exists. No tech centre, no helipad, no Chinook, no aircraft needed. Pure tank rush is a complete strategy by itself - do not stack Tanya or air units on top of it unless the economy is strong. Set ground_target to choose what the wave strikes first: HARVESTERS starves the enemy economy, BUILDINGS grinds production down, UNITS destroys the enemy army first. The tactical layer masses the wave at your base (single tanks never trickle in alone) before it strikes. NEVER choose TANK_RUSH when bases_water_separated=true - the wave would pile up on the water and never fire a shot.\n"

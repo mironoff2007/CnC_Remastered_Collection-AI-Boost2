@@ -146,6 +146,10 @@ class RulesClass {
 		int AIAttackMinimaldefenseSendUnitsSwitchHigh2All = 8;
 		fixed AIHarvesterMultiplier;
 		int AIHarvesterMemoryValue = 50;
+		// AIBoost 31.12: harvesters prefer valuable gem (crystal) fields over
+		// cheap gold ore (AIBOOST.INI [MOREQOL], see Goto_Tiberium).
+		int AIHarvesterGemPriority = 1;
+		int AIHarvesterGemDistanceFactor = 3;
 		int AIHarvesterMaxLimit = 10;
 		int AIHarvesterHuntMadness = 5;
 		int AIBuildingsMultiplier = 2;

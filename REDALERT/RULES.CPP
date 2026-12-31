@@ -605,6 +605,8 @@ bool RulesClass::General(CCINIClass & ini)
 
 		AllowTechStealing = ini.Get_Bool(MOREQOL, "AllowTechStealing", true);
 		AIHarvesterMemoryValue = ini.Get_Int(MOREQOL, "AIHarvesterMemoryValue", 50);
+		AIHarvesterGemPriority = ini.Get_Int(MOREQOL, "AIHarvesterGemPriority", 1);
+		AIHarvesterGemDistanceFactor = ini.Get_Int(MOREQOL, "AIHarvesterGemDistanceFactor", 3);
 
 		InfantryGroupSize = ini.Get_Int(MOREQOL, "InfantryGroupSize", 5);
 		AIBoostIQLevel = ini.Get_Int(MOREQOL, "AIBoostIQLevel", 3);

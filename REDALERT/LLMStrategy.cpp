@@ -425,7 +425,7 @@ static bool LLM_Encode_Png(int width, int height, const std::vector<unsigned cha
 // Map rendering: build a small top-down PNG from the game map cells
 // ---------------------------------------------------------------------------
 
-static bool LLM_Build_Map_Png(std::vector<unsigned char>& png, int& water_pct, int& tib_pct, int& out_w, int& out_h)
+static bool LLM_Build_Map_Png(std::vector<unsigned char>& png, int& water_pct, int& tib_pct, int& ore_pct, int& gem_pct, int& out_w, int& out_h)
 {
 	LLM_LOG(AI_LOG_DEBUG, "Build_Map_Png: starting map rendering");
 	
@@ -475,6 +475,8 @@ static bool LLM_Build_Map_Png(std::vector<unsigned char>& png, int& water_pct, i
 
 	long water_count = 0;
 	long tib_count = 0;
+	long ore_count = 0;
+	long gem_count = 0;
 	long total_count = (long)cells_w * (long)cells_h;
 
 	for (int y = 0; y < cells_h; y++) {
@@ -496,8 +498,29 @@ static bool LLM_Build_Map_Png(std::vector<unsigned char>& png, int& water_pct, i
 				default:			r = 40;  g = 40;  b = 40;  break;
 			}
 
+			/*
+			**	AIBoost 31.12 (user): the map must tell expensive gems (crystals)
+			**	apart from cheap gold ore. LandType lumps them together as
+			**	LAND_TIBERIUM - only CellClass::Overlay distinguishes them
+			**	(OVERLAY_GEMS1..4 vs OVERLAY_GOLD1..4). Gems are drawn icy
+			**	white-blue so the LLM can spot the valuable fields; the prompt
+			**	legend explains the two colors.
+			*/
+			bool is_gem = false;
+			if (land == LAND_TIBERIUM) {
+				OverlayType ov = Map[cell].Overlay;
+				is_gem = (ov >= OVERLAY_GEMS1 && ov <= OVERLAY_GEMS4);
+				if (is_gem) {
+					r = 225; g = 245; b = 255;
+				}
+			}
+
 			if (land == LAND_WATER || land == LAND_RIVER) water_count++;
-			if (land == LAND_TIBERIUM) tib_count++;
+			if (land == LAND_TIBERIUM) {
+				tib_count++;
+				if (is_gem) gem_count++;
+				else ore_count++;
+			}
 
 			for (int sy = 0; sy < scale; sy++) {
 				int py = y * scale + sy;
@@ -514,9 +537,11 @@ static bool LLM_Build_Map_Png(std::vector<unsigned char>& png, int& water_pct, i
 
 	water_pct = (int)((water_count * 100) / total_count);
 	tib_pct = (int)((tib_count * 100) / total_count);
+	ore_pct = (int)((ore_count * 100) / total_count);
+	gem_pct = (int)((gem_count * 100) / total_count);
 	
-	LLM_LOG(AI_LOG_INFO, "Map stats: water=%d%%, tiberium=%d%%, total_cells=%ld", 
-		water_pct, tib_pct, total_count);
+	LLM_LOG(AI_LOG_INFO, "Map stats: water=%d%%, tiberium=%d%% (ore=%d%%, gems=%d%%), total_cells=%ld", 
+		water_pct, tib_pct, ore_pct, gem_pct, total_count);
 	
 	bool result = LLM_Encode_Png(out_w, out_h, rgb, png);
 	LLM_LOG(AI_LOG_INFO, "Build_Map_Png: PNG encoding %s, size=%zu bytes", 
@@ -529,7 +554,7 @@ static bool LLM_Build_Map_Png(std::vector<unsigned char>& png, int& water_pct, i
 // Prompt building
 // ---------------------------------------------------------------------------
 
-static std::string LLM_Build_Navy_Prompt(int faction_is_soviet, int map_w, int map_h, int water_pct, int tib_pct, bool send_image)
+static std::string LLM_Build_Navy_Prompt(int faction_is_soviet, int map_w, int map_h, int water_pct, int ore_pct, int gem_pct, bool send_image)
 {
 	std::string p;
 	p += "You are an expert strategy analyst for Command & Conquer: Red Alert (Remastered).\n";
@@ -538,7 +563,7 @@ static std::string LLM_Build_Navy_Prompt(int faction_is_soviet, int map_w, int m
 	p += "\n";
 	if (send_image) {
 		p += "The attached image is a top-down map of the battlefield.\n";
-		p += "Legend: blue = water, green = land, yellow = ore/tiberium, gray = rock, tan = beach, dark = impassable.\n";
+		p += "Legend: blue = water, green = land, yellow = cheap ore (gold tiberium), ice-white = valuable gems (crystals, worth ~3x more per load - the AI economy prioritizes gem fields), gray = rock, tan = beach, dark = impassable.\n";
 	}
 	p += "Task (useNavy): analyze the prospects of naval warfare on this map for the ";
 	p += (faction_is_soviet ? "ussr" : "allies");
@@ -549,8 +574,10 @@ static std::string LLM_Build_Navy_Prompt(int faction_is_soviet, int map_w, int m
 	p += LLM_Num_To_String((long)map_h);
 	p += " cells; water ";
 	p += LLM_Num_To_String((long)water_pct);
-	p += "%; ore/tiberium ";
-	p += LLM_Num_To_String((long)tib_pct);
+	p += "%; ore ";
+	p += LLM_Num_To_String((long)ore_pct);
+	p += "%; gems ";
+	p += LLM_Num_To_String((long)gem_pct);
 	p += "%.\n";
 	p += "Consider: total and connected water area, islands, chokepoints, whether enemy bases can be reached by sea, safe shipyard/sub-pen locations, and whether ground-only play is sufficient.\n";
 	p += "IMPORTANT: rivers, straits or any blue channel that splits the map into separate land regions are NAVIGABLE - ships travel them to cross between separated areas. A waterway dividing the map NEVER means 'no navy'.\n";
@@ -605,7 +632,7 @@ static int LLM_Parse_Navy_Decision(const std::string& text)
 // ---------------------------------------------------------------------------
 
 static std::string LLM_Build_Rush_Prompt(int faction_is_soviet, int base_dist_cells,
-	int map_w, int map_h, int water_pct, int tib_pct, bool send_image)
+	int map_w, int map_h, int water_pct, int ore_pct, int gem_pct, bool send_image)
 {
 	std::string p;
 	p += "You are an expert strategy analyst for Command & Conquer: Red Alert (Remastered).\n";
@@ -614,7 +641,7 @@ static std::string LLM_Build_Rush_Prompt(int faction_is_soviet, int base_dist_ce
 	p += "\n";
 	if (send_image) {
 		p += "The attached image is a top-down map of the battlefield.\n";
-		p += "Legend: blue = water, green = land, yellow = ore/tiberium, gray = rock, tan = beach, dark = impassable.\n";
+		p += "Legend: blue = water, green = land, yellow = cheap ore (gold tiberium), ice-white = valuable gems (crystals, worth ~3x more per load - the AI economy prioritizes gem fields), gray = rock, tan = beach, dark = impassable.\n";
 	}
 	p += "Task (infantryRush): both starting bases are already placed. The distance between our construction yard and the nearest enemy construction yard is ";
 	p += LLM_Num_To_String((long)base_dist_cells);
@@ -624,8 +651,10 @@ static std::string LLM_Build_Rush_Prompt(int faction_is_soviet, int base_dist_ce
 	p += LLM_Num_To_String((long)map_h);
 	p += " cells, water ";
 	p += LLM_Num_To_String((long)water_pct);
-	p += "%, ore/tiberium ";
-	p += LLM_Num_To_String((long)tib_pct);
+	p += "%, ore ";
+	p += LLM_Num_To_String((long)ore_pct);
+	p += "%, gems ";
+	p += LLM_Num_To_String((long)gem_pct);
 	p += "%).\n";
 	p += "Decide whether this faction should open with a FAST INFANTRY RUSH: barracks first, mass infantry, and pressure the enemy base early, instead of the normal economy/tank build order.\n";
 	p += "Consider: the short base distance (a rush is only viable when the bases are close), the terrain between the bases (water channels, cliffs or chokepoints can block a foot attack even at short distance), the faction's infantry, and the attached map image.\n";
@@ -1296,11 +1325,13 @@ bool LLMStrategy_RequestNavyAnalysis(int house_id, int faction_is_soviet)
 	std::vector<unsigned char> png;
 	int water_pct = 0;
 	int tib_pct = 0;
+	int ore_pct = 0;
+	int gem_pct = 0;
 	int map_w = 0;
 	int map_h = 0;
 	
 	LLM_LOG(AI_LOG_INFO, "Building map PNG for house %d...", house_id);
-	if (!LLM_Build_Map_Png(png, water_pct, tib_pct, map_w, map_h)) {
+	if (!LLM_Build_Map_Png(png, water_pct, tib_pct, ore_pct, gem_pct, map_w, map_h)) {
 		LLM_LOG(AI_LOG_ERROR, "RequestNavyAnalysis: FAILED to render map PNG");
 		InterlockedExchange(&g_busy, 0);
 		return false;
@@ -1311,7 +1342,7 @@ bool LLMStrategy_RequestNavyAnalysis(int house_id, int faction_is_soviet)
 	req->house_id = house_id;
 	req->generation = (int)InterlockedCompareExchange(&g_generation, 0, 0);
 	req->png.swap(png);
-	req->prompt = LLM_Build_Navy_Prompt(faction_is_soviet, map_w, map_h, water_pct, tib_pct, Rule.AILLMSendMapImage);
+	req->prompt = LLM_Build_Navy_Prompt(faction_is_soviet, map_w, map_h, water_pct, ore_pct, gem_pct, Rule.AILLMSendMapImage);
 	req->endpoint = (Rule.AILLMEndpoint[0] != 0) ? std::string(Rule.AILLMEndpoint) : std::string("http://localhost:1234/v1/chat/completions");
 	req->model = (Rule.AILLMModel[0] != 0) ? std::string(Rule.AILLMModel) : std::string("local-model");
 	req->api_key = (Rule.AILLMApiKey[0] != 0) ? std::string(Rule.AILLMApiKey) : std::string("lm-studio");
@@ -1332,7 +1363,9 @@ bool LLMStrategy_RequestNavyAnalysis(int house_id, int faction_is_soviet)
 		log += "\nmap: " + LLM_Num_To_String((long)map_w);
 		log += "x" + LLM_Num_To_String((long)map_h);
 		log += " cells, water " + LLM_Num_To_String((long)water_pct);
-		log += "%, ore/tiberium " + LLM_Num_To_String((long)tib_pct) + "%\n";
+		log += "%, tiberium " + LLM_Num_To_String((long)tib_pct);
+		log += "% (ore " + LLM_Num_To_String((long)ore_pct);
+		log += "%, gems " + LLM_Num_To_String((long)gem_pct) + "%)\n";
 		log += "image_sent: ";
 		log += (image_sent ? "yes" : "no");
 		log += ", png_bytes: " + LLM_Num_To_String((long)req->png.size()) + "\n";
@@ -1399,11 +1432,13 @@ bool LLMStrategy_RequestRushAnalysis(int house_id, int faction_is_soviet, int ba
 	std::vector<unsigned char> png;
 	int water_pct = 0;
 	int tib_pct = 0;
+	int ore_pct = 0;
+	int gem_pct = 0;
 	int map_w = 0;
 	int map_h = 0;
 
 	LLM_LOG(AI_LOG_INFO, "Building map PNG for rush analysis (house %d)...", house_id);
-	if (!LLM_Build_Map_Png(png, water_pct, tib_pct, map_w, map_h)) {
+	if (!LLM_Build_Map_Png(png, water_pct, tib_pct, ore_pct, gem_pct, map_w, map_h)) {
 		LLM_LOG(AI_LOG_ERROR, "RequestRushAnalysis: FAILED to render map PNG");
 		InterlockedExchange(&g_rush_busy, 0);
 		return false;
@@ -1416,7 +1451,7 @@ bool LLMStrategy_RequestRushAnalysis(int house_id, int faction_is_soviet, int ba
 	req->base_dist_cells = base_dist_cells;
 	req->png.swap(png);
 	req->prompt = LLM_Build_Rush_Prompt(faction_is_soviet, base_dist_cells, map_w, map_h,
-		water_pct, tib_pct, Rule.AILLMSendMapImage);
+		water_pct, ore_pct, gem_pct, Rule.AILLMSendMapImage);
 	req->endpoint = (Rule.AILLMEndpoint[0] != 0) ? std::string(Rule.AILLMEndpoint) : std::string("http://localhost:1234/v1/chat/completions");
 	req->model = (Rule.AILLMModel[0] != 0) ? std::string(Rule.AILLMModel) : std::string("local-model");
 	req->api_key = (Rule.AILLMApiKey[0] != 0) ? std::string(Rule.AILLMApiKey) : std::string("lm-studio");
@@ -1438,7 +1473,9 @@ bool LLMStrategy_RequestRushAnalysis(int house_id, int faction_is_soviet, int ba
 		log += "\nmap: " + LLM_Num_To_String((long)map_w);
 		log += "x" + LLM_Num_To_String((long)map_h);
 		log += " cells, water " + LLM_Num_To_String((long)water_pct);
-		log += "%, ore/tiberium " + LLM_Num_To_String((long)tib_pct) + "%\n";
+		log += "%, tiberium " + LLM_Num_To_String((long)tib_pct);
+		log += "% (ore " + LLM_Num_To_String((long)ore_pct);
+		log += "%, gems " + LLM_Num_To_String((long)gem_pct) + "%)\n";
 		log += "image_sent: ";
 		log += (image_sent ? "yes" : "no");
 		log += ", png_bytes: " + LLM_Num_To_String((long)req->png.size()) + "\n";

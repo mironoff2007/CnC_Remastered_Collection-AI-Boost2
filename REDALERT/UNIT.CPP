@@ -2600,63 +2600,149 @@ bool UnitClass::Goto_Tiberium(int rad)
 		} else {
 
 			/*
-			**	Perform a ring search outward from the center.
+			**	AIBoost 31.12 (user): gem-field priority. LandType cannot tell
+			**	gems from gold ore (both are LAND_TIBERIUM) and the stock ring
+			**	search leaves at the FIRST ring holding any tiberium, so the
+			**	harvester always starves on cheap nearby ore while valuable gem
+			**	fields sit untouched. Scan the whole radius once, remember the
+			**	best gem cell and the best ore cell, and head for the gems
+			**	unless the only ore is much closer (gems are worth ~3x more per
+			**	load, so a gem field up to AIHarvesterGemDistanceFactor times
+			**	farther still pays off). Ore-only maps keep the exact vanilla
+			**	behavior: first ring with ore wins, richest cell inside it.
+			**	Fences are no obstacle: harvesters are crushers (MZONE_CRUSHER),
+			**	A* paths through crushable walls and Per_Cell_Process flattens
+			**	them cell by cell on the way to the gems.
 			*/
-			for (int radius = 1; radius < rad; radius++) {
-				CELL cell = center;
-				CELL bestcell = 0;
-				int tiberium = 0;
-				int besttiberium = 0;
-				for (int x = -radius; x <= radius; x++) {
+			if (Rule.AIHarvesterGemPriority) {
+				CELL bestgem = 0;
+				int bestgemvalue = 0;
+				int bestgemring = 0;
+				CELL bestore = 0;
+				int bestorevalue = 0;
+				int bestorering = 0;
 
-					/*
-					**	Randomize the corners.
-					*/
-					int corner[2];
-					int corners[4][2] = {
-						{x, -radius},
-						{x, +radius},
-						{-radius, x},
-						{+radius, x}
-					};
-					for (int i = 0; i < 3; i++) {
-						int j = i + rand() / (RAND_MAX / (4 - i) + 1);
-						memcpy(&corner, &corners[j], sizeof(corner));
-						memcpy(&corners[j], &corners[i], sizeof(corner));
-						memcpy(&corners[i], corner, sizeof(corner));
-					}
+				for (int radius = 1; radius < rad; radius++) {
+					for (int x = -radius; x <= radius; x++) {
 
-					cell = center;
-					tiberium = Tiberium_Check(cell, corners[0][0], corners[0][1]);
-					if (tiberium > besttiberium) {
-						bestcell = cell;
-						besttiberium = tiberium;
-					}
+						/*
+						**	Randomize the corners.
+						*/
+						int corner[2];
+						int corners[4][2] = {
+							{x, -radius},
+							{x, +radius},
+							{-radius, x},
+							{+radius, x}
+						};
+						for (int i = 0; i < 3; i++) {
+							int j = i + rand() / (RAND_MAX / (4 - i) + 1);
+							memcpy(&corner, &corners[j], sizeof(corner));
+							memcpy(&corners[j], &corners[i], sizeof(corner));
+							memcpy(&corners[i], corner, sizeof(corner));
+						}
 
-					cell = center;
-					tiberium = Tiberium_Check(cell, corners[1][0], corners[1][1]);
-					if (tiberium > besttiberium) {
-						bestcell = cell;
-						besttiberium = tiberium;
-					}
+						for (int i = 0; i < 4; i++) {
+							CELL cell = center;
+							int tiberium = Tiberium_Check(cell, corners[i][0], corners[i][1]);
+							if (tiberium <= 0) continue;
 
-					cell = center;
-					tiberium = Tiberium_Check(cell, corners[2][0], corners[2][1]);
-					if (tiberium > besttiberium) {
-						bestcell = cell;
-						besttiberium = tiberium;
-					}
-
-					cell = center;
-					tiberium = Tiberium_Check(cell, corners[3][0], corners[3][1]);
-					if (tiberium > besttiberium) {
-						bestcell = cell;
-						besttiberium = tiberium;
+							OverlayType ov = Map[cell].Overlay;
+							if (ov >= OVERLAY_GEMS1 && ov <= OVERLAY_GEMS4) {
+								// Rings are scanned in ascending order, so a strict
+								// ">" keeps the nearer ring on equal value.
+								if (tiberium > bestgemvalue) {
+									bestgem = cell;
+									bestgemvalue = tiberium;
+									bestgemring = radius;
+								}
+							} else {
+								/*
+								**	Vanilla semantics: the FIRST ring holding ore
+								**	wins; inside that ring the richest cell wins.
+								*/
+								if (bestore == 0 || (radius == bestorering && tiberium > bestorevalue)) {
+									bestore = cell;
+									bestorevalue = tiberium;
+									bestorering = radius;
+								}
+							}
+						}
 					}
 				}
-				if (bestcell) {
-					Assign_Destination(::As_Target(bestcell));
+
+				int factor = Rule.AIHarvesterGemDistanceFactor;
+				if (factor < 1) factor = 1;
+
+				if (bestgem != 0 && (bestore == 0 || bestgemring <= bestorering * factor)) {
+					Assign_Destination(::As_Target(bestgem));
 					return(false);
+				}
+				if (bestore != 0) {
+					Assign_Destination(::As_Target(bestore));
+					return(false);
+				}
+			} else {
+
+				/*
+				**	Perform a ring search outward from the center.
+				*/
+				for (int radius = 1; radius < rad; radius++) {
+					CELL cell = center;
+					CELL bestcell = 0;
+					int tiberium = 0;
+					int besttiberium = 0;
+					for (int x = -radius; x <= radius; x++) {
+
+						/*
+						**	Randomize the corners.
+						*/
+						int corner[2];
+						int corners[4][2] = {
+							{x, -radius},
+							{x, +radius},
+							{-radius, x},
+							{+radius, x}
+						};
+						for (int i = 0; i < 3; i++) {
+							int j = i + rand() / (RAND_MAX / (4 - i) + 1);
+							memcpy(&corner, &corners[j], sizeof(corner));
+							memcpy(&corners[j], &corners[i], sizeof(corner));
+							memcpy(&corners[i], corner, sizeof(corner));
+						}
+
+						cell = center;
+						tiberium = Tiberium_Check(cell, corners[0][0], corners[0][1]);
+						if (tiberium > besttiberium) {
+							bestcell = cell;
+							besttiberium = tiberium;
+						}
+
+						cell = center;
+						tiberium = Tiberium_Check(cell, corners[1][0], corners[1][1]);
+						if (tiberium > besttiberium) {
+							bestcell = cell;
+							besttiberium = tiberium;
+						}
+
+						cell = center;
+						tiberium = Tiberium_Check(cell, corners[2][0], corners[2][1]);
+						if (tiberium > besttiberium) {
+							bestcell = cell;
+							besttiberium = tiberium;
+						}
+
+						cell = center;
+						tiberium = Tiberium_Check(cell, corners[3][0], corners[3][1]);
+						if (tiberium > besttiberium) {
+							bestcell = cell;
+							besttiberium = tiberium;
+						}
+					}
+					if (bestcell) {
+						Assign_Destination(::As_Target(bestcell));
+						return(false);
+					}
 				}
 			}
 		}
