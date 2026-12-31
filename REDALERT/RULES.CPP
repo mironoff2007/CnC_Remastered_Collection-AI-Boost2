@@ -626,7 +626,7 @@ bool RulesClass::General(CCINIClass & ini)
 		AILLMTimeoutMs = ini.Get_Int(MOREQOL, "AILLMTimeoutMs", 60000);
 		AILLMMaxTokens = ini.Get_Int(MOREQOL, "AILLMMaxTokens", 8192);
 		AILLMOnlyNavyMinWaterPercent = ini.Get_Int(MOREQOL, "AILLMOnlyNavyMinWaterPercent", 10);
-		AILLMInfantryRushMaxBaseDist = ini.Get_Int(MOREQOL, "AILLMInfantryRushMaxBaseDist", 32);
+		AILLMInfantryRushMaxBaseDist = ini.Get_Int(MOREQOL, "AILLMInfantryRushMaxBaseDist", 40);
 		// AIBOOST 31.12 (user): deterministic start-of-match infantry-rush
 		// chance (percent, no LLM). 0 = never, 100 = always.
 		AIInfantryRushChance = ini.Get_Int(MOREQOL, "AIInfantryRushChance", 50);

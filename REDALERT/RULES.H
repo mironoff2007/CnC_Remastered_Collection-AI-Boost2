@@ -125,7 +125,8 @@ class RulesClass {
 		// SPEC 2026-12-30: the start-of-match infantryRush LLM query is only sent
 		// when the two starting construction yards are at most this many cells
 		// apart (Chebyshev distance). Bases farther apart than this never query.
-		int AILLMInfantryRushMaxBaseDist = 32;
+		// AIBOOST 31.12 (user: "надо чтобы был повышай порог"): 32 -> 40.
+		int AILLMInfantryRushMaxBaseDist = 40;
 		// AIBOOST 31.12 (user): "сделай без ллм по расстоянию и параметр
 		// вероятности 50% в ini выбора этой стратегии" - the start-of-match
 		// infantry-rush decision is DETERMINISTIC (no LLM query): when the
