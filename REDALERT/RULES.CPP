@@ -607,6 +607,7 @@ bool RulesClass::General(CCINIClass & ini)
 		AIHarvesterMemoryValue = ini.Get_Int(MOREQOL, "AIHarvesterMemoryValue", 50);
 		AIHarvesterGemPriority = ini.Get_Int(MOREQOL, "AIHarvesterGemPriority", 1);
 		AIHarvesterGemDistanceFactor = ini.Get_Int(MOREQOL, "AIHarvesterGemDistanceFactor", 3);
+		AISmallMapMaxCells = ini.Get_Int(MOREQOL, "AISmallMapMaxCells", 9216);
 
 		InfantryGroupSize = ini.Get_Int(MOREQOL, "InfantryGroupSize", 5);
 		AIBoostIQLevel = ini.Get_Int(MOREQOL, "AIBoostIQLevel", 3);

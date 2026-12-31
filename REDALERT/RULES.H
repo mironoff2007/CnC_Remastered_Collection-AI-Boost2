@@ -158,6 +158,11 @@ class RulesClass {
 		// cheap gold ore (AIBOOST.INI [MOREQOL], see Goto_Tiberium).
 		int AIHarvesterGemPriority = 1;
 		int AIHarvesterGemDistanceFactor = 3;
+		// AIBoost 31.12: small-map tank-rush doctrine gate - a match whose
+		// playable area (in cells) is at most this is a "small map": the rush
+		// wave hunts enemy ore trucks while they live and attacks the base
+		// through a weak window (LLMStrategist.cpp StratIsSmallMap).
+		int AISmallMapMaxCells = 9216;
 		int AIHarvesterMaxLimit = 10;
 		int AIHarvesterHuntMadness = 5;
 		int AIBuildingsMultiplier = 2;

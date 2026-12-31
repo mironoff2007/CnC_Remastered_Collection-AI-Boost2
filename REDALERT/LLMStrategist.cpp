@@ -1999,7 +1999,7 @@ static const char* StratSystemPrompt(void)
 		"Allowed strategy values: TANK_RUSH, TANYA_GROUND, HUNT_HARVESTERS, AIR_STRIKE, TANYA_DROP, DEFEND, PHASE_INFILTRATION, CRUISER_SIEGE, SPY_SABOTAGE, CHRONO_FLANK, CHRONOSPHERE.\n"
 		"Allowed air_target_type values: CONYARD, SILOS_REF, POWER, HARVESTERS.\n"
 		"Allowed ground_target values: HARVESTERS, BUILDINGS, UNITS.\n"
-		"ground_target (TANK_RUSH / TANYA_GROUND): what the ground wave attacks first. HARVESTERS = starve the enemy economy (best when enemy_state.harvesters_total is high and the enemy keeps trucks in the field). BUILDINGS = grind down enemy production (safe default). UNITS = destroy the enemy army first (best when enemy_state.tanks clearly exceeds yours). You decide this per map - the tactical layer only executes the choice.\n"
+		"ground_target (TANK_RUSH / TANYA_GROUND): what the ground wave attacks first. HARVESTERS = starve the enemy economy (best when enemy_state.harvesters_total is high and the enemy keeps trucks in the field). BUILDINGS = grind down enemy production (safe default). UNITS = destroy the enemy army first (best when enemy_state.tanks clearly exceeds yours). You decide this per map - the tactical layer only executes the choice. EXCEPTION: on a SMALL map (map.width_cells/height_cells <= 96) the tactical layer auto-hunts enemy ore trucks during any ground rush no matter which value you pick (truck harassment is the small-map doctrine; our own trucks are guarded automatically), and it enters the enemy base through a gap in the defenses instead of the strongest wall.\n"
 		"Allowed attack_side values: NORTH, SOUTH, EAST, WEST, NE, NW, SE, SW.\n"
 		"FACTION NOTES: the soviet faction has NO siege cruiser - never choose CRUISER_SIEGE for soviet (prefer AIR_STRIKE, TANK_RUSH, TANYA_GROUND, PHASE_INFILTRATION or CHRONO_FLANK). The CHRONOSPHERE trap is ALLIES ONLY - never choose it for soviet.\n"
 		"Both factions can build a radar, then a tech centre, a helipad (Longbow/Hind/Chinook) and an airfield (MiG/Yak); AIR_STRIKE, TANYA_DROP and PHASE_INFILTRATION require those.\n"
@@ -3317,6 +3317,139 @@ static void StratComputeEdgeWaypoint(const std::string& side, int targetX, int t
 	wy = StratClampInt(wy, minY, maxY);
 }
 
+//----------------------------------------------------------------------------
+// AIBoost 31.12 (user): "на такой мелкой карте при танковом раше бот должен
+// атаковать ore track и защищать свои и искать окно для атаки на базу".
+// Small-map detection for the tank-rush harassment doctrine: a match whose
+// playable area is at most Rule.AISmallMapMaxCells (default 96*96 - the same
+// boundary the Chinook gate uses for "bigMap") is a close-quarters fight:
+// bases, ore fields and harvesters all sit within a short march. Scanned once
+// per match with the same stride-2 pass as StratTanyaDropJustified below.
+// While the map is not loaded yet (no playable cell) the result is NOT cached
+// and false is returned - the next directive tick retries.
+//----------------------------------------------------------------------------
+static bool StratIsSmallMap(void)
+{
+	static long cachedMatchId = -1;
+	static bool cached = false;
+	long cur = InterlockedCompareExchange(&g_CurrentMatchId, 0, 0);
+	if (cur > 0 && cachedMatchId == cur) return cached;
+
+	int step = 2;
+	int inMap = 0;
+	for (int y = 0; y < MAP_CELL_H; y += step) {
+		for (int x = 0; x < MAP_CELL_W; x += step) {
+			if (Map[XY_Cell(x, y)].Land_Type() != LAND_NONE) inMap++;
+		}
+	}
+	if (inMap <= 0) return false;	// map not ready - do not cache, retry next tick
+
+	long area = (long)inMap * step * step;
+	bool isSmall = (area <= (long)Rule.AISmallMapMaxCells);
+	StratLogInfo("SmallMap gate: match=%ld playable_cells=%d small=%s (max=%d)",
+		(long)cur, inMap, isSmall ? "yes - rush harasses ore trucks" : "no",
+		Rule.AISmallMapMaxCells);
+	cached = isSmall;
+	cachedMatchId = cur;
+	return cached;
+}
+
+//----------------------------------------------------------------------------
+// AIBoost 31.12 (user): "искать окно для атаки на базу" - the wave must not
+// slam into the strongest wall / turret line. Scan a Chebyshev ring (radius
+// 4..16 cells) around the enemy base for a ground-passable cell that is NOT
+// covered by a building and sits away from every enemy defensive structure -
+// a "window" in the defense - preferring the side the directive attacks from.
+// The blind flank waypoint (a fixed 12-cell offset) could land behind walls
+// or inside the gun line; the window gives the wave a real entry point.
+// Passability is the SAME bridge-aware rule as the water-separation BFS
+// (water / river / rock / wall / none block; Is_Bridge_Here cells pass).
+// Returns false when no weak window exists - the caller keeps the flank
+// waypoint. Cost: ~6.5k ring iterations per directive tick, negligible.
+//----------------------------------------------------------------------------
+static bool StratFindWeakWindow(HouseClass* enemy, int baseX, int baseY,
+	const std::string& preferSide, int& wx, int& wy)
+{
+	// Preferred approach point - the same side offset table the flank uses.
+	int px = 0, py = 0;
+	StratComputeFlankWaypoint(preferSide, baseX, baseY, px, py);
+
+	// Enemy guns: the defensive structures the window must stay clear of.
+	static CELL defCells[96];
+	int defN = 0;
+	for (int bi = 0; bi < Buildings.Count() && defN < 96; bi++) {
+		BuildingClass* b = Buildings.Ptr(bi);
+		if (!StratObjectAlive(b) || StratHouseOf(b) != enemy) continue;
+		StructType st = b->Class->Type;
+		bool isDef = (st == STRUCT_TESLA || st == STRUCT_TURRET || st == STRUCT_PILLBOX ||
+			st == STRUCT_CAMOPILLBOX || st == STRUCT_FLAME_TURRET);
+		if (!isDef) continue;
+		defCells[defN++] = Coord_Cell(b->Center_Coord());
+	}
+
+	int ox = (int)Map.MapCellX;
+	int oy = (int)Map.MapCellY;
+	int mapW = (int)Map.MapCellWidth;
+	int mapH = (int)Map.MapCellHeight;
+
+	int bestScore = 0x7FFFFFFF;
+	int bestX = 0, bestY = 0;
+	bool found = false;
+
+	for (int r = 4; r <= 16; r++) {
+		for (int dy = -r; dy <= r; dy++) {
+			for (int dx = -r; dx <= r; dx++) {
+				int adx = (dx < 0) ? -dx : dx;
+				int ady = (dy < 0) ? -dy : dy;
+				if ((adx > ady ? adx : ady) != r) continue;	// ring perimeter only
+				int x = baseX + dx;
+				int y = baseY + dy;
+				if (x < ox || y < oy || x >= ox + mapW || y >= oy + mapH) continue;
+				CELL c = XY_Cell(x, y);
+				CellClass& cc = Map[c];
+				LandType land = cc.Land_Type();
+				bool landOk = land != LAND_WATER && land != LAND_RIVER &&
+					land != LAND_ROCK && land != LAND_WALL && land != LAND_NONE;
+				if (!landOk && !cc.Is_Bridge_Here()) continue;
+				// Reject cells a building covers - the wave cannot stand there.
+				bool buildingHere = false;
+				for (ObjectClass* obj = cc.Cell_Occupier(); obj != NULL; obj = obj->Next) {
+					if (obj->What_Am_I() == RTTI_BUILDING) { buildingHere = true; break; }
+				}
+				if (buildingHere) continue;
+				// Keep away from every enemy gun.
+				int minDef = 9999;
+				for (int k = 0; k < defN; k++) {
+					int ddx = Cell_X(defCells[k]) - x; if (ddx < 0) ddx = -ddx;
+					int ddy = Cell_Y(defCells[k]) - y; if (ddy < 0) ddy = -ddy;
+					int dd = (ddx > ddy) ? ddx : ddy;
+					if (dd < minDef) minDef = dd;
+				}
+				if (defN > 0 && minDef < 4) continue;
+				// Score: close to the preferred approach side, close to the base,
+				// far from the guns (capped - past 12 cells extra distance adds
+				// nothing).
+				int pdx = x - px; if (pdx < 0) pdx = -pdx;
+				int pdy = y - py; if (pdy < 0) pdy = -pdy;
+				int dPref = (pdx > pdy) ? pdx : pdy;
+				int ringPenalty = (r > 8) ? (r - 8) * 2 : 0;
+				int defBonus = (minDef < 12) ? minDef : 12;
+				int score = dPref * 3 + ringPenalty - defBonus;
+				if (score < bestScore) {
+					bestScore = score;
+					bestX = x;
+					bestY = y;
+					found = true;
+				}
+			}
+		}
+	}
+	if (!found) return false;
+	wx = bestX;
+	wy = bestY;
+	return true;
+}
+
 static void StratOrderUnitAttackTarget(UnitClass* u, TARGET target, bool allowTakeFromTeam)
 {
 	if (u == NULL || target == TARGET_NONE) return;
@@ -3560,15 +3693,48 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 	BuildingClass* target = StratFindTargetBuilding(enemy, d.air_target_type);
 	TARGET tgt = (target != NULL) ? target->As_Target() : TARGET_NONE;
 
+	// AIBoost 31.12 (user): "на такой мелкой карте при танковом раше бот должен
+	// атаковать ore track и защищать свои и искать окно для атаки на базу".
+	// Small-map doctrine: the wave hunts enemy ore trucks while they live (our
+	// own trucks stay behind the HarvGuards - StratUpdateHarvesterGuards runs
+	// under every directive), and when no enemy truck is left the base is
+	// cracked through a "window" - a ground-passable gap away from the enemy
+	// guns - instead of the blind flank waypoint. Big maps keep the LLM-chosen
+	// ground_target and the flank waypoint unchanged.
+	bool smallMap = StratIsSmallMap();
+	TARGET truckTgt = TARGET_NONE;
+	if (smallMap) {
+		UnitClass* enemyHarv = StratFindHarvesterFarthestFromTurrets(enemy);
+		if (enemyHarv != NULL) truckTgt = enemyHarv->As_Target();
+	}
+
 	int wx = 0, wy = 0;
 	StratComputeFlankWaypoint(rushSide, ex, ey, wx, wy);
+	if (smallMap && truckTgt == TARGET_NONE && tgt != TARGET_NONE) {
+		// No enemy trucks left: base attack - enter through a weak window.
+		int gwx = 0, gwy = 0;
+		if (StratFindWeakWindow(enemy, ex, ey, rushSide, gwx, gwy)) {
+			wx = gwx;
+			wy = gwy;
+			static ULONG lastWinLogMs = 0;
+			ULONG nowWinMs = GetTickCount();
+			if ((long)(nowWinMs - lastWinLogMs) >= 30000L) {
+				lastWinLogMs = nowWinMs;
+				StratLogInfo("TankRush: house=%d small-map base attack - window at (%d,%d)",
+					(int)house->ID, wx, wy);
+			}
+		}
+	}
 	CELL waypointCell = XY_Cell(wx, wy);
 	TARGET waypointTgt = ::As_Target(waypointCell);
 
 	// AIBoost 26.12 (user): the LLM's ground_target chooses what the wave
 	// strikes first; BUILDINGS (and every fallback) uses the building target.
+	// AIBoost 31.12: on a small map the ore-truck hunt outranks the choice.
 	TARGET rushTgt = tgt;
-	if (d.ground_target == "UNITS") {
+	if (smallMap && truckTgt != TARGET_NONE) {
+		rushTgt = truckTgt;
+	} else if (d.ground_target == "UNITS") {
 		UnitClass* best = NULL;
 		int bestDist = 9999;
 		for (int i = 0; i < Units.Count(); i++) {
@@ -3653,7 +3819,10 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 	ULONG nowMs = GetTickCount();
 	if ((long)(nowMs - lastTgtLogMs) >= 30000L) {
 		lastTgtLogMs = nowMs;
-		StratLogInfo("TankRush: house=%d wave away - %d tanks ready, ground_target=%s", (int)house->ID, readyCount, d.ground_target.c_str());
+		StratLogInfo("TankRush: house=%d wave away - %d tanks ready, ground_target=%s%s",
+			(int)house->ID, readyCount, d.ground_target.c_str(),
+			(smallMap && truckTgt != TARGET_NONE) ? " [small-map: hunting ore trucks]" :
+			(smallMap ? " [small-map: base attack via window]" : ""));
 	}
 
 	for (int i = 0; i < Units.Count(); i++) {
