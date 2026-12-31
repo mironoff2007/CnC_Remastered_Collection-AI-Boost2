@@ -2571,6 +2571,73 @@ int UnitClass::Tiberium_Check(CELL & center, int x, int y)
 }
 
 
+//----------------------------------------------------------------------------
+// AIBoost 31.12 (user test 2): reachability flood-fill for harvester targets.
+// The user's map seals the central gem pocket with LAND_ROCK / LAND_WALL and
+// expects the bot to blow the wall open ("он должен ракетчика сделать и стену
+// снести"). Red Alert has no such mechanic: land type is written once at map
+// load and NO unit, engineer or superweapon can ever remove rock/wall terrain
+// (nothing in the engine assigns Land_Type after load - verified by grep).
+// With AIHarvesterGemDistanceFactor=99 the harvester locked onto that
+// unreachable pocket and parked in front of the vault for the whole match.
+// Flood-fill from the harvester's own cell across land a harvester can
+// physically cross (rock, wall, water, river and void block; bridges over
+// water pass) and Goto_Tiberium then targets ONLY reachable tiberium. Cells
+// are marked in a static MAP_CELL_W*MAP_CELL_H bitmap; worst case 16K cells
+// per call and the fill runs only when a harvester needs a fresh target.
+//----------------------------------------------------------------------------
+static const bool* StratHarvReachability(CELL start)
+{
+	static bool* reach = NULL;
+	static CELL* queue = NULL;
+	if (reach == NULL) {
+		reach = new bool[MAP_CELL_W * MAP_CELL_H];
+		queue = new CELL[MAP_CELL_W * MAP_CELL_H];
+	}
+	memset(reach, 0, sizeof(bool) * MAP_CELL_W * MAP_CELL_H);
+
+	int ox = (int)Map.MapCellX;
+	int oy = (int)Map.MapCellY;
+	int mapW = (int)Map.MapCellWidth;
+	int mapH = (int)Map.MapCellHeight;
+	if (mapW <= 0 || mapH <= 0) return NULL;
+
+	int sx = Cell_X(start);
+	int sy = Cell_Y(start);
+	if (sx < ox || sy < oy || sx >= ox + mapW || sy >= oy + mapH) return NULL;
+
+	static const int dx[4] = {1, -1, 0, 0};
+	static const int dy[4] = {0, 0, 1, -1};
+	int head = 0;
+	int tail = 0;
+	queue[tail++] = start;
+	reach[sy * MAP_CELL_W + sx] = true;
+
+	while (head < tail) {
+		CELL c = queue[head++];
+		int cx = Cell_X(c);
+		int cy = Cell_Y(c);
+		for (int dir = 0; dir < 4; dir++) {
+			int nx = cx + dx[dir];
+			int ny = cy + dy[dir];
+			if (nx < ox || ny < oy || nx >= ox + mapW || ny >= oy + mapH) continue;
+			int nidx = ny * MAP_CELL_W + nx;
+			if (reach[nidx]) continue;
+			CELL nc = XY_Cell(nx, ny);
+			LandType land = Map[nc].Land_Type();
+			bool blocked = (land == LAND_ROCK || land == LAND_WALL || land == LAND_NONE);
+			if (!blocked && (land == LAND_WATER || land == LAND_RIVER)) {
+				blocked = !Map[nc].Is_Bridge_Here();
+			}
+			if (blocked) continue;
+			reach[nidx] = true;
+			queue[tail++] = nc;
+		}
+	}
+	return reach;
+}
+
+
 /***********************************************************************************************
  * UnitClass::Goto_Tiberium -- Searches for and heads toward tiberium.                         *
  *                                                                                             *
@@ -2618,12 +2685,28 @@ bool UnitClass::Goto_Tiberium(int rad)
 			**	ore wins, richest cell inside it.
 			*/
 			if (Rule.AIHarvesterGemPriority) {
+				/*
+				**	AIBoost 31.12 (user test 2): only cells the harvester can
+				**	actually REACH may be targeted. The user's map seals the gem
+				**	pocket with LAND_ROCK/LAND_WALL terrain - no unit can ever
+				**	destroy it - and with factor 99 the harvester parked in front
+				**	of that vault all match. See StratHarvReachability.
+				*/
+				const bool* reach = StratHarvReachability(center);
+
 				CELL bestgem = 0;
 				int bestgemvalue = 0;
 				int bestgemring = 0;
 				CELL bestore = 0;
 				int bestorevalue = 0;
 				int bestorering = 0;
+				// Reachable-only picks - preferred over the unfiltered ones.
+				CELL bestgemR = 0;
+				int bestgemvalueR = 0;
+				int bestgemringR = 0;
+				CELL bestoreR = 0;
+				int bestorevalueR = 0;
+				int bestoreringR = 0;
 
 				for (int radius = 1; radius < rad; radius++) {
 					for (int x = -radius; x <= radius; x++) {
@@ -2651,6 +2734,8 @@ bool UnitClass::Goto_Tiberium(int rad)
 							if (tiberium <= 0) continue;
 
 							OverlayType ov = Map[cell].Overlay;
+							bool reachable = (reach != NULL) &&
+								reach[Cell_Y(cell) * MAP_CELL_W + Cell_X(cell)];
 							if (ov >= OVERLAY_GEMS1 && ov <= OVERLAY_GEMS4) {
 								// Rings are scanned in ascending order, so a strict
 								// ">" keeps the nearer ring on equal value.
@@ -2658,6 +2743,11 @@ bool UnitClass::Goto_Tiberium(int rad)
 									bestgem = cell;
 									bestgemvalue = tiberium;
 									bestgemring = radius;
+								}
+								if (reachable && tiberium > bestgemvalueR) {
+									bestgemR = cell;
+									bestgemvalueR = tiberium;
+									bestgemringR = radius;
 								}
 							} else {
 								/*
@@ -2669,6 +2759,11 @@ bool UnitClass::Goto_Tiberium(int rad)
 									bestorevalue = tiberium;
 									bestorering = radius;
 								}
+								if (reachable && (bestoreR == 0 || (radius == bestoreringR && tiberium > bestorevalueR))) {
+									bestoreR = cell;
+									bestorevalueR = tiberium;
+									bestoreringR = radius;
+								}
 							}
 						}
 					}
@@ -2677,12 +2772,22 @@ bool UnitClass::Goto_Tiberium(int rad)
 				int factor = Rule.AIHarvesterGemDistanceFactor;
 				if (factor < 1) factor = 1;
 
-				if (bestgem != 0 && (bestore == 0 || bestgemring <= bestorering * factor)) {
-					Assign_Destination(::As_Target(bestgem));
+				/*
+				**	AIBoost 31.12: reachable picks win. When every gem inside the
+				**	scan radius sits behind indestructible terrain the harvester
+				**	falls back to reachable ore instead of parking at the wall.
+				*/
+				CELL pickgem = (bestgemR != 0) ? bestgemR : bestgem;
+				int pickgemring = (bestgemR != 0) ? bestgemringR : bestgemring;
+				CELL pickore = (bestoreR != 0) ? bestoreR : bestore;
+				int pickorering = (bestoreR != 0) ? bestoreringR : bestorering;
+
+				if (pickgem != 0 && (pickore == 0 || pickgemring <= pickorering * factor)) {
+					Assign_Destination(::As_Target(pickgem));
 					return(false);
 				}
-				if (bestore != 0) {
-					Assign_Destination(::As_Target(bestore));
+				if (pickore != 0) {
+					Assign_Destination(::As_Target(pickore));
 					return(false);
 				}
 			} else {
