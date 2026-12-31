@@ -3714,6 +3714,260 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 }
 
 //----------------------------------------------------------------------------
+// AIBoost 31.12 (3) - WALL BREACH for gem harvest. User (31.12): "просто
+// посылай юнит который может стены ломать в ту зону, он сам прострелит... но
+// если этот солдат, он разобьет одну секцию и не пройдет харвейстер, а надо
+// тогда еще одну разбить".
+//
+// Engine mechanics (all verified in code):
+//  * Wall overlays (ODATA IsWall) block pathing but are NOT terrain: a unit
+//    whose primary warhead has Wall=yes ([HE]/[AP] in rules.ini) gets
+//    MOVE_DESTROYABLE on wall cells (UNIT.CPP Can_Enter) and the drive code
+//    auto-fires at them (DRIVE.CPP: Override_Mission(MISSION_ATTACK,
+//    ::As_Target(cell))). We issue the same order explicitly: the breacher
+//    walks up and shoots the wall section down (Reduce_Wall, COMBAT.CPP).
+//  * A harvester is 2x2 - one breached cell is not a doorway. The gate is
+//    therefore expanded with wall neighbours and up to two breachers are
+//    assigned, one per wall cell, so a 2-wide opening forms. When a breacher
+//    finishes (wall gone) it is free again and the next tick sends it at the
+//    remaining section - the "break one more" loop the user asked for.
+//  * With the wall cells gone the land underneath is open and Goto_Tiberium's
+//    reachability BFS (now wall-overlay aware, UNIT.CPP) lets the harvester
+//    drive in on its own. No order needed from us after that.
+//
+// Trigger is narrow: a gem exists, is UNreachable through real terrain, but
+// reachable once walls come down. Rock/water sealed pockets are left alone
+// (logged once per minute) - nothing can open those.
+//----------------------------------------------------------------------------
+static bool StratBreachPassable(CELL c, bool wallsPass, bool harvIsCrusher, HouseClass* harvHouse)
+{
+	LandType land = Map[c].Land_Type();
+	if (land == LAND_ROCK || land == LAND_WALL || land == LAND_NONE) return false;
+	if ((land == LAND_WATER || land == LAND_RIVER) && !Map[c].Is_Bridge_Here()) return false;
+	if (!wallsPass) {
+		OverlayType ov = Map[c].Overlay;
+		if (ov != OVERLAY_NONE) {
+			OverlayTypeClass const& w = OverlayTypeClass::As_Reference(ov);
+			if (w.IsWall &&
+				!(harvIsCrusher && w.IsCrushable &&
+				  (harvHouse == NULL || !harvHouse->Is_Ally(Map[c].Owner)))) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+// BFS over passable cells; parent[] records the previous cell on the path so
+// the caller can trace the wall gate. Returns true when the gem was reached.
+static bool StratBreachBFS(CELL start, CELL gem, bool wallsPass, bool harvIsCrusher,
+	HouseClass* harvHouse, CELL* parent)
+{
+	int ox = (int)Map.MapCellX;
+	int oy = (int)Map.MapCellY;
+	int mapW = (int)Map.MapCellWidth;
+	int mapH = (int)Map.MapCellHeight;
+	if (mapW <= 0 || mapH <= 0) return false;
+	int sx = Cell_X(start), sy = Cell_Y(start);
+	int gx = Cell_X(gem),   gy = Cell_Y(gem);
+	if (sx < ox || sy < oy || sx >= ox + mapW || sy >= oy + mapH) return false;
+	if (gx < ox || gy < oy || gx >= ox + mapW || gy >= oy + mapH) return false;
+
+	static CELL queue[MAP_CELL_W * MAP_CELL_H];
+	static bool vis[MAP_CELL_W * MAP_CELL_H];
+	memset(vis, 0, sizeof(bool) * MAP_CELL_W * MAP_CELL_H);
+	if (parent != NULL) {
+		for (int i = 0; i < MAP_CELL_W * MAP_CELL_H; i++) parent[i] = start;
+	}
+
+	int head = 0, tail = 0;
+	queue[tail++] = start;
+	vis[sy * MAP_CELL_W + sx] = true;
+	static const int dx[4] = { 1, -1, 0, 0 };
+	static const int dy[4] = { 0, 0, 1, -1 };
+	while (head < tail) {
+		CELL c = queue[head++];
+		int cx = Cell_X(c), cy = Cell_Y(c);
+		if (cx == gx && cy == gy) return true;
+		for (int k = 0; k < 4; k++) {
+			int nx = cx + dx[k], ny = cy + dy[k];
+			if (nx < ox || ny < oy || nx >= ox + mapW || ny >= oy + mapH) continue;
+			int idx = ny * MAP_CELL_W + nx;
+			if (vis[idx]) continue;
+			CELL nc = XY_Cell(nx, ny);
+			if (!StratBreachPassable(nc, wallsPass, harvIsCrusher, harvHouse)) continue;
+			vis[idx] = true;
+			if (parent != NULL) parent[idx] = c;
+			queue[tail++] = nc;
+		}
+	}
+	return false;
+}
+
+static void StratWallBreach(HouseClass* house)
+{
+	if (house == NULL) return;
+	int id = house->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return;
+
+	// Throttle: once per ~2 s (120 frames), same cadence family as the guards.
+	static long s_LastBreachFrame[HOUSE_COUNT] = {};
+	long frame = Frame;
+	if (s_LastBreachFrame[id] > 0 && (frame - s_LastBreachFrame[id]) < 120) return;
+	s_LastBreachFrame[id] = frame;
+
+	// One harvester is enough to decide the breach.
+	UnitClass* harv = NULL;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (u->Class->Type != UNIT_HARVESTER) continue;
+		harv = u;
+		break;
+	}
+	if (harv == NULL) return;
+
+	CELL start = Coord_Cell(harv->Center_Coord());
+	int ox = (int)Map.MapCellX;
+	int oy = (int)Map.MapCellY;
+	int mapW = (int)Map.MapCellWidth;
+	int mapH = (int)Map.MapCellHeight;
+	if (mapW <= 0 || mapH <= 0) return;
+
+	// Nearest gem cell (Manhattan scan; cheap at this cadence on <=96x96).
+	CELL gem = 0;
+	int bestDist = 0x7FFFFFFF;
+	for (int y = oy; y < oy + mapH; y++) {
+		for (int x = ox; x < ox + mapW; x++) {
+			CELL c = XY_Cell(x, y);
+			OverlayType ov = Map[c].Overlay;
+			if (ov < OVERLAY_GEMS1 || ov > OVERLAY_GEMS4) continue;
+			int ddx = x - Cell_X(start); if (ddx < 0) ddx = -ddx;
+			int ddy = y - Cell_Y(start); if (ddy < 0) ddy = -ddy;
+			int d = ddx + ddy;
+			if (d < bestDist) { bestDist = d; gem = c; }
+		}
+	}
+	if (gem == 0) return;
+
+	bool harvIsCrusher = harv->Class->IsCrusher;
+
+	static CELL parent[MAP_CELL_W * MAP_CELL_H];
+	// Already reachable for the harvester? Then no breach is needed.
+	if (StratBreachBFS(start, gem, false, harvIsCrusher, house, NULL)) return;
+	// Reachable once the walls come down? Then there is a gate to breach.
+	if (!StratBreachBFS(start, gem, true, harvIsCrusher, house, parent)) {
+		// Sealed by rock / water terrain - indestructible, log once per minute.
+		static ULONG s_LastSealLog[HOUSE_COUNT] = {};
+		ULONG nowSeal = GetTickCount();
+		if ((long)(nowSeal - s_LastSealLog[id]) >= 60000L) {
+			s_LastSealLog[id] = nowSeal;
+			StratLogInfo("WallBreach: house=%d gem field at (%d,%d) sealed by indestructible terrain (rock/water) - no wall to breach",
+				(int)id, Cell_X(gem), Cell_Y(gem));
+		}
+		return;
+	}
+
+	// Trace the path back and collect the wall cells on it.
+	CELL gate[6];
+	int gateN = 0;
+	CELL cur = gem;
+	int guard = 0;
+	while (cur != start && guard++ < MAP_CELL_W * MAP_CELL_H) {
+		OverlayType ov = Map[cur].Overlay;
+		if (ov != OVERLAY_NONE && gateN < 6 &&
+			OverlayTypeClass::As_Reference(ov).IsWall &&
+			!house->Is_Ally(Map[cur].Owner)) {
+			gate[gateN++] = cur;
+		}
+		cur = parent[Cell_Y(cur) * MAP_CELL_W + Cell_X(cur)];
+	}
+	if (gateN == 0) return;  // path avoided walls entirely - should not happen
+
+	// Expand to a 2-wide doorway for the 2x2 harvester: add wall neighbours.
+	CELL gate2[12];
+	int gate2N = 0;
+	static const int ndx[4] = { 1, -1, 0, 0 };
+	static const int ndy[4] = { 0, 0, 1, -1 };
+	for (int i = 0; i < gateN && gate2N < 12; i++) {
+		bool dup = false;
+		for (int j = 0; j < gate2N; j++) if (gate2[j] == gate[i]) { dup = true; break; }
+		if (!dup) gate2[gate2N++] = gate[i];
+		for (int k = 0; k < 4 && gate2N < 12; k++) {
+			int nx = Cell_X(gate[i]) + ndx[k];
+			int ny = Cell_Y(gate[i]) + ndy[k];
+			if (nx < ox || ny < oy || nx >= ox + mapW || ny >= oy + mapH) continue;
+			CELL nc = XY_Cell(nx, ny);
+			OverlayType nov = Map[nc].Overlay;
+			if (nov == OVERLAY_NONE || !OverlayTypeClass::As_Reference(nov).IsWall) continue;
+			if (house->Is_Ally(Map[nc].Owner)) continue;
+			bool dup2 = false;
+			for (int j = 0; j < gate2N; j++) if (gate2[j] == nc) { dup2 = true; break; }
+			if (!dup2) gate2[gate2N++] = nc;
+		}
+	}
+
+	// Do any gate walls need a wood specialist (flamer vs wooden walls)?
+	bool anyWood = false;
+	for (int i = 0; i < gate2N; i++) {
+		OverlayType ov = Map[gate2[i]].Overlay;
+		if (OverlayTypeClass::As_Reference(ov).IsWooden) { anyWood = true; break; }
+	}
+
+	// Pick breachers: ground units / infantry whose primary warhead destroys
+	// walls (HE/AP; flamers for wooden walls). Skip busy units (already on a
+	// mission attack) - a breacher that finished its wall is free again and
+	// gets re-sent at the next section on a later tick.
+	TechnoClass* assigned[2] = { NULL, NULL };
+	int assignedN = 0;
+	for (int pass = 0; pass < 2 && assignedN < 2; pass++) {
+		// pass 0: free vehicles only; pass 1: harvester guards may help too.
+		for (int i = 0; i < Units.Count() && assignedN < 2; i++) {
+			UnitClass* u = Units.Ptr(i);
+			if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+			if (u->Team) continue;
+			if (u->Class->Type == UNIT_HARVESTER) continue;
+			if (u->Mission == MISSION_ATTACK) continue;
+			if (pass == 0 && StratIsHarvGuard(house, u)) continue;
+			if (u->Class->PrimaryWeapon == NULL || u->Class->PrimaryWeapon->WarheadPtr == NULL) continue;
+			WarheadTypeClass const* wh = u->Class->PrimaryWeapon->WarheadPtr;
+			if (!wh->IsWallDestroyer && !(anyWood && wh->IsWoodDestroyer)) continue;
+			assigned[assignedN++] = u;
+		}
+		for (int i = 0; i < Infantry.Count() && assignedN < 2; i++) {
+			InfantryClass* inf = Infantry.Ptr(i);
+			if (!StratObjectAlive(inf) || StratHouseOf(inf) != house) continue;
+			if (inf->Team) continue;
+			if (inf->Mission == MISSION_ATTACK) continue;
+			if (inf->Class->PrimaryWeapon == NULL || inf->Class->PrimaryWeapon->WarheadPtr == NULL) continue;
+			WarheadTypeClass const* wh = inf->Class->PrimaryWeapon->WarheadPtr;
+			if (!wh->IsWallDestroyer && !(anyWood && wh->IsWoodDestroyer)) continue;
+			assigned[assignedN++] = inf;
+		}
+	}
+
+	// Order the breachers at the wall sections (same order the drive code
+	// issues itself when blocked by a wall: MISSION_ATTACK on the cell).
+	for (int i = 0; i < assignedN && i < 2; i++) {
+		TARGET tt = ::As_Target(gate2[i]);
+		if (assigned[i]->Mission != MISSION_ATTACK || assigned[i]->TarCom != tt) {
+			assigned[i]->Assign_Target(tt);
+			assigned[i]->Assign_Mission(MISSION_ATTACK);
+		}
+	}
+
+	static ULONG s_LastBreachLog[HOUSE_COUNT] = {};
+	ULONG nowLog = GetTickCount();
+	if ((long)(nowLog - s_LastBreachLog[id]) >= 10000L) {
+		s_LastBreachLog[id] = nowLog;
+		StratLogInfo("WallBreach: house=%d harvester gem at (%d,%d) walled off - %d breacher(s) attacking wall section(s) at (%d,%d)%s",
+			(int)id, Cell_X(gem), Cell_Y(gem), assignedN,
+			Cell_X(gate2[0]), Cell_Y(gate2[0]),
+			assignedN < 2 ? " (NO wall-destroyer unit available!)" : "");
+	}
+}
+
+//----------------------------------------------------------------------------
 // Tank-rush orders. Guard tanks (g_HarvGuard) stay behind to protect our
 // harvesters; the rest of the wave strikes the LLM-chosen ground_target once
 // enough tanks are ready.
@@ -8593,6 +8847,10 @@ void LLMStrategist_HouseTick(HouseClass* house)
 	// AIBoost 25.12 (user): harvester protection runs on its own cadence and
 	// independently of the LLM directive (also before the first directive).
 	StratUpdateHarvesterGuards(house);
+
+	// AIBoost 31.12 (3): wall breach - send wall-destroying units at the walls
+	// sealing our gem fields so the harvesters can drive in (2-wide doorway).
+	StratWallBreach(house);
 
 	// AIBoost 27.12: MIG detour - flip staged planes onto the attack run once
 	// they near the staging cell (per-frame, cheap scan; see StratStageSwitchTick).

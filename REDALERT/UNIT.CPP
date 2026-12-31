@@ -2586,7 +2586,7 @@ int UnitClass::Tiberium_Check(CELL & center, int x, int y)
 // are marked in a static MAP_CELL_W*MAP_CELL_H bitmap; worst case 16K cells
 // per call and the fill runs only when a harvester needs a fresh target.
 //----------------------------------------------------------------------------
-static const bool* StratHarvReachability(CELL start)
+static const bool* StratHarvReachability(CELL start, UnitClass const* self)
 {
 	static bool* reach = NULL;
 	static CELL* queue = NULL;
@@ -2628,6 +2628,24 @@ static const bool* StratHarvReachability(CELL start)
 			bool blocked = (land == LAND_ROCK || land == LAND_WALL || land == LAND_NONE);
 			if (!blocked && (land == LAND_WATER || land == LAND_RIVER)) {
 				blocked = !Map[nc].Is_Bridge_Here();
+			}
+			/*
+			**	AIBoost 31.12 (3): wall OVERLAYS (fences, concrete, brick...)
+			**	block the harvester too - they are not terrain. The user's
+			**	crystal map seals gem fields with them, and ignoring them made
+			**	the harvester target a gem it could never path to (it stood
+			**	in front of the wall all match). Only a crusher rolling over
+			**	a crushable, non-allied wall gets through (mirrors the
+			**	Can_Enter logic in UNIT.CPP / CELL.CPP).
+			*/
+			if (!blocked) {
+				OverlayType ov = Map[nc].Overlay;
+				if (ov != OVERLAY_NONE && OverlayTypeClass::As_Reference(ov).IsWall) {
+					OverlayTypeClass const& w = OverlayTypeClass::As_Reference(ov);
+					bool crushThrough = (self != NULL) && self->Class->IsCrusher &&
+						w.IsCrushable && !self->House->Is_Ally(Map[nc].Owner);
+					if (!crushThrough) blocked = true;
+				}
 			}
 			if (blocked) continue;
 			reach[nidx] = true;
@@ -2692,7 +2710,7 @@ bool UnitClass::Goto_Tiberium(int rad)
 				**	destroy it - and with factor 99 the harvester parked in front
 				**	of that vault all match. See StratHarvReachability.
 				*/
-				const bool* reach = StratHarvReachability(center);
+				const bool* reach = StratHarvReachability(center, this);
 
 				CELL bestgem = 0;
 				int bestgemvalue = 0;
