@@ -665,6 +665,26 @@ class HouseClass {
 		void AI_Naval_Expansion(StructType dockType);
 		void Naval_Chain_Reset(char const * reason);
 
+		// --- AIBoost 01.01 (user): base expansion for space-starved bases ------------
+		// Mirror of the naval dock chain: when the ordered building has no legal
+		// placement cell in the base zones, walk a chain of ore silos toward the
+		// nearest open buildable area (through narrow gaps / cleared ore strips),
+		// then fall back to MCV redeploy. State lives in a module-static array in
+		// HOUSE.CPP (HouseClass layout stays frozen). Declarations only - no data
+		// members are added here.
+		bool AI_BaseExpansion_MCVTarget(CELL & target) const;
+		bool Has_Placement_In_Zone(StructType type) const;
+		StructType AI_BaseExpansion_Probe(void) const;
+		COORDINATE Find_Base_Expansion_Coord(void) const;
+		CELL Find_Base_Chain_Cell(StructType type) const;
+		CELL Find_Base_MCV_Cell(void) const;
+		void AI_Base_Expansion(void);
+		void Base_Expansion_Reset(char const * reason);
+		// AIBOOST 01.01: rigid build-order phase structure (exempt from the tank
+		// reserve) and the reserve filter itself (now needs house state).
+		bool AI_Is_Ordered_Phase_Structure(StructType st) const;
+		bool AI_RushCashEligible(int money, int reserve, StructType st) const;
+
 		/*
 		** Stuff to keep track of the total number of units built by this house.
 		*/

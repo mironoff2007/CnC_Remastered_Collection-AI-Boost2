@@ -1711,6 +1711,17 @@ bool UnitClass::Goto_Clear_Spot(void)
 			return(false);
 		}
 
+		// AIBoost 01.01 (user): base-expansion MCV fallback - the ore-silo chain
+		// could not reach an open area, so route the MCV to the cached deploy cell
+		// near the base-expansion goal (HouseClass::Find_Base_MCV_Cell); on
+		// arrival the standard deploy handoff places the new CONST there.
+		CELL baseDeployCell = 0;
+		if (House->AI_BaseExpansion_MCVTarget(baseDeployCell)) {
+			Assign_Destination(::As_Target(baseDeployCell));
+			Mark(MARK_DOWN);
+			return(false);
+		}
+
 		/*
 		**	This scan table is skewed to north scanning only. This should
 		**	probably be converted to a more flexible method.

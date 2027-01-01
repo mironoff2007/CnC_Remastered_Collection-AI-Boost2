@@ -184,6 +184,54 @@ void TFixedIHeapClass<HouseClass::BuildChoiceClass>::Decode_Pointers(void)
 {
 }
 
+/*
+**	AIBOOST 01.01 (user): base expansion for space-starved bases.
+**	"бот не строил здания, ему не хватало места ... надо чтобы он мог и через
+**	сужение поставить silo и вынести базу из узкого места где была руда и ор
+**	траки создали землю, аналогично как док ставится".
+**
+**	Mirror of the naval dock chain (silo chain toward a goal + MCV redeploy
+**	fallback), driven by lack of legal placement room inside the current base
+**	zones instead of a dock demand. The state lives in a module-static array per
+**	house (NOT HouseClass data members) so sizeof(HouseClass) stays identical to
+**	older builds (raw save / battle-load copy in TFixedIHeapClass::Load). Zeroed
+**	by AI_BaseExpansion_ResetAll() from HouseClass::Init.
+*/
+struct AIBaseExpansionState {
+	bool Active;			// silo chain walking toward Goal
+	bool Failed;			// chain exhausted / timed out -> MCV fallback
+	bool MCVDeployMode;		// route a free MCV to the goal and deploy there
+	bool BuildMCV;			// no free MCV: queue building one (needs repair bay)
+	bool MCVPending;		// waiting for MCV prerequisites (repair bay)
+	bool GiveUp;			// expansion attempts exhausted for this game
+	bool Starved;			// cached scan: ordered building has no legal cell
+	int ChainCount;			// ore silos placed this chain attempt
+	int ChainStartSilos;	// ore silos at chain activation (delta count)
+	int ChainAttempts;		// chain attempts this game (diagnostics)
+	int ChainMaxPlants;		// silo budget for this chain attempt
+	int StarvedScans;		// consecutive starved scans (debounce)
+	unsigned long SpotCheckTick;		// heavy scan throttle (GetTickCount)
+	unsigned long ModeStartMs;			// current mode start (timeouts)
+	unsigned long LogTick;				// progress log throttle
+	unsigned long ForceStarvedUntilMs;	// placement failure forces starvation
+	COORDINATE Goal;		// open-area goal coordinate (0 = none)
+	COORDINATE Anchor;		// Center at chain start
+	CELL TargetCell;		// MCV deploy cell (NW neighbour = CONST placement)
+};
+
+static AIBaseExpansionState g_AIBaseExpansion[HOUSE_COUNT];
+
+static AIBaseExpansionState & BaseExpState(int house)
+{
+	if (house < 0 || house >= HOUSE_COUNT) house = 0;
+	return(g_AIBaseExpansion[house]);
+}
+
+static void AI_BaseExpansion_ResetAll(void)
+{
+	memset(g_AIBaseExpansion, 0, sizeof(g_AIBaseExpansion));
+}
+
 extern bool RedrawOptionsMenu;
 
 /***********************************************************************************************
@@ -980,6 +1028,7 @@ void HouseClass::Init(void)
 
 	LLMStrategy_Reset();
 	LLMStrategist_NewMatch();
+	AI_BaseExpansion_ResetAll();
 }
 
 // Object selection list is switched with player context for GlyphX. ST - 8/7/2019 10:11AM
@@ -3233,6 +3282,17 @@ void HouseClass::Note_Building_Placement_Failed(StructType type)
 {
 	if ((unsigned)type >= STRUCT_COUNT) {
 		return;
+	}
+	// AIBOOST 01.01: a failed placement is a direct signal that the base ran out
+	// of room. Force the base-expansion scan (silo chain toward open ground) for
+	// a while. Dock types are excluded - a dock needs water, not open land (the
+	// naval expansion owns that problem).
+	if (!IsHuman && type != STRUCT_STORAGE && type != STRUCT_SUB_PEN && type != STRUCT_SHIP_YARD) {
+		AIBaseExpansionState & bst = BaseExpState((int)ID);
+		if (!bst.GiveUp && !bst.Active && !bst.Failed && !bst.MCVDeployMode) {
+			bst.ForceStarvedUntilMs = GetTickCount() + 15000;
+			bst.SpotCheckTick = 0;
+		}
 	}
 	AIBuildFailCount[type]++;
 	if (AIBuildFailCount[type] >= AIBuildFailBanThreshold) {
@@ -6083,6 +6143,23 @@ COORDINATE HouseClass::Find_Build_Location(BuildingClass * building) const
 		}
 	}
 
+	// AIBOOST 01.01 (user): base-expansion chain - while walking ore silos toward
+	// the nearest open buildable area, place them at the in-zone cell closest to
+	// the base-expansion goal so the chain steps through narrow gaps / cleared ore
+	// strips (mirror of the naval water chain above).
+	if (!AINavalChainActive && building != NULL) {
+		StructType btype = building->Class->Type;
+		if (btype == STRUCT_STORAGE) {
+			AIBaseExpansionState const & bst = BaseExpState((int)ID);
+			if (bst.Active && !bst.Failed && !bst.GiveUp && bst.Goal != 0) {
+				CELL chainCell = Find_Base_Chain_Cell(btype);
+				if (chainCell) {
+					return(Cell_Coord(chainCell));
+				}
+			}
+		}
+	}
+
 	// AIBoost naval dock placement: a dock (sub pen / shipyard) must sit on the shore.
 	// Place it at the legal water-adjacent cell closest to the water goal so it slides
 	// along the coast to the best beach head instead of failing on one occupied cell.
@@ -7528,14 +7605,50 @@ int HouseClass::AI_Base_Defense(void)
 #endif
 
 
+// AIBOOST 01.01 (user): is `st` the structure the rigid build order is currently
+// waiting for? The ordered phase building is the progress gate of the whole
+// construction queue; the tank reserve must never be able to deadlock the order
+// at one phase forever (the 01.01 game sat at phase 7 / third refinery with 106
+// "tank-reserve hold (HIGH) pick=12" ticks and never built another structure).
+bool HouseClass::AI_Is_Ordered_Phase_Structure(StructType st) const
+{
+	int phase = AI_Build_Order_Phase();
+	switch (phase) {
+		case 1:
+			return(st == STRUCT_POWER);
+		case 2:
+			return(st == STRUCT_BARRACKS || st == STRUCT_TENT);
+		case 3:
+		case 6:
+		case 7:
+		case 9:
+			return(st == STRUCT_REFINERY);
+		case 4:
+		case 10:
+			return(st == STRUCT_WEAP);
+		case 5:
+			return(st == STRUCT_SUB_PEN || st == STRUCT_SHIP_YARD);
+		case 8:
+			return(st == STRUCT_REPAIR);
+		default:
+			return(false);
+	}
+}
+
 // AIBOOST 31.12 (SPEC 2026-12-31-rush-tank-queue-economy): can the ConYard spend
 // `cost` on `st` without eating into the ground-rush tank cash reserve? The war
 // factory is exempt - a factory IS tank throughput, not dead weight. reserve <= 0
 // disables the check entirely (no rush active / knob off - old behaviour).
-static bool AI_RushCashEligible(int money, int reserve, StructType st)
+// AIBOOST 01.01: the current ordered build-order phase structure is exempt too
+// (otherwise the rigid order deadlocks under the reserve), and so are the
+// base-expansion chain silos while the space-relief chain is walking.
+bool HouseClass::AI_RushCashEligible(int money, int reserve, StructType st) const
 {
 	if (reserve <= 0) return(true);
 	if (st == STRUCT_WEAP) return(true);
+	if (AI_Is_Ordered_Phase_Structure(st)) return(true);
+	AIBaseExpansionState const & bst = BaseExpState((int)ID);
+	if (bst.Active && !bst.Failed && !bst.GiveUp && st == STRUCT_STORAGE) return(true);
 	return(money - (int)BuildingTypeClass::As_Reference(st).Cost_Of() >= reserve);
 }
 
@@ -7688,6 +7801,28 @@ int HouseClass::AI_Building(void)
 		}
 
 		level = Control.TechLevel;
+
+		// AIBOOST 01.01 (user): space-relief base expansion. When the ordered
+		// building no longer fits inside the base zones (cramped seed island,
+		// ore-cleared land, narrow gaps), walk a chain of ore silos toward the
+		// nearest open buildable area (mirror of the naval dock chain), with an
+		// MCV redeploy fallback. Runs before the choice scan so the chain silo is
+		// queued and the placement bias is live this tick. The chain silo is
+		// exempt from the silo deferral pause (it is the expansion mechanism, not
+		// storage demand).
+		if (!IsHuman) {
+			AI_Base_Expansion();
+			AIBaseExpansionState const & bst = BaseExpState((int)ID);
+			if (bst.Active && !bst.Failed && !bst.GiveUp) {
+				b = &BuildingTypeClass::As_Reference(STRUCT_STORAGE);
+				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
+					choiceptr = BuildChoice.Alloc();
+					if (choiceptr != NULL) {
+						*choiceptr = BuildChoiceClass(URGENCY_HIGH, b->Type);
+					}
+				}
+			}
+		}
 
 		// AIBoost 30.12 (user): air threat from ANY house, not just the designated
 		// Enemy. Vanilla only looked at `Enemy` here (AI_CalcDynamics scans allies
@@ -9200,6 +9335,23 @@ int HouseClass::AI_Building(void)
 						}
 					}
 				}
+				// AIBOOST 01.01 (user): while the base-expansion silo chain is walking
+				// toward the open area, the chain silo wins the HIGH tie too - otherwise
+				// the ordered structure (which has no legal placement yet) wins and the
+				// chain never gets built (mirror of the naval chain tie-break above).
+				if (!llmPick) {
+					AIBaseExpansionState const & bst = BaseExpState((int)ID);
+					if (bst.Active && !bst.Failed && !bst.GiveUp) {
+						for (int index = 0; index < BuildChoice.Count(); index++) {
+							StructType st = BuildChoice.Ptr(index)->Structure;
+							if (st == STRUCT_STORAGE && !Is_Build_Banned(st) && BuildChoice.Ptr(index)->Urgency == best) {
+								bestindex = index;
+								llmPick = true;
+								break;
+							}
+						}
+					}
+				}
 				// LLM macro-strategist preferred structure wins ties between equally
 				// urgent choices (unless the dock above already claimed this tick).
 				if (!llmPick && LLMStrategist_DirectiveActive()) {
@@ -9476,6 +9628,11 @@ int HouseClass::AI_Unit(void)
 		// limit is deliberately bypassed: this is a one-shot naval expansion
 		// MCV, not general base expansion.
 		bool NavalMCVRequested = (AINavalBuildMCV && UQuantity[UNIT_MCV] == 0 && MCVProductionIsPossible);
+		// AIBOOST 01.01 (user): base-expansion MCV fallback (silo chain could not
+		// reach the open area). Same one-shot deterministic queue as the naval
+		// fallback: no 33% coin flip, no doctrine cap, no reserve gate.
+		AIBaseExpansionState const & bstMcv = BaseExpState((int)ID);
+		bool BaseMCVRequested = (bstMcv.BuildMCV && !bstMcv.GiveUp && UQuantity[UNIT_MCV] == 0 && MCVProductionIsPossible);
 		// AIBOOST 26.12 (user): "потом ремонтный завод, еще mcv" - once the Service
 		// Depot exists and the house still fields exactly ONE base asset (the
 		// starting ConYard), the MCV is queued deterministically (no 33% coin
@@ -9500,7 +9657,7 @@ int HouseClass::AI_Unit(void)
 		bool aibChainMCV = (Session.Type != GAME_NORMAL) && (int)BQuantity[STRUCT_REPAIR] > 0
 			&& ((UQuantity[UNIT_MCV] + BQuantity[STRUCT_CONST]) == 1)
 			&& NotAtConYardLimit && MCVProductionIsPossible && aibMcvCashOk && aibExpansionOk;
-		if (NavalMCVRequested || aibChainMCV
+		if (NavalMCVRequested || BaseMCVRequested || aibChainMCV
 			|| (MCVProductionIsPossible && NotAtConYardLimit && aibMcvCashOk
 				&& (HaveNoConYardAndNoMCV || (aibExpansionOk && Percent_Chance(33))))) {
 			BuildUnit = UNIT_MCV;
@@ -13225,6 +13382,417 @@ void HouseClass::AI_Naval_Expansion(StructType dockType)
 		AINavalMCVDeployMode = false;
 		if (AILog.IsEnabled()) {
 			AILog.Log(AI_LOG_INFO, AI_MOD_AI_NAVY, "house %d: naval MCV expansion timed out, giving up", (int)ID);
+		}
+	}
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Base_Expansion_Reset -- Clear the base-expansion state.                        *
+ *                                                                                             *
+ *    Called when room exists again (expansion succeeded) or the chain was abandoned.          *
+ *=============================================================================================*/
+void HouseClass::Base_Expansion_Reset(char const * reason)
+{
+	AIBaseExpansionState & bst = BaseExpState((int)ID);
+	if (AILog.IsEnabled() && (bst.Active || bst.Failed || bst.MCVDeployMode || bst.BuildMCV || bst.MCVPending || bst.ChainCount > 0 || bst.Goal != 0)) {
+		AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "house %d: base expansion reset (%s), silos_used=%d",
+			(int)ID, reason != NULL ? reason : "?", bst.ChainCount);
+	}
+	memset(&bst, 0, sizeof(bst));
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Has_Placement_In_Zone -- Can this structure be placed in the current base zones? *
+ *                                                                                             *
+ *    Mirrors Find_Cell_In_Zone's per-cell predicate (radar + base zone + the type's own       *
+ *    Legal_Placement + friendly proximity), so false means the game's own placement logic     *
+ *    has no legal cell for this structure anywhere in the base zones -> space-starved.        *
+ *=============================================================================================*/
+bool HouseClass::Has_Placement_In_Zone(StructType type) const
+{
+	if ((unsigned)type >= STRUCT_COUNT) return(false);
+	BuildingTypeClass const * btype = &BuildingTypeClass::As_Reference(type);
+	short const * list = btype->Occupy_List(true);
+	HousesType house = Class->House;
+
+	for (CELL cell = 0; cell < MAP_CELL_TOTAL; cell++) {
+		if (!Map.In_Radar(cell)) continue;
+		if (Which_Zone(cell) == ZONE_NONE) continue;
+		if (!btype->Legal_Placement(cell)) continue;
+		if (list != NULL && !Map.Passes_Proximity_Check(btype, house, list, cell)) continue;
+		return(true);
+	}
+	return(false);
+}
+
+
+/***********************************************************************************************
+ * HouseClass::AI_BaseExpansion_Probe -- Which structure is the base currently trying to fit?  *
+ *                                                                                             *
+ *    The rigid build-order phase structure while the order is incomplete (dock phase skipped - *
+ *    that is naval expansion's problem), otherwise the next economy building the house wants. *
+ *=============================================================================================*/
+StructType HouseClass::AI_BaseExpansion_Probe(void) const
+{
+	int phase = AI_Build_Order_Phase();
+	if (phase < AI_BUILD_ORDER_DONE) {
+		switch (phase) {
+			case 1:
+				return(STRUCT_POWER);
+			case 2:
+				return(STRUCT_BARRACKS);
+			case 3:
+			case 6:
+			case 7:
+			case 9:
+				return(STRUCT_REFINERY);
+			case 4:
+			case 10:
+				return(STRUCT_WEAP);
+			case 8:
+				return(STRUCT_REPAIR);
+			case 5:
+				// A dock needs water, not open land: naval expansion handles it.
+				return(STRUCT_NONE);
+			default:
+				break;
+		}
+	}
+	if (AIRefineryLimit > 0 && (int)BQuantity[STRUCT_REFINERY] < AIRefineryLimit) return(STRUCT_REFINERY);
+	if (AIWarFactoryLimit > 0 && (int)BQuantity[STRUCT_WEAP] < AIWarFactoryLimit) return(STRUCT_WEAP);
+	return(STRUCT_STORAGE);
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Find_Base_Expansion_Coord -- Nearest open buildable area outside the crowd.     *
+ *                                                                                             *
+ *    Full-map scan for the nearest cell outside the core base radius (dist > Radius) that is   *
+ *    a legal ore-silo cell and sits in an open pocket (>= 8 of its 5x5 neighbourhood cells     *
+ *    are clear to build). If no roomy pocket exists yet (ore still being cleared), falls back  *
+ *    to the nearest legal silo cell outside the core so the chain can start walking.           *
+ *=============================================================================================*/
+COORDINATE HouseClass::Find_Base_Expansion_Coord(void) const
+{
+	if (Center == 0) return(0);
+	BuildingTypeClass const * silo = &BuildingTypeClass::As_Reference(STRUCT_STORAGE);
+	COORDINATE best = 0;
+	int bestval = -1;
+
+	for (int y = Map.MapCellY; y < Map.MapCellY + Map.MapCellHeight; y++) {
+		for (int x = Map.MapCellX; x < Map.MapCellX + Map.MapCellWidth; x++) {
+			CELL cell = XY_Cell(x, y);
+			if (!Map.In_Radar(cell)) continue;
+			int dist = Distance(Cell_Coord(cell), Center);
+			if (dist <= Radius) continue;		// outside the crowded core base
+			if (!silo->Legal_Placement(cell)) continue;
+			int open = 0;
+			for (int dy = -2; dy <= 2; dy++) {
+				int ny = y + dy;
+				if (ny < Map.MapCellY || ny >= Map.MapCellY + Map.MapCellHeight) continue;
+				for (int dx = -2; dx <= 2; dx++) {
+					int nx = x + dx;
+					if (nx < Map.MapCellX || nx >= Map.MapCellX + Map.MapCellWidth) continue;
+					CELL nc = XY_Cell(nx, ny);
+					if (!Map.In_Radar(nc)) continue;
+					if (Map[nc].Is_Clear_To_Build(SPEED_NONE)) open++;
+				}
+			}
+			if (open < 8) continue;				// need an open pocket, not one cleared cell
+			if (best == 0 || dist < bestval) {
+				best = Cell_Coord(cell);
+				bestval = dist;
+			}
+		}
+	}
+
+	if (best == 0) {
+		for (int y = Map.MapCellY; y < Map.MapCellY + Map.MapCellHeight; y++) {
+			for (int x = Map.MapCellX; x < Map.MapCellX + Map.MapCellWidth; x++) {
+				CELL cell = XY_Cell(x, y);
+				if (!Map.In_Radar(cell)) continue;
+				int dist = Distance(Cell_Coord(cell), Center);
+				if (dist <= Radius) continue;
+				if (!silo->Legal_Placement(cell)) continue;
+				if (best == 0 || dist < bestval) {
+					best = Cell_Coord(cell);
+					bestval = dist;
+				}
+			}
+		}
+	}
+	return(best);
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Find_Base_Chain_Cell -- Next chain-building cell walking toward the open goal.  *
+ *                                                                                             *
+ *    Mirror of Find_Naval_Chain_Cell: picks the in-zone legal cell of the given type closest   *
+ *    to the base-expansion goal, so a chain of ore silos steps through narrow gaps / cleared   *
+ *    ore strips toward the open area (each silo shifts Center/Radius via Recalc_Center).       *
+ *=============================================================================================*/
+CELL HouseClass::Find_Base_Chain_Cell(StructType type) const
+{
+	AIBaseExpansionState const & bst = BaseExpState((int)ID);
+	if (!bst.Active || bst.Failed || bst.GiveUp || bst.Goal == 0) return(0);
+
+	BuildingTypeClass const * btype = &BuildingTypeClass::As_Reference(type);
+	short const * list = btype->Occupy_List(true);
+	HousesType house = Class->House;
+	COORDINATE goal = bst.Goal;
+	int bestval = -1;
+	CELL bestcell = 0;
+
+	for (CELL cell = 0; cell < MAP_CELL_TOTAL; cell++) {
+		if (!Map.In_Radar(cell)) continue;
+		if (Which_Zone(cell) == ZONE_NONE) continue;
+		if (!btype->Legal_Placement(cell)) continue;
+		if (list != NULL && !Map.Passes_Proximity_Check(btype, house, list, cell)) continue;
+		int dist = Distance(Cell_Coord(cell), goal);
+		if (bestval == -1 || dist < bestval) {
+			bestval = dist;
+			bestcell = cell;
+		}
+	}
+	return(bestcell);
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Find_Base_MCV_Cell -- CONST-deploy cell near the base-expansion goal.           *
+ *                                                                                             *
+ *    Mirror of Find_Naval_MCV_Cell: the goal is the open area, scan a window around it and     *
+ *    pick the cell whose NW neighbour (where Try_To_Deploy places the CONST) is a legal CONST  *
+ *    placement, closest to the goal.                                                          *
+ *=============================================================================================*/
+CELL HouseClass::Find_Base_MCV_Cell(void) const
+{
+	AIBaseExpansionState const & bst = BaseExpState((int)ID);
+	if (bst.Goal == 0) return(0);
+
+	BuildingTypeClass const * constype = &BuildingTypeClass::As_Reference(STRUCT_CONST);
+	COORDINATE goal = bst.Goal;
+	CELL goalcell = Coord_Cell(goal);
+	int gx = Cell_X(goalcell);
+	int gy = Cell_Y(goalcell);
+	enum { RADIUS = 20 };
+	int bestval = -1;
+	CELL bestcell = 0;
+
+	int x1 = gx - RADIUS;
+	int x2 = gx + RADIUS;
+	int y1 = gy - RADIUS;
+	int y2 = gy + RADIUS;
+	if (x1 < Map.MapCellX) x1 = Map.MapCellX;
+	if (y1 < Map.MapCellY) y1 = Map.MapCellY;
+	if (x2 >= Map.MapCellX + Map.MapCellWidth) x2 = Map.MapCellX + Map.MapCellWidth - 1;
+	if (y2 >= Map.MapCellY + Map.MapCellHeight) y2 = Map.MapCellY + Map.MapCellHeight - 1;
+
+	for (int y = y1; y <= y2; y++) {
+		for (int x = x1; x <= x2; x++) {
+			CELL cell = XY_Cell(x, y);
+			CELL checkcell = Adjacent_Cell(cell, FACING_NW);
+			if (!constype->Legal_Placement(checkcell)) continue;
+			int dist = Distance(Cell_Coord(cell), goal);
+			if (bestval == -1 || dist < bestval) {
+				bestval = dist;
+				bestcell = cell;
+			}
+		}
+	}
+	return(bestcell);
+}
+
+
+/***********************************************************************************************
+ * HouseClass::AI_BaseExpansion_MCVTarget -- MCV routing target for base expansion.           *
+ *                                                                                             *
+ *    Used by UnitClass::Goto_Clear_Spot (mirror of the naval MCV deploy-mode hook).           *
+ *=============================================================================================*/
+bool HouseClass::AI_BaseExpansion_MCVTarget(CELL & target) const
+{
+	AIBaseExpansionState const & bst = BaseExpState((int)ID);
+	if (bst.MCVDeployMode && !bst.GiveUp && bst.TargetCell != 0) {
+		target = bst.TargetCell;
+		return(true);
+	}
+	return(false);
+}
+
+
+/***********************************************************************************************
+ * HouseClass::AI_Base_Expansion -- State machine: relief for a space-starved base.           *
+ *                                                                                             *
+ *    Mirror of AI_Naval_Expansion, driven by "the ordered building has no legal placement     *
+ *    cell in the base zones" instead of an LLM dock demand:                                   *
+ *                                                                                             *
+ *    1. Room exists again                     -> stop the chain / reset (expansion complete).  *
+ *    2. Chain mode: queue ore silos toward the nearest open buildable area (AI_Building queues *
+ *       them at HIGH, Find_Build_Location walks them through narrow gaps via Find_Base_Chain_  *
+ *       Cell, each silo extends Center/Radius). Up to 12 silos / 360 s.                       *
+ *    3. Chain exhausted / timed out           -> MCV mode: route a free MCV to the goal and    *
+ *       deploy there; with none free, queue building one (needs war factory + repair bay) and  *
+ *       route it once it exists. Give up only when even that is impossible.                    *
+ *=============================================================================================*/
+void HouseClass::AI_Base_Expansion(void)
+{
+	if (IsHuman || !IsBaseBuilding) return;
+	AIBaseExpansionState & bst = BaseExpState((int)ID);
+	if (bst.GiveUp) return;
+
+	// The naval dock chain has priority: both use the silo vehicle and the dock
+	// demand is explicit.
+	if (AINavalChainActive && AINavalChainGoal != 0) return;
+
+	unsigned long now = GetTickCount();
+
+	// Throttled heavy scans (1.5 s); reuse cached results in between.
+	if (bst.SpotCheckTick == 0 || (long)(now - bst.SpotCheckTick) >= 1500) {
+		bst.SpotCheckTick = now;
+		StructType probe = AI_BaseExpansion_Probe();
+		bool starved = false;
+		if (probe != STRUCT_NONE) {
+			starved = !Has_Placement_In_Zone(probe);
+		}
+		// A recent placement failure forces starvation for a short window even if
+		// a legal cell exists on paper (flush / proximity edge cases).
+		if (!starved && (long)(bst.ForceStarvedUntilMs - now) > 0) {
+			starved = true;
+		}
+		bst.Starved = starved;
+		if (starved) {
+			if (bst.StarvedScans < 1000) bst.StarvedScans++;
+		} else {
+			bst.StarvedScans = 0;
+		}
+		if (bst.Goal == 0 && (starved || bst.Active || bst.Failed || bst.MCVDeployMode)) {
+			bst.Goal = Find_Base_Expansion_Coord();
+			if (AILog.IsEnabled() && bst.Goal != 0) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+					"house %d: base expansion goal set (coord=%d, dist=%d, probe=%d)",
+					(int)ID, (int)bst.Goal, (int)Distance(bst.Goal, Center), (int)probe);
+			}
+		}
+		if (bst.Goal != 0 && (bst.Failed || bst.MCVDeployMode)) {
+			CELL oldtarget = bst.TargetCell;
+			bst.TargetCell = Find_Base_MCV_Cell();
+			if (AILog.IsEnabled() && bst.TargetCell != oldtarget) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+					"house %d: base expansion MCV deploy target cell=%d (goal=%d, %s)",
+					(int)ID, (int)bst.TargetCell, (int)bst.Goal,
+					bst.TargetCell != 0 ? "routed" : "no legal CONST spot near goal");
+			}
+		}
+	}
+
+	// Room exists again: expansion complete.
+	if (!bst.Starved && bst.StarvedScans == 0) {
+		if (bst.Active || bst.Failed || bst.MCVDeployMode || bst.BuildMCV || bst.MCVPending || bst.ChainCount > 0) {
+			Base_Expansion_Reset("room available");
+		}
+		return;
+	}
+
+	// Debounce: a transient "no cell" must not launch a chain.
+	if (!bst.Active && !bst.Failed && !bst.MCVDeployMode && !bst.BuildMCV && !bst.MCVPending && bst.StarvedScans < 2) {
+		return;
+	}
+	if (bst.Goal == 0) {
+		return;
+	}
+
+	// --- Chain mode: walk ore silos toward the open-area goal. ---------------------
+	if (!bst.Failed) {
+		if (!bst.Active) {
+			bst.Active = true;
+			bst.ChainAttempts++;
+			bst.ChainStartSilos = BQuantity[STRUCT_STORAGE];
+			bst.Anchor = Center;
+			bst.ModeStartMs = now;
+			bst.ChainMaxPlants = 12;
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+					"house %d: base expansion chain started (attempt %d, up to %d ore silos toward open area, goal=%d)",
+					(int)ID, bst.ChainAttempts, bst.ChainMaxPlants, (int)bst.Goal);
+			}
+		}
+		int curSilos = BQuantity[STRUCT_STORAGE];
+		bst.ChainCount = curSilos - bst.ChainStartSilos;
+		if (bst.ChainCount < 0) bst.ChainCount = 0;
+		if (bst.LogTick == 0 || (long)(now - bst.LogTick) >= 15000) {
+			bst.LogTick = now;
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+					"house %d: base expansion chain progress: silos=%d/%d center->goal dist=%d center=%d radius=%d",
+					(int)ID, bst.ChainCount, bst.ChainMaxPlants,
+					(int)Distance(Center, bst.Goal), (int)Center, (int)Radius);
+			}
+		}
+		if (bst.ChainCount >= bst.ChainMaxPlants || (long)(now - bst.ModeStartMs) > 360000) {
+			bst.Failed = true;
+			bst.Active = false;
+			bst.ModeStartMs = now;
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "house %d: base expansion chain %s -> MCV fallback",
+					(int)ID, bst.ChainCount >= bst.ChainMaxPlants ? "exhausted" : "timed out");
+			}
+			// fall through to MCV mode
+		} else {
+			return;	// chain still has budget; AI_Building queues the chain silo
+		}
+	}
+
+	// --- MCV mode: route a free MCV to the goal and deploy there. -----------------
+	if (UQuantity[UNIT_MCV] == 0) {
+		bool MCVProducible = (IsBaseBuilding && !IsTiberiumShort && BQuantity[STRUCT_WEAP] > 0
+			&& BQuantity[STRUCT_REPAIR] > 0
+			&& (UnitTypeClass::As_Reference(UNIT_MCV).Level <= (unsigned)Control.TechLevel));
+		if (MCVProducible) {
+			bst.MCVPending = false;
+			if (!bst.BuildMCV) {
+				bst.BuildMCV = true;
+				if (AILog.IsEnabled()) {
+					AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+						"house %d: base expansion chain failed and no free MCV - queuing MCV construction", (int)ID);
+				}
+			}
+			if ((long)(now - bst.ModeStartMs) > 420000) {
+				bst.GiveUp = true;
+				bst.BuildMCV = false;
+				if (AILog.IsEnabled()) {
+					AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+						"house %d: waiting for base expansion MCV construction timed out - giving up", (int)ID);
+				}
+			}
+			return;
+		}
+		// Prerequisites missing (no war factory / repair bay yet): wait pending.
+		bst.BuildMCV = false;
+		bst.MCVPending = true;
+		if ((long)(now - bst.ModeStartMs) > 900000) {
+			bst.GiveUp = true;
+			bst.MCVPending = false;
+			if (AILog.IsEnabled()) {
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+					"house %d: base expansion MCV prerequisites never appeared (no repair bay in 900s) - giving up", (int)ID);
+			}
+		}
+		return;
+	}
+	if (bst.BuildMCV || bst.MCVPending) {
+		bst.BuildMCV = false;
+		bst.MCVPending = false;
+		bst.ModeStartMs = now;
+	}
+	bst.MCVDeployMode = true;
+	if ((long)(now - bst.ModeStartMs) > 300000) {
+		bst.GiveUp = true;
+		bst.MCVDeployMode = false;
+		if (AILog.IsEnabled()) {
+			AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "house %d: base expansion MCV redeploy timed out, giving up", (int)ID);
 		}
 	}
 }
