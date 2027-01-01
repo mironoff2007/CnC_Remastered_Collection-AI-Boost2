@@ -170,6 +170,17 @@ int  LLMStrategist_DropAdvice(HouseClass* house);   // -1 / 0 / 1
 bool LLMStrategist_DropAdviceAir(HouseClass* house);
 bool LLMStrategist_DropAdviceGround(HouseClass* house);
 
+// SPEC 2027-01-01 (unit micro): tank fire micro-maneuver "click the ground,
+// shoot" - a stationary bot tank (Heavy/Mammoth/Medium) that has a legal
+// object TarCom but cannot fire yet (turret rotating / facing off:
+// FIRE_ROTATING / FIRE_FACING) gets a 2-tick move-stop jitter onto a neighbour
+// cell toward the enemy, then the enemy is re-targeted with MISSION_ATTACK -
+// restarting the mission state machine and repositioning the tank. Move+Stop
+// only (no force-fire, no friendly fire); Arm (rearm) is never interrupted;
+// 36-tick per-unit cooldown. Called from HouseClass::AI (!IsHuman, outside the
+// Rule.AIUseLLM gate) every tick; internally throttled and slot-capped.
+void LLMStrategist_UnitMicroTick(HouseClass* house);
+
 // AIBoost 28.12.2026 (user: "ПОСТОЯННО ЗАГРУЖАЮТСЯ И РАЗГРУЖАЮТСЯ"): ownership
 // predicates for the amphibious op, consumed by the vanilla house AI
 // (HouseClass::AI_Attack). The vanilla naval loop scattered every LST every

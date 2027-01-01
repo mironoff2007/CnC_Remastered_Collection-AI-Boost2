@@ -2939,6 +2939,32 @@ static CELL s_BreachGem[HOUSE_COUNT] = {};
 static CELL s_FarmGem[HOUSE_COUNT] = {};
 static int  s_FarmHarv[HOUSE_COUNT] = {};
 
+// AIBoost 01.01 (user): tank fire micro-maneuver state, per house, per match.
+// A stationary bot tank that has a legal object TarCom but cannot fire YET
+// (turret still rotating: FIRE_ROTATING / FIRE_FACING, UNIT.CPP:5155/5174)
+// gets the player's "click the ground" jitter: phase A clears the target and
+// queues a 1-cell MOVE toward the enemy, phase B (2 ticks later) puts the
+// enemy back and re-issues MISSION_ATTACK - restarting the mission state
+// machine (Commence resets Timer=0/Status=0, MISSION.CPP:351-352) and
+// repositioning the tank one step. See LLMStrategist_UnitMicroTick for the
+// full pipeline. Each slot holds its unit through the 36-tick cooldown so the
+// same tank cannot flap; slot validation follows the g_HarvGuard pattern
+// (StratObjectAlive + ID + house). Reset on every new match.
+static const int  STRAT_MICRO_SLOTS        = 8;
+static const long STRAT_MICRO_PAUSE_FRAMES = 2;	// "1-2 ticks" pause (phase A -> B)
+static const long STRAT_MICRO_COOLDOWN     = 36;	// per-unit cooldown (30-45 range)
+
+struct StratUnitMicro {
+	UnitClass* unit;			// live pointer; validated via StratObjectAlive + ID + house
+	int         unitId;			// owner unit ID (pointer-reuse guard)
+	TARGET      target;			// saved enemy target (object target, never a cell)
+	int         phase;			// 0 = idle (or cooling down), 1 = paused, waiting to re-attack
+	long        pauseFrame;		// frame at which phase B re-issues the attack order
+	long        coolFrame;		// no new micro for this unit before this frame
+	StratUnitMicro() : unit(NULL), unitId(0), target(TARGET_NONE), phase(0), pauseFrame(0), coolFrame(0) {}
+};
+static StratUnitMicro g_UnitMicro[HOUSE_COUNT][STRAT_MICRO_SLOTS];
+
 void LLMStrategist_NewMatch(void)
 {
 	InterlockedIncrement(&g_CurrentMatchId);
@@ -2996,6 +3022,10 @@ void LLMStrategist_NewMatch(void)
 		s_BreachGem[i] = 0;
 		s_FarmGem[i] = 0;
 		s_FarmHarv[i] = 0;
+		// AIBoost 01.01: tank micro-maneuver state is per match.
+		for (int k = 0; k < STRAT_MICRO_SLOTS; k++) {
+			g_UnitMicro[i][k] = StratUnitMicro();
+		}
 	}
 	{
 		std::lock_guard<std::mutex> lock(g_MailboxMutex);
@@ -3747,6 +3777,191 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 				g->Assign_Destination(::As_Target(postCoord));
 				g->Assign_Mission(MISSION_MOVE);
 			}
+		}
+	}
+}
+
+//----------------------------------------------------------------------------
+// AIBoost 01.01 (user): tank fire micro-maneuver "click the ground, shoot".
+// User: "клик по земле (Force-Fire / Move-Stop) -> через 1-2 тика вернуть
+// Assign_Target на врага с MISSION_ATTACK", чтобы ускорить первый выстрел,
+// обойти задержку наведения/разворота или сбросить застывшее состояние атаки.
+//
+// Engine pipeline (all verified in code):
+//  * A stationary bot tank with a legal object TarCom may fail to fire yet:
+//    UnitClass::Can_Fire returns FIRE_ROTATING (UNIT.CPP:5155 - turret still
+//    tracking, non-homing shell) or FIRE_FACING (:5174 - barrel >= 8 steps
+//    off), and a stale attack state (old NavCom / DesiredFacing / mission
+//    status) can leave it sitting without firing at all. Force-fire is not
+//    an option: Assign_Target onto a ground cell is FIRE_CANT for
+//    non-anti-ground weapons (TECHNO.CPP:3286).
+//  * The player's fix is a jitter: move-stop for 1-2 ticks, then re-target.
+//    We do the same for the bot's tanks (Heavy/Mammoth/Medium):
+//      Phase A (tick T):   Assign_Target(TARGET_NONE) + Assign_Destination(1
+//                          cell toward the enemy) + Assign_Mission(MISSION_MOVE)
+//      Phase B (tick T+2): Assign_Target(saved enemy) + Assign_Mission(MISSION_ATTACK)
+//    MISSION_MOVE is picked up by Commence() on the next tick (the tank is
+//    stationary - UNIT.CPP:443) and steps toward the neighbour cell; the
+//    re-issued ATTACK restarts the Mission_Attack state machine (Commence
+//    resets Timer=0/Status=0 - MISSION.CPP:351-352), and Approach_Target
+//    recomputes the firing position when needed (FOOT.CPP:939 - the NavCom
+//    was cleared on arrival, DRIVE.CPP:862-866).
+//  * Safety: this is a Move+Stop, NOT a force-fire - during the pause the
+//    tank fires nothing (no friendly fire). Arm (rearm timer) is never
+//    touched: the micro is only issued when Arm == 0, so a reload is never
+//    interrupted.
+//  * Runs WITHOUT the LLM: called from the HouseClass::AI !IsHuman block,
+//    outside the Rule.AIUseLLM gate.
+//----------------------------------------------------------------------------
+
+// Pick the neighbour cell to step to: the 8 surrounding cells, preferring the
+// one pointing at the enemy (diagonal > side > back). Same clearance idiom as
+// FootClass::Approach_Target (FOOT.CPP:988). Returns 0 when no legal step
+// exists (the tank is then left alone).
+static CELL StratMicroNearCell(UnitClass* u)
+{
+	CELL own = Coord_Cell(u->Center_Coord());
+	CELL tcell = Coord_Cell(::As_Coord(u->TarCom));
+	int ox0 = (int)Map.MapCellX;
+	int oy0 = (int)Map.MapCellY;
+	int mapW = (int)Map.MapCellWidth;
+	int mapH = (int)Map.MapCellHeight;
+	if (mapW <= 0 || mapH <= 0) return 0;
+
+	int cx = Cell_X(own);
+	int cy = Cell_Y(own);
+	int dx = Cell_X(tcell) - cx; if (dx > 0) dx = 1; else if (dx < 0) dx = -1;
+	int dy = Cell_Y(tcell) - cy; if (dy > 0) dy = 1; else if (dy < 0) dy = -1;
+
+	// Ring of the 8 neighbours; the score is the projection onto the enemy
+	// direction, so the diagonal toward the enemy wins, then the sides, then
+	// the back cells.
+	static const int NX[8] = { 1,  1,  0, -1, -1,  0,  1, -1 };
+	static const int NY[8] = { 0,  1,  1,  1,  0, -1, -1, -1 };
+	CELL best = 0;
+	int bestScore = -3;
+	for (int k = 0; k < 8; k++) {
+		int nx = cx + NX[k];
+		int ny = cy + NY[k];
+		if (nx < ox0 || nx >= ox0 + mapW || ny < oy0 || ny >= oy0 + mapH) continue;
+		CELL c = XY_Cell(nx, ny);
+		if (!Map.In_Radar(c)) continue;
+		if (!Map[c].Is_Clear_To_Move(u->Techno_Type_Class()->Speed, false, false,
+			Map[u->Coord].Zones[u->Techno_Type_Class()->MZone], u->Techno_Type_Class()->MZone)) continue;
+		// Assign_Destination early-returns on the current NavCom (DRIVE.CPP:590) -
+		// stepping there would be a no-op, so skip it.
+		if (Target_Legal(u->NavCom) && u->NavCom == ::As_Target(c)) continue;
+		int score = NX[k] * dx + NY[k] * dy;
+		if (score > bestScore) {
+			bestScore = score;
+			best = c;
+		}
+	}
+	return best;
+}
+
+void LLMStrategist_UnitMicroTick(HouseClass* house)
+{
+	if (house == NULL || house->IsHuman) return;
+	int id = house->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return;
+
+	long frame = Frame;
+	StratUnitMicro* slots = g_UnitMicro[id];
+	int issued = 0;
+	int resumed = 0;
+
+	// Phase B first: finish any paused micro (put the enemy back + re-attack).
+	for (int k = 0; k < STRAT_MICRO_SLOTS; k++) {
+		StratUnitMicro& m = slots[k];
+		if (m.phase != 1) continue;
+		UnitClass* u = m.unit;
+		if (u == NULL || !StratObjectAlive(u) || u->ID != m.unitId || StratHouseOf(u) != house) {
+			m = StratUnitMicro();	// died during the pause: free the slot
+			continue;
+		}
+		if (frame < m.pauseFrame) continue;
+		if (Target_Legal(m.target) && !Is_Target_Cell(m.target)) {
+			u->Assign_Target(m.target);
+			u->Assign_Mission(MISSION_ATTACK);
+			resumed++;
+		}
+		// Target died during the pause: leave the tank on its 1-cell MOVE -
+		// the vanilla AI re-targets it. Keep the slot for the cooldown (anti-flap).
+		m.phase = 0;
+		m.coolFrame = frame + STRAT_MICRO_COOLDOWN;
+	}
+
+	// Phase A: scan for stationary tanks that want to fire but cannot yet.
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		UnitType type = u->Class->Type;
+		if (type != UNIT_HTANK && type != UNIT_MTANK && type != UNIT_MTANK2) continue;
+		if (u->Team) continue;						// keep AI Boost teams intact
+		if (LLMStrategist_IsAmphibBoarder(u)) continue;	// amphib op pipeline: leave for boarding
+		if (StratIsHarvGuard(house, u)) continue;	// harvester guards stay near the harvesters
+		if (u->Mission != MISSION_ATTACK) continue;
+		if (!Target_Legal(u->TarCom) || Is_Target_Cell(u->TarCom)) continue;
+		if (u->IsDriving) continue;					// only stalled (stationary) tanks
+		if (u->Arm != 0) continue;					// never interrupt a reload (FIRE_REARM)
+		int primary = u->What_Weapon_Should_I_Use(u->TarCom);
+		FireErrorType fe = u->Can_Fire(u->TarCom, primary);
+		if (fe != FIRE_FACING && fe != FIRE_ROTATING) continue;	// FIRE_OK fires this tick anyway
+
+		// Already tracked (paused or cooling down)? Leave it alone.
+		bool tracked = false;
+		for (int k = 0; k < STRAT_MICRO_SLOTS; k++) {
+			if (slots[k].unit == u) { tracked = true; break; }
+		}
+		if (tracked) continue;
+
+		// Find a free slot: an expired or dead one is reused first.
+		StratUnitMicro* m = NULL;
+		for (int k = 0; k < STRAT_MICRO_SLOTS; k++) {
+			StratUnitMicro& s = slots[k];
+			if (s.phase == 1) continue;
+			if (s.unit != NULL) {
+				bool alive = StratObjectAlive(s.unit) && s.unit->ID == s.unitId
+					&& StratHouseOf(s.unit) == house;
+				if (alive && frame < s.coolFrame) continue;	// still cooling down
+				s.unit = NULL; s.unitId = 0; s.target = TARGET_NONE;	// dead / stale: free
+			}
+			m = &s;
+			break;
+		}
+		if (m == NULL) continue;	// all slots busy or cooling
+
+		CELL stepCell = StratMicroNearCell(u);
+		if (stepCell == 0) continue;	// no legal step - leave the tank alone
+
+		TARGET saved = u->TarCom;
+		u->Assign_Target(TARGET_NONE);					// stop Firing_AI / turret tracking
+		u->Assign_Destination(::As_Target(stepCell));	// 1-cell step toward the enemy
+		u->Assign_Mission(MISSION_MOVE);					// queued; Commence() picks it up next tick
+		m->unit = u;
+		m->unitId = u->ID;
+		m->target = saved;
+		m->phase = 1;
+		m->pauseFrame = frame + STRAT_MICRO_PAUSE_FRAMES;
+		m->coolFrame = 0;
+		issued++;
+	}
+
+	// Throttled log (30 s per house), same pattern as the harv-guard skip log.
+	static int s_MicroIssued[HOUSE_COUNT] = {};
+	static int s_MicroResumed[HOUSE_COUNT] = {};
+	static ULONG s_LastMicroLogMs[HOUSE_COUNT] = {};
+	s_MicroIssued[id] += issued;
+	s_MicroResumed[id] += resumed;
+	if (s_MicroIssued[id] > 0 || s_MicroResumed[id] > 0) {
+		ULONG nowMs = GetTickCount();
+		if ((long)(nowMs - s_LastMicroLogMs[id]) >= 30000L) {
+			s_LastMicroLogMs[id] = nowMs;
+			StratLogInfo("UnitMicro: house=%d issued=%d resumed=%d (30s window)",
+				(int)id, s_MicroIssued[id], s_MicroResumed[id]);
+			s_MicroIssued[id] = 0;
+			s_MicroResumed[id] = 0;
 		}
 	}
 }

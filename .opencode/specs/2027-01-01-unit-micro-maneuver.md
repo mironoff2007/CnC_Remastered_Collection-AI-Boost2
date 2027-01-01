@@ -1,0 +1,126 @@
+# SPEC: Микро-маневр стрельбы танков бота — «клик по земле → вернуть атаку»
+
+- **Status:** COMPLETE (01.01.2027 — реализация + сборка OK + деплой в папку мода 23:31; проверка в игре — за пользователем: grep «UnitMicro» в aiboost-action.log / aiboost-llm.log после танкового боя)
+- **Date:** 2027-01-01
+- **Repo:** CnC_Remastered_Collection-AI-Boost2 (мод AIBoost, RedAlert.dll)
+
+---
+
+## 1. Цель (цитата пользователя 01.01)
+
+Реализовать для бота (танки: Heavy/Mammoth/Medium Tank) микро-маневр стрельбы:
+«клик по земле (Force-Fire / Move-Stop) → через 1–2 тика вернуть Assign_Target на
+врага с MISSION_ATTACK», чтобы ускорить первый выстрел, обойти задержку
+наведения/разворота или сбросить застывшее состояние атаки.
+
+## 2. Анализ движка (всё проверено в коде)
+
+### 2.1 Пайплайн стрельбы
+- `UnitClass::AI` (UNIT.CPP:436): `Commence()` только при `!IsDriving` (:443) —
+  переводит `MissionQueue → Mission` и сбрасывает `Timer=0; Status=0`
+  (MISSION.CPP:340-356). `DriveClass::AI` (:447) → `Firing_AI()` каждый тик (:479)
+  → `Rotation_AI()` (:491).
+- `UnitClass::Firing_AI` (UNIT.CPP:858-903): `primary = What_Weapon_Should_I_Use(TarCom)`;
+  `Can_Fire(TarCom, primary)`; FIRE_OK → `Fire_At`; FIRE_FACING →
+  `SecondaryFacing.Set_Desired(Direction(TarCom))`; FIRE_CLOAKED → Uncloak.
+- `UnitClass::Can_Fire` (UNIT.CPP:5132-5180): после `DriveClass::Can_Fire`:
+  - FIRE_MOVING (:5147) — только если `Class->IsNoFireWhileMoving` (у обычных
+    танков НЕТ: NoMovingFire=yes лишь у V2RL/ARTY/ANT1-3 в rules.ini);
+  - FIRE_ROTATING (:5155) — `!IsFiring && IsRotating && Bullet->ROT==0`
+    (станок «догоняет» движущуюся цель и может не доворачиваться — выстрел
+    не происходит);
+  - FIRE_FACING (:5174-5177) — `SecondaryFacing.Difference(dir) >= 8`
+    (ствол не довёрнут).
+- `TechnoClass::Can_Fire` (TECHNO.CPP:3255-3335): FIRE_REARM при `Arm != 0`
+  (:3293) — перезарядка; FIRE_CANT для земли не-антиграунд оружием (:3286) —
+  поэтому force-fire по земле для танков бесполезен.
+- `Arm` — `CDTimerClass<FrameTimerClass>` (TECHNO.H:218), идиома проверки
+  `Arm != 0` (TECHNO.CPP:3135/3293).
+
+### 2.2 Приказы
+- `MissionClass::Assign_Mission` (MISSION.CPP:376-388): ставит `MissionQueue`
+  только если `order != Mission`. Реальный переключ — `Commence()` (только
+  `!IsDriving`).
+- `TechnoClass::Assign_Target` (TECHNO.CPP:3384-3415): early-return если
+  `target == TarCom`; мёртвый объект → TARGET_NONE.
+- `DriveClass::Assign_Destination` (DRIVE.CPP:582-632): early-return если
+  `target == NavCom`; otherwise `FootClass::Assign_Destination` +
+  `Start_Of_Move()` если `!IsDriving && Mission != MISSION_UNLOAD` (:629-631).
+- `MISSION_STOP` — спящая миссия (Mission_Stop stub, MISSION.CPP:287), НЕ
+  используем. «Клик по земле» = `Assign_Destination(клетка)` + `MISSION_MOVE`
+  (эталон — игрок в EVENT.CPP:791-829).
+- `FootClass::Mission_Attack` (FOOT.CPP:600-618) → `Approach_Target` (:922-1016):
+  NavCom пересчитывается только при `!Target_Legal(NavCom) && (!In_Range || !IsLocked)`;
+  поиск проходимой клетки: `Map[trycell].Is_Clear_To_Move(Speed, false, false,
+  Map[Coord].Zones[MZone], MZone)` + `Map.In_Radar(trycell)` (:988).
+- `DriveClass::Per_Cell_Process(PCP_END)` (DRIVE.CPP:855-866): по прибытии в
+  клетку NavCom очищается → следующий `Mission_Attack` пересчитает позицию.
+
+### 2.3 Диагноз «задержки/зависания»
+Стоящий танк с легальным TarCom может не стрелять: (а) башня доворачивается
+(FIRE_ROTATING/FIRE_FACING — transient, но при «догоняющем» наведении может
+затянуться); (б) состояние атаки «застыло» (старый NavCom/старый DesiredFacing/
+заскриптованная миссия). Ручной jitter игрока («клик по земле → снова attack»)
+перезапускаетstate-машину миссии (Commence: Timer=0/Status=0), даёт танку
+одношаговый доворот к врагу и свежий `Set_Desired` в Firing_AI.
+
+## 3. Решения
+
+- **Точка интеграции:** публичная `LLMStrategist_UnitMicroTick(HouseClass*)`
+  (LLMStrategist.h), вызов из `HouseClass::AI` в блоке `if (!IsHuman)`
+  (HOUSE.CPP после :1136, рядом с `LLMStrategist_UpdateDropAdvice`) — ВНЕ
+  гейта `Rule.AIUseLLM`, работает и без LLM.
+- **Типы:** фильтр `UNIT_HTANK` (Mammoth/4TNK), `UNIT_MTANK` (Heavy/3TNK),
+  `UNIT_MTANK2` (Medium/2TNK) — по запросу пользователя.
+- **Состояние:** статик-таблица `g_UnitMicro[HOUSE_COUNT][8]` (layout классов
+  заморожен, HOUSE.H:438-444; паттерн g_HarvGuard :3623 — сырой указатель +
+  валидация `StratObjectAlive` + `ID` + дом). Хранит: unit, unitId, target,
+  phase (0=idle, 1=pause), pauseFrame, coolFrame. Сброс в
+  `LLMStrategist_NewMatch` (паттерн s_BreachGem/s_FarmGem/s_FarmHarv :2938-2940).
+- **Триггер (фаза A):** `Mission == MISSION_ATTACK` && `Target_Legal(TarCom)`
+  && `!Is_Target_Cell(TarCom)` && `!IsDriving` (стоит) && `Arm == 0` (не рвать
+  перезарядку) && `Can_Fire ∈ {FIRE_FACING, FIRE_ROTATING}`; skip: `Team`,
+  `LLMStrategist_IsAmphibBoarder`, `StratIsHarvGuard`.
+- **Фаза A (тик T):** `Assign_Target(TARGET_NONE)` + `Assign_Destination(соседняя
+  проходимая клетка, приоритет в сторону врага)` + `Assign_Mission(MISSION_MOVE)`.
+  Клетка: 8 соседей, score = скалярное произведение со знаком направления на
+  врага; проверка `Map.In_Radar` + `Is_Clear_To_Move` (идиом FOOT.CPP:988);
+  не равен текущему NavCom (иначе Assign_Destination — no-op).
+- **Фаза B (тик T+2):** `Assign_Target(savedTarget)` + `Assign_Mission(MISSION_ATTACK)`.
+  Если цель за паузу умерла — не возвращаем приказ (танк останется на одношаговом
+  MOVE, ванильный AI перцелится). Валидация юнита перед фазой B (alive+ID+house).
+- **Кулдаун:** 36 тиков (середина диапазона 30-45) на юнит после фазы B; слот
+  держится до истечения кулдауна (антифлап).
+- **Безопасность:** Move+Stop, НЕ force-fire — во время паузы юнит ничего не
+  стреляет (нет огня по своим). `Arm` не трогается (микро только при `Arm == 0`).
+- **Лог:** `StratLogInfo` «UnitMicro: house=%d issued=%d resumed=%d» с троттлом
+  30 с на дом (паттерн :3698-3704), счётчики за окно.
+
+## 4. Затрагиваемые файлы
+
+| Файл | Изменение |
+|---|---|
+| `REDALERT/LLMStrategist.cpp` | struct `StratUnitMicro` + `g_UnitMicro` + константы перед `LLMStrategist_NewMatch` (:2938); helper `StratMicroNearCell` + `LLMStrategist_UnitMicroTick` после `StratUpdateHarvesterGuards` (:3752); сброс в `LLMStrategist_NewMatch` (:2998) |
+| `REDALERT/LLMStrategist.h` | объявление `void LLMStrategist_UnitMicroTick(HouseClass* house);` после :171 |
+| `REDALERT/HOUSE.CPP` | вызов `LLMStrategist_UnitMicroTick(this);` в блоке `!IsHuman` после :1136 |
+
+## 5. Критерии приёмки
+
+- R1: только не-игровые дома; только UNIT_HTANK/UNIT_MTANK/UNIT_MTANK2; только
+  без Team/amphib/harv-guard.
+- R2: пауза 2 тика, кулдаун 36 тиков на юнит; слоты не переполняются (max 8/дом,
+  лишние танки пропускаются).
+- R3: `Arm != 0` — микро не выдаётся (перезарядка не срывается).
+- R4: фаза B валидирует юнит (alive/ID/house) и цель (Target_Legal); мёртвый
+  юнит/цель не роняют игру и не оставляют висящих слотов.
+- R5: состояние сбрасывается в `LLMStrategist_NewMatch`.
+- R6: сборка Release/Win32 без ошибок; лог «UnitMicro» появляется в
+  aiboost-action.log / aiboost-llm.log при бою танков.
+
+## 6. Проверка
+
+- `MSBuild REDALERT\RedAlert.vcxproj /p:Configuration=Release /p:Platform=Win32`
+- Деплой по навыку build-deploy-mod; в игре — прогон с танковым боем, grep
+  «UnitMicro» в aiboost-action.log / aiboost-llm.log.
+- Коммит: только исходники (LLMStrategist.cpp/.h, HOUSE.CPP) + этот SPEC;
+  dll/pdb не коммитить.
