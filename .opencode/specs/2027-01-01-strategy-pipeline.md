@@ -91,3 +91,23 @@
   - `DropAdvice: house=N match=M trigger=WF2+RADAR dist=X defenses=Y -> AIR/GROUND`;
   - при режиме 5: `infantry rush RELEASED (tank fallback + radar) -> mode 1`;
   - в лейтгейме: pads/airstrip строятся, крыло ≥6, супероружие в очереди.
+
+## 3.9 Фиксы матча 11:00–11:17 (01.01.2027, дом 13 СССР vs 12)
+
+Жалобы пользователя: «4 завода при слабой экономике, в таню не пошёл, в миги тоже».
+
+**Диагноз (один корень на все три):**
+- Директива `TANK_RUSH` не снималась весь матч (flip suppressed по 90 s hold) → `LLMStrategist_GroundRushActive()=true` → standing-гейт (HOUSE.CPP ~8762) и dynamic-гейт режима 1/2 (~8770) не ставили `want_tech/want_air` → **радар не строился ни разу** (`strategic target` = 0 строк, `DropAdvice` = 0 строк).
+- Триггер дропа (WF2+RADAR) и late-game триггер авиакрыла (`WEAP>=2 && RADAR>=1`) требуют радар → мёртвая петля: нет радара → нет триггера → нет радара. Итог: ни Тани, ни MiG, `AirStrike hold: mig=0 need 6` весь матч.
+- 4 WEAP: ветка naval/mixed `AIWarFactoryLimit = AIWarFactoryLimitNaval(2) × IncreaseLimit(2) = 4`; очередь строила заводы по `hasincome`, пока 49 запусков SS (14 банов placement aborted) выкачивали кошелёк → к 11:13 ИИ продавал свои здания (`AI_Raise_Money: selling FTUR/Tesla/SubPen`).
+
+**Правки (HOUSE.CPP):**
+1. **Разблокировка цепочки под ground rush после 2-го завода** (~8762/8770): `groundRushBlocking = GroundRushActive() && WEAP < 2`. Как только армия расширилась до 2-го WEAP, standing+dynamic гейты открывают radar → tech → helipad/airstrip параллельно с танковым натиском. Экон-гейты авиакрыла (D4) и legacy-гейт дропа (D3) не тронуты.
+2. **Экон-гейт 2-го+ завода** (~8110): первый завод — как раньше (`money > cost || hasincome`), второй и далее требуют реальных кредитов `money >= cost + 2000` (буфер). Останавливает очередь 4 заводов в умирающей экономике.
+3. **Эскалация бана юнитов/судов при повторных провалах размещения** (`Note_Vessel_Production_Failed`): счётчик больше не сбрасывается; каждый новый порог удваивает бан (90 s → 180 → 270 → 360 s, кап 4x). Плоские 90 s просто перезапускали retry-цикл SS-спама.
+
+**Проверка в следующем матче (action-лог):**
+- после 2-го WEAP: `AI_Building strategic target: house=N type=17(RADAR)` → затем STEK(19)/HPAD(14);
+- `DropAdvice: ... trigger=WF2+RADAR` появляется (в матче 11:00 было 0 строк);
+- WEAP №3–4 не строятся при кредитах < 4000;
+- баны SS растут: `banned for 180000 ms` и т.д.

@@ -3307,12 +3307,21 @@ void HouseClass::Note_Vessel_Production_Failed(VesselType type)
 	}
 	AIBuildFailCountV[type]++;
 	if (AIBuildFailCountV[type] >= AIBuildFailBanThresholdU) {
-		AIBuildFailCountV[type] = 0;
-		AIBuildBanUntilMsV[type] = GetTickCount() + AIBuildBanMs;
+		// SPEC 2027-01-01 (match 11:00 fix): escalating ban. The flat 90 s ban
+		// just re-armed the retry loop - the SS placement kept failing and the
+		// bot burned the whole match on 49 submarine starts (14 ban events).
+		// Each further threshold crossing doubles the ban, capped at 4x (6 min).
+		unsigned long banMs = AIBuildBanMs;
+		int repeats = AIBuildFailCountV[type] / AIBuildFailBanThresholdU;
+		if (repeats > 1) {
+			if (repeats > 4) repeats = 4;
+			banMs = AIBuildBanMs * (unsigned long)repeats;
+		}
+		AIBuildBanUntilMsV[type] = GetTickCount() + banMs;
 		char logbuf[256];
 		const char* vname = VesselTypeClass::As_Reference(type).Name();
 		sprintf_s(logbuf, sizeof(logbuf), "house %d: vessel type %d (%s) production failed %d times in a row - banned for %u ms (dock lost / placement aborted?)",
-			(int)ID, (int)type, vname ? vname : "???", AIBuildFailBanThresholdU, (unsigned)AIBuildBanMs);
+			(int)ID, (int)type, vname ? vname : "???", AIBuildFailCountV[type], (unsigned)banMs);
 		LLMStrategy_Log(logbuf);
 		if (AILog.IsEnabled()) {
 			AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "%s", logbuf);
@@ -8109,7 +8118,15 @@ int HouseClass::AI_Building(void)
 		// is never gated.
 		if (BQuantity[STRUCT_WEAP] < AIWarFactoryLimit && !AI_BuildOrderBlocked(STRUCT_WEAP)) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_WEAP);
-			if (Can_Build(b, ActLike) && (money > b->Cost_Of() || hasincome)) {
+			// SPEC 2027-01-01 (match 11:00 fix): the 2nd+ war factory needs REAL
+			// credits with a buffer, not just running income. The naval branch
+			// doubled the limit (2 x IncreaseLimit = 4) while the SS spam drained
+			// the wallet; the bot queued 4 factories into a starving economy and
+			// ended up selling its own buildings for cash (AI_Raise_Money).
+			bool factoryAffordable = (BQuantity[STRUCT_WEAP] < 1)
+				? (money > b->Cost_Of() || hasincome)
+				: (money >= (long)b->Cost_Of() + 2000);
+			if (Can_Build(b, ActLike) && factoryAffordable) {
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
 					prio = ConstrYardCount; //On deploy increase so new base has this too
@@ -8759,7 +8776,17 @@ int HouseClass::AI_Building(void)
 			// chain queued radar/tech/helipad/Chinook straight after the war
 			// factory and starved the tank spam that wins ground rushes. The
 			// chain resumes as soon as the strategist picks an air/drop strategy.
-			if (!LLMStrategist_GroundRushActive()
+			// SPEC 2027-01-01 (match 11:00 fix): the ground-rush block starved
+			// the WHOLE tech chain for the entire match - the TANK_RUSH directive
+			// never lifted, so radar/tech/helipad/airstrip were never queued and
+			// neither the Tanya drop (trigger = 2nd WF + radar) nor the late-game
+			// air wing (lateGameTrigger needs the radar) could ever fire: no MiGs,
+			// no Tanya, 17 minutes of pure tank spam on a dead economy. Once the
+			// army has expanded to a 2nd war factory the rush is no longer a
+			// one-factory all-in, so the capability chain opens in parallel.
+			bool groundRushBlocking = LLMStrategist_GroundRushActive()
+				&& (int)BQuantity[STRUCT_WEAP] < 2;
+			if (!groundRushBlocking
 				&& AIPersonalStrategyMode != 3 && AIPersonalStrategyMode != 5 && AIPersonalStrategyMode != 6) {
 				want_transport = true;
 				want_air_combat = true;
@@ -8767,7 +8794,8 @@ int HouseClass::AI_Building(void)
 			bool want_air = want_air_combat || want_transport;
 			// Default dynamic strategy (modes 1/2): tech up once the economy is running,
 			// otherwise the AI never builds radar/tech centre/air on its own.
-			if (!LLMStrategist_GroundRushActive()
+			// Same 2nd-factory release as the standing gate above (SPEC 2027-01-01).
+			if (!groundRushBlocking
 				&& (AIPersonalStrategyMode == 1 || AIPersonalStrategyMode == 2)
 				&& BQuantity[STRUCT_REFINERY] > 0 && BQuantity[STRUCT_WEAP] > 0 && CurBuildings >= 8) {
 				want_tech = true;
