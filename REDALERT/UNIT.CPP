@@ -2661,27 +2661,28 @@ static const bool* StratHarvReachability(CELL start, UnitClass const* self)
 			int nidx = ny * MAP_CELL_W + nx;
 			if (reach[nidx]) continue;
 			CELL nc = XY_Cell(nx, ny);
-			LandType land = Map[nc].Land_Type();
-			bool blocked = (land == LAND_ROCK || land == LAND_WALL || land == LAND_NONE);
-			if (!blocked && (land == LAND_WATER || land == LAND_RIVER)) {
-				blocked = !Map[nc].Is_Bridge_Here();
-			}
 			/*
-			**	AIBoost 31.12 (3): wall OVERLAYS (fences, concrete, brick...)
-			**	block the harvester too - they are not terrain. The user's
-			**	crystal map seals gem fields with them, and ignoring them made
-			**	the harvester target a gem it could never path to (it stood
-			**	in front of the wall all match). Only a crusher rolling over
-			**	a crushable, non-allied wall gets through (mirrors the
-			**	Can_Enter logic in UNIT.CPP / CELL.CPP).
+			**	AIBoost 01.01 (user test): check the OVERLAY first. Recalc_Attributes
+			**	(CELL.CPP:559) overwrites Land with the wall overlay's own LAND_WALL,
+			**	so Land_Type() returns LAND_WALL for destructible walls too - the old
+			**	terrain-first check blocked every wall cell before the overlay branch
+			**	could run and the crusher exception below was dead code. Wall OVERLAYS
+			**	(fences, concrete, brick...) still block the harvester until shot down
+			**	or crushed; only Land_Type() (rock/wall TERRAIN, water, river, void)
+			**	judges the non-overlay cells.
 			*/
-			if (!blocked) {
-				OverlayType ov = Map[nc].Overlay;
-				if (ov != OVERLAY_NONE && OverlayTypeClass::As_Reference(ov).IsWall) {
-					OverlayTypeClass const& w = OverlayTypeClass::As_Reference(ov);
-					bool crushThrough = (self != NULL) && self->Class->IsCrusher &&
-						w.IsCrushable && !self->House->Is_Ally(Map[nc].Owner);
-					if (!crushThrough) blocked = true;
+			bool blocked = false;
+			OverlayType ov = Map[nc].Overlay;
+			if (ov != OVERLAY_NONE && OverlayTypeClass::As_Reference(ov).IsWall) {
+				OverlayTypeClass const& w = OverlayTypeClass::As_Reference(ov);
+				bool crushThrough = (self != NULL) && self->Class->IsCrusher &&
+					w.IsCrushable && !self->House->Is_Ally(Map[nc].Owner);
+				blocked = !crushThrough;
+			} else {
+				LandType land = Map[nc].Land_Type();
+				blocked = (land == LAND_ROCK || land == LAND_WALL || land == LAND_NONE);
+				if (!blocked && (land == LAND_WATER || land == LAND_RIVER)) {
+					blocked = !Map[nc].Is_Bridge_Here();
 				}
 			}
 			if (blocked) continue;

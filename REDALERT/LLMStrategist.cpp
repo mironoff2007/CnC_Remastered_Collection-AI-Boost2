@@ -3762,22 +3762,44 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 // reachable once walls come down. Rock/water sealed pockets are left alone
 // (logged once per minute) - nothing can open those.
 //----------------------------------------------------------------------------
+// AIBoost 01.01 (user test): Recalc_Attributes (CELL.CPP:559-561) overwrites a
+// cell's Land with the wall OVERLAY's own LAND_WALL, so Land_Type() returns
+// LAND_WALL for destructible walls (fence/brick/sandbag...) exactly like for
+// wall TERRAIN. The old StratBreachPassable checked Land_Type first and so
+// blocked every wall-overlay cell even with wallsPass=true - the breach BFS
+// could never see a path through a destructible wall ring and logged
+// "sealed by indestructible terrain" on maps the user knows have breakable
+// walls. Judge a wall-overlay cell by the ground UNDER the wall (template
+// land, clear when none - the same fallback Recalc_Attributes uses after the
+// wall comes down), and only Land_Type() for everything else.
+static LandType StratCellGroundUnder(CELL c)
+{
+	if (Map[c].TType != TEMPLATE_NONE && Map[c].TType != 255)
+		return TemplateTypeClass::As_Reference(Map[c].TType).Land_Type(Map[c].TIcon);
+	return LAND_CLEAR;
+}
+
 static bool StratBreachPassable(CELL c, bool wallsPass, bool harvIsCrusher, HouseClass* harvHouse)
 {
-	LandType land = Map[c].Land_Type();
-	if (land == LAND_ROCK || land == LAND_WALL || land == LAND_NONE) return false;
-	if ((land == LAND_WATER || land == LAND_RIVER) && !Map[c].Is_Bridge_Here()) return false;
-	if (!wallsPass) {
-		OverlayType ov = Map[c].Overlay;
-		if (ov != OVERLAY_NONE) {
-			OverlayTypeClass const& w = OverlayTypeClass::As_Reference(ov);
-			if (w.IsWall &&
-				!(harvIsCrusher && w.IsCrushable &&
-				  (harvHouse == NULL || !harvHouse->Is_Ally(Map[c].Owner)))) {
+	OverlayType ov = Map[c].Overlay;
+	bool wallOv = (ov != OVERLAY_NONE) && OverlayTypeClass::As_Reference(ov).IsWall;
+
+	LandType land;
+	if (wallOv) {
+		if (!wallsPass) {
+			// Wall stands until shot down; a crusher rolls over crushable ones.
+			if (!(harvIsCrusher && OverlayTypeClass::As_Reference(ov).IsCrushable &&
+			      (harvHouse == NULL || !harvHouse->Is_Ally(Map[c].Owner)))) {
 				return false;
 			}
 		}
+		land = StratCellGroundUnder(c);	// what the cell becomes once the wall is gone
+	} else {
+		land = Map[c].Land_Type();
 	}
+
+	if (land == LAND_ROCK || land == LAND_WALL || land == LAND_NONE) return false;
+	if ((land == LAND_WATER || land == LAND_RIVER) && !Map[c].Is_Bridge_Here()) return false;
 	return true;
 }
 
