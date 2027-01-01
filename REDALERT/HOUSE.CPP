@@ -217,6 +217,20 @@ struct AIBaseExpansionState {
 	COORDINATE Goal;		// open-area goal coordinate (0 = none)
 	COORDINATE Anchor;		// Center at chain start
 	CELL TargetCell;		// MCV deploy cell (NW neighbour = CONST placement)
+	// AIBOOST 01.01 (user fix 2): harvester-clear gate + outward-chain cache.
+	// "бот должен траками собрать руду и расчистить себе место, как там появится
+	// место двигать туда новые постройки, если не встают туда, то двигаться
+	// через дорожку silo". ClearedCells/ClearedInit track how much buildable land
+	// the zone has: while the count GROWS the harvesters are clearing ore, so the
+	// chain is deferred and the normal build path places buildings on the freshly
+	// cleared land. Only a plateau (trucks did what they can) + still-starved
+	// launches the silo chain. ChainCellReady caches "an OUTWARD chain cell exists
+	// right now" so AI_Building never queues a chain silo that would have to fall
+	// back into an inside-the-base gap (the 01.01 23:55 base-filling bug).
+	bool ClearedInit;			// ClearedCells sampled at least once
+	int ClearedCells;			// buildable (clear-to-build) cells in the base zones
+	unsigned long ClearedGrowthMs;	// last tick the cleared count grew (harvester progress)
+	bool ChainCellReady;			// cached: Find_Base_Chain_Cell has an outward cell
 };
 
 static AIBaseExpansionState g_AIBaseExpansion[HOUSE_COUNT];
@@ -7820,7 +7834,13 @@ int HouseClass::AI_Building(void)
 		if (!IsHuman) {
 			AI_Base_Expansion();
 			AIBaseExpansionState const & bst = BaseExpState((int)ID);
-			if (bst.Active && !bst.Failed && !bst.GiveUp) {
+			// AIBOOST 01.01 (user fix 2): only queue the chain silo while an OUTWARD
+			// step exists (ChainCellReady, cached from Find_Base_Chain_Cell's
+			// dist > Radius scan). Without this gate a queued silo would fall through
+			// Find_Build_Location into the base's own interior gaps and pack the base
+			// full (the 01.01 23:55 bug). While no outward cell is cleared yet the
+			// chain simply waits for the harvesters.
+			if (bst.Active && !bst.Failed && !bst.GiveUp && bst.ChainCellReady) {
 				b = &BuildingTypeClass::As_Reference(STRUCT_STORAGE);
 				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 					choiceptr = BuildChoice.Alloc();
@@ -13544,7 +13564,7 @@ COORDINATE HouseClass::Find_Base_Expansion_Coord(void) const
 CELL HouseClass::Find_Base_Chain_Cell(StructType type) const
 {
 	AIBaseExpansionState const & bst = BaseExpState((int)ID);
-	if (!bst.Active || bst.Failed || bst.GiveUp || bst.Goal == 0) return(0);
+	if (bst.Failed || bst.GiveUp || bst.Goal == 0) return(0);
 
 	BuildingTypeClass const * btype = &BuildingTypeClass::As_Reference(type);
 	short const * list = btype->Occupy_List(true);
@@ -13556,6 +13576,15 @@ CELL HouseClass::Find_Base_Chain_Cell(StructType type) const
 	for (CELL cell = 0; cell < MAP_CELL_TOTAL; cell++) {
 		if (!Map.In_Radar(cell)) continue;
 		if (Which_Zone(cell) == ZONE_NONE) continue;
+		// AIBOOST 01.01 (user fix 2): the chain must walk OUT of the cramped zone,
+		// not pack the gaps INSIDE it. The 01.01 23:55 match queued ~23 silos into
+		// the base's own leftover gaps (37 buildings, still starved) because the
+		// only legal cells on a tiny island were interior. Requiring the candidate
+		// to sit beyond the crowded core (dist > Radius) makes every silo extend
+		// the frontier toward the goal; interior gaps stay reserved for real
+		// buildings. Recalc_Center shifts Center/Radius as silos land, so the next
+		// cell is again the outermost frontier -> a real path outward.
+		if (Distance(Cell_Coord(cell), Center) <= Radius) continue;
 		if (!btype->Legal_Placement(cell)) continue;
 		if (list != NULL && !Map.Passes_Proximity_Check(btype, house, list, cell)) continue;
 		int dist = Distance(Cell_Coord(cell), goal);
@@ -13565,6 +13594,26 @@ CELL HouseClass::Find_Base_Chain_Cell(StructType type) const
 		}
 	}
 	return(bestcell);
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Count_Clear_Cells_In_Zone -- Buildable land the base zones currently offer.       *
+ *                                                                                             *
+ *    Counts radar cells inside the base zones that are clear to build (no object / ore overlay). *
+ *    Harvesters mining ore deplete the overlay and raise this count, so a growing count is the  *
+ *    signal "trucks are clearing space" - the base-expansion chain waits on it (plateau) before *
+ *    it starts, letting the normal build path place buildings on the freshly cleared land.      *
+ *=============================================================================================*/
+int HouseClass::Count_Clear_Cells_In_Zone(void) const
+{
+	int count = 0;
+	for (CELL cell = 0; cell < MAP_CELL_TOTAL; cell++) {
+		if (!Map.In_Radar(cell)) continue;
+		if (Which_Zone(cell) == ZONE_NONE) continue;
+		if (Map[cell].Is_Clear_To_Build(SPEED_NONE)) count++;
+	}
+	return(count);
 }
 
 
@@ -13675,12 +13724,44 @@ void HouseClass::AI_Base_Expansion(void)
 		} else {
 			bst.StarvedScans = 0;
 		}
+		// AIBOOST 01.01 (user fix 2): track how much buildable land the zones offer.
+		// Harvesters mining ore deplete the overlay and RAISE this count, so a growing
+		// count is the signal "trucks are clearing space". While it grows we defer the
+		// silo chain and let the normal build path place the ordered building on the
+		// freshly cleared land (the user's "как там появится место двигать туда новые
+		// постройки"). Only a plateau (trucks did what they can) launches the chain.
+		int cleared = Count_Clear_Cells_In_Zone();
+		if (!bst.ClearedInit) {
+			bst.ClearedInit = true;
+			bst.ClearedCells = cleared;
+			bst.ClearedGrowthMs = now;
+		} else if (cleared > bst.ClearedCells) {
+			bst.ClearedGrowthMs = now;		// harvester made progress -> keep waiting
+		}
+		bst.ClearedCells = cleared;
 		if (bst.Goal == 0 && (starved || bst.Active || bst.Failed || bst.MCVDeployMode)) {
 			bst.Goal = Find_Base_Expansion_Coord();
 			if (AILog.IsEnabled() && bst.Goal != 0) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
 					"house %d: base expansion goal set (coord=%d, dist=%d, probe=%d)",
 					(int)ID, (int)bst.Goal, (int)Distance(bst.Goal, Center), (int)probe);
+			}
+		}
+		// Cache outward-chain-cell availability (Find_Base_Chain_Cell now requires
+		// dist > Radius). AI_Building only queues the chain silo while this is true,
+		// so a silo is never placed into an inside-the-base gap when no outward step
+		// exists yet (the 01.01 23:55 base-filling bug).
+		bst.ChainCellReady = (Find_Base_Chain_Cell(STRUCT_STORAGE) != 0);
+		// Diagnostic (15 s throttle): starving while the relief is still pending.
+		if (starved && !bst.Active && !bst.Failed && !bst.MCVDeployMode && !bst.BuildMCV && !bst.MCVPending) {
+			bool plateaued = (long)(now - bst.ClearedGrowthMs) >= 45000;
+			if ((!plateaued || !bst.ChainCellReady) && (bst.LogTick == 0 || (long)(now - bst.LogTick) >= 15000)) {
+				bst.LogTick = now;
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+					"house %d: base expansion starved (probe=%d) - %s (cleared=%d)",
+					(int)ID, (int)probe,
+					!plateaued ? "harvesters still clearing land" : "no outward chain cell yet",
+					bst.ClearedCells);
 			}
 		}
 		if (bst.Goal != 0 && (bst.Failed || bst.MCVDeployMode)) {
@@ -13714,6 +13795,17 @@ void HouseClass::AI_Base_Expansion(void)
 	// --- Chain mode: walk ore silos toward the open-area goal. ---------------------
 	if (!bst.Failed) {
 		if (!bst.Active) {
+			// AIBOOST 01.01 (user fix 2): let the harvesters clear ore FIRST. Launch
+			// the silo path only once (a) the buildable-land count has stopped growing
+			// for 45 s (trucks did what they can - if the ordered building would fit on
+			// the cleared land, Has_Placement_In_Zone is true and we never get here)
+			// AND (b) an OUTWARD chain cell actually exists (dist > Radius, legal,
+			// proximate), so the first silo steps the frontier instead of filling the
+			// base. Otherwise wait - the normal build path keeps using new cleared land.
+			bool plateaued = (long)(now - bst.ClearedGrowthMs) >= 45000;
+			if (!plateaued || !bst.ChainCellReady) {
+				return;
+			}
 			bst.Active = true;
 			bst.ChainAttempts++;
 			bst.ChainStartSilos = BQuantity[STRUCT_STORAGE];

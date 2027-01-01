@@ -89,3 +89,50 @@ queue + HIGH tie-break / MCV routing hook), but driven by space starvation inste
 - Do not gate base expansion by small map: the analyzed map is small and needs it.
 - MCV fallback needs the repair bay (phase 8); no change to the rush -> FIX deferral
   (small maps still skip it, same as naval MCV pending).
+
+## 6. FIX 2 (user, game 01.01 23:51-23:59, same map): "застроил себе базу silo и застрял"
+
+The first cut worked mechanically (chains ran, MCV fallback routed) but the 23:55 match
+showed the failure mode the user reported (RU):
+
+> "бот вместо того чтобы выйти из своей ограниченной зоны дорожкой из silo застроил
+> себе им базу и застрял. бот должен траками собрать руду и расчистить себе место, как
+> там появится место двигать туда новые постройки, если не встают туда, то двигаться
+> через дорожку silo"
+
+Log evidence: house 13 ran 3 chains back-to-back (goal->chain->`reset (room available)`
+->goal->chain...), ~23 silos, base reached 37 buildings and was still starved; house 15
+placed 12 silos then MCV-redeployed. Root causes:
+
+1. **No outward constraint.** `Find_Base_Chain_Cell` picked the in-zone legal cell closest
+   to the goal. On a tiny island the only legal cells were the base's own interior gaps,
+   so silos packed the base instead of extending the frontier.
+2. **Chain fired immediately** (2 starved scans ~ 3 s), before the harvesters had cleared
+   any ore, so there was no cleared land to build on and no outward step to walk.
+3. **reset->goal->chain loop**: each "room available" reset re-armed a fresh chain that
+   dropped another ~11 silos.
+
+Fix (user priority order: trucks clear -> build on cleared land -> only then silo path):
+
+- **Harvester-clear gate (plateau).** New `Count_Clear_Cells_In_Zone()` counts radar cells
+  in the base zones that are `Is_Clear_To_Build`. State tracks `ClearedCells` /
+  `ClearedGrowthMs`. While the count GROWS the harvesters are clearing ore, so the chain
+  is deferred and the normal build path keeps placing the ordered building on the freshly
+  cleared land. The chain may only launch after the count has plateaued for **45 s**
+  (trucks did what they can) AND the ordered building still does not fit.
+- **Outward chain cells.** `Find_Base_Chain_Cell` now also requires
+  `Distance(cell, Center) > Radius`, so every silo step extends the frontier toward the
+  goal; interior gaps stay reserved for real buildings. `Recalc_Center` shifts
+  Center/Radius as silos land, so the next cell is again the outermost frontier.
+- **Queue gate.** `AI_Building` only queues the chain silo while `ChainCellReady` (cached
+  from `Find_Base_Chain_Cell`) is true, so a silo is never placed when no outward step
+  exists (kills the interior fall-through). The chain simply waits for the harvesters.
+- `Find_Base_Chain_Cell` no longer requires `Active` (so the availability cache works
+  before the chain starts); its callers guard on `Active` themselves.
+- Diagnostic (15 s throttle): `base expansion starved (probe=N) - harvesters still
+  clearing land / no outward chain cell yet (cleared=M)`.
+
+Files: HOUSE.CPP (state fields, `Count_Clear_Cells_In_Zone`, `Find_Base_Chain_Cell`
+outward + no-Active, scan clear-tracking + ChainCellReady cache, chain-start plateau
+gate, AI_Building queue gate), HOUSE.H (declaration). Build Release|Win32 0 errors,
+DLL 1,599,488 bytes deployed, hashes match.

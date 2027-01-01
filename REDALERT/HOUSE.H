@@ -674,6 +674,7 @@ class HouseClass {
 		// members are added here.
 		bool AI_BaseExpansion_MCVTarget(CELL & target) const;
 		bool Has_Placement_In_Zone(StructType type) const;
+		int Count_Clear_Cells_In_Zone(void) const;
 		StructType AI_BaseExpansion_Probe(void) const;
 		COORDINATE Find_Base_Expansion_Coord(void) const;
 		CELL Find_Base_Chain_Cell(StructType type) const;
