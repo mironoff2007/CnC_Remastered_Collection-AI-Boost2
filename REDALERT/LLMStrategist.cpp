@@ -1582,6 +1582,15 @@ static int StratUnitSide(HouseClass* house, UnitClass* u)
 // LLMStrategist_NewMatch. Declared up here because NewMatch (above) resets it.
 static std::string g_RushSide[HOUSE_COUNT];
 static bool g_RushSideFlipLogged[HOUSE_COUNT] = {};
+// AIBoost 01.01 (user: "надо держать их группой"): the tank-rush GROUP ATTACK
+// GATE timer. g_RingSinceMs[hid] = wall clock ms when the first marching tank
+// of the wave entered the attack ring around the waypoint (0 = ring empty).
+// The gate keeps the wave from charging the enemy guns one tank at a time
+// while it is still assembling; the safety valve opens it after
+// STRAT_RING_TIMEOUT_MS so a blocked straggler can never freeze the wave
+// under fire. Reset in LLMStrategist_NewMatch and whenever the ring empties.
+static DWORD g_RingSinceMs[HOUSE_COUNT] = {};
+static const DWORD STRAT_RING_TIMEOUT_MS = 25000;
 
 static long g_SeparatedMatchId = -1;
 static bool g_SeparatedCached = false;
@@ -2975,6 +2984,8 @@ void LLMStrategist_NewMatch(void)
 		// AIBoost 30.12 (SPEC 2026-12-29 R3): the sticky attack side is per match.
 		g_RushSide[i].clear();
 		g_RushSideFlipLogged[i] = false;
+		// AIBoost 01.01: the group-attack gate ring timer is per match too.
+		g_RingSinceMs[i] = 0;
 		// SPEC 2027-01-01: the drop advice is per match (the match stamp makes
 		// stale values unreadable even before the next UpdateDropAdvice runs).
 		InterlockedExchange(&g_DropAdvice[i], -1);
@@ -4015,7 +4026,13 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 	if (!StratGetHouseBaseCell(enemy, ex, ey)) return;
 
 	// Count the free wave-eligible vehicles (same filter as the dispatch loop).
+	// AIBoost 01.01 (user: "доходят по одному и их легко по одному расстреливать,
+	// надо держать их группой"): engagedCount tracks the vehicles ALREADY
+	// committed to the fight (MISSION_ATTACK with a legal target) - that is
+	// the main wave. The rest is the reserve, which must not be fed into the
+	// battle one tank at a time (see the reserve hold below).
 	int readyCount = 0;
+	int engagedCount = 0;
 	for (int i = 0; i < Units.Count(); i++) {
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
@@ -4026,8 +4043,10 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 			type == UNIT_MRJ || type == UNIT_MGG || type == UNIT_TRUCK) continue;
 		if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
 		if (LLMStrategist_IsAmphibBoarder(u)) continue;	// boarding / staged for an LST (amphib op)
+		if (u->Mission == MISSION_ATTACK && Target_Legal(u->TarCom)) engagedCount++;
 		readyCount++;
 	}
+	int reserveCount = readyCount - engagedCount;
 
 	// AIBoost 30.12 (SPEC 2026-12-29 R3): the attack side is sticky per match -
 	// latch the first side this house applied; a later directive flip is ignored
@@ -4131,7 +4150,16 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 	// masses (the 28.12 log: the hold branch walked bridgehead marchers back
 	// home on every directive tick).
 	int waveMin = (Rule.AITankWaveMin > 1) ? Rule.AITankWaveMin : 1;
-	if (readyCount < waveMin) {
+	// AIBoost 01.01 (user): the RESERVE HOLD. While the main wave is still
+	// engaged and the reserve is below the wave size, the reserve stays at
+	// the base: a lone replacement tank marching across the map dies in
+	// detail (01.01 log: "wave away 4/4 -> holding 3/4 -> fresh tank ->
+	// wave away 4/4" repeating every ~30 s - the defender shot the trickle
+	// one tank at a time). The reserve leaves ONLY as a batch: once the
+	// engaged wave is gone (engagedCount == 0) or the reserve itself has
+	// grown to a full wave (AITankWaveMin).
+	bool reserveHold = (engagedCount > 0 && reserveCount < waveMin);
+	if (readyCount < waveMin || reserveHold) {
 		int hx = 0, hy = 0;
 		TARGET holdTgt = TARGET_NONE;
 		if (StratGetHouseBaseCell(house, hx, hy)) {
@@ -4170,7 +4198,9 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 		ULONG nowMs = GetTickCount();
 		if ((long)(nowMs - lastHoldLogMs) >= 30000L) {
 			lastHoldLogMs = nowMs;
-			StratLogInfo("TankRush: house=%d holding the wave - %d/%d tanks ready", (int)house->ID, readyCount, waveMin);
+			StratLogInfo("TankRush: house=%d holding the wave - %d/%d tanks ready (%d engaged, %d reserve%s)",
+				(int)house->ID, readyCount, waveMin, engagedCount, reserveCount,
+				reserveHold ? ", reserve held - no lone feeds" : "");
 		}
 		if (across > 0) {
 			static ULONG lastAcrossLogMs = 0;
@@ -4193,6 +4223,67 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 			(smallMap ? " [small-map: base attack via window]" : ""));
 	}
 
+	// AIBoost 01.01 (user): "бот отправляет танки и они растягиваются сильно,
+	// доходят по одному и их легко по одному расстреливать, надо держать их
+	// группой".
+	//
+	// GROUP ATTACK GATE: a tank inside the waypoint ring no longer peels off
+	// to rushTgt alone. The marching wave has to assemble in the ring first
+	// (ringCount >= min(marchCount, waveMin)) and THEN every tank charges
+	// together. The lone lead tank used to die in detail while the rest of
+	// the group was still 10+ cells back - the wave stretched from the
+	// waypoint to the target and the defender shot it one tank at a time.
+	// While the gate is closed the ring tanks post up on GUARD_AREA at the
+	// waypoint (hold position, shoot back - same pattern as the base hold).
+	// Safety valve: STRAT_RING_TIMEOUT_MS after the first ring entry the gate
+	// opens anyway, so a blocked straggler can never freeze the wave under
+	// the enemy guns.
+	int ringCount = 0, marchCount = 0;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (u->Team) continue;
+		if (LLMStrategist_IsAmphibBoarder(u)) continue;
+		if (StratIsHarvGuard(house, u)) continue;
+		UnitType type = u->Class->Type;
+		if (type == UNIT_HARVESTER || type == UNIT_MCV || type == UNIT_MINELAYER ||
+			type == UNIT_MRJ || type == UNIT_MGG || type == UNIT_TRUCK) continue;
+		if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
+		if (u->Mission == MISSION_ATTACK && Target_Legal(u->TarCom)) continue;	// engaged: already fighting
+		marchCount++;
+		CELL uc = Coord_Cell(u->Center_Coord());
+		if (StratCellGridDist(Cell_X(uc), Cell_Y(uc), wx, wy) <= 10) ringCount++;
+	}
+
+	// Ring timer: starts when the first marching tank enters the ring and
+	// resets when the ring empties (a fresh wave gets a fresh assembly).
+	if (hid >= 0 && hid < (int)HOUSE_COUNT) {
+		if (ringCount > 0) {
+			if (g_RingSinceMs[hid] == 0) g_RingSinceMs[hid] = nowMs;
+		} else {
+			g_RingSinceMs[hid] = 0;
+		}
+	}
+	int gateNeed = (marchCount < waveMin) ? marchCount : waveMin;
+	bool gateOpen = (ringCount >= gateNeed) ||
+		(hid >= 0 && hid < (int)HOUSE_COUNT && g_RingSinceMs[hid] != 0 &&
+			(long)(nowMs - g_RingSinceMs[hid]) >= (long)STRAT_RING_TIMEOUT_MS);
+	if (ringCount > 0 && !gateOpen) {
+		static ULONG lastMassLogMs = 0;
+		if ((long)(nowMs - lastMassLogMs) >= 30000L) {
+			lastMassLogMs = nowMs;
+			StratLogInfo("TankRush: house=%d group massing at the waypoint - %d/%d in the ring, attack gate closed",
+				(int)house->ID, ringCount, marchCount);
+		}
+	} else if (ringCount > 0 && gateOpen) {
+		static ULONG lastGroupLogMs = 0;
+		if ((long)(nowMs - lastGroupLogMs) >= 30000L) {
+			lastGroupLogMs = nowMs;
+			StratLogInfo("TankRush: house=%d group attack - %d marching tanks, %d in the ring (gate open)",
+				(int)house->ID, marchCount, ringCount);
+		}
+	}
+
 	for (int i = 0; i < Units.Count(); i++) {
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
@@ -4203,23 +4294,31 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 		if (type == UNIT_HARVESTER || type == UNIT_MCV || type == UNIT_MINELAYER ||
 			type == UNIT_MRJ || type == UNIT_MGG || type == UNIT_TRUCK) continue;
 		if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
+		// AIBoost 01.01: an engaged tank keeps fighting - it is never dragged
+		// back to the waypoint or re-targeted mid-duel (SPEC 2026-12-29 R3).
+		if (u->Mission == MISSION_ATTACK && Target_Legal(u->TarCom)) continue;
 
 		CELL uc = Coord_Cell(u->Center_Coord());
 		int distToWaypoint = StratCellGridDist(Cell_X(uc), Cell_Y(uc), wx, wy);
 		if (distToWaypoint > 10) {
-			// AIBoost 30.12 (SPEC 2026-12-29 R3): an engaged tank keeps fighting.
-			// The waypoint MOVE used to overwrite MISSION_ATTACK whenever the
-			// waypoint moved, dragging the front rank away from the fight.
-			if (u->Mission == MISSION_ATTACK && Target_Legal(u->TarCom)) continue;
 			if (u->Mission != MISSION_MOVE || u->NavCom != waypointTgt) {
 				u->Assign_Destination(waypointTgt);
 				u->Assign_Mission(MISSION_MOVE);
 			}
-		} else if (rushTgt != TARGET_NONE) {
+		} else if (rushTgt != TARGET_NONE && gateOpen) {
+			// The group has assembled (or the safety timeout expired): the
+			// whole wave charges the target TOGETHER.
 			if (u->Mission != MISSION_ATTACK || u->TarCom != rushTgt) {
 				u->Assign_Target(rushTgt);
 				u->Assign_Mission(MISSION_ATTACK);
 			}
+		} else {
+			// In the ring, the gate is still closed (or no target yet): mass
+			// at the waypoint on GUARD_AREA - hold position, shoot back -
+			// until the whole wave is together instead of peeling off alone.
+			if (u->Mission == MISSION_GUARD_AREA && u->NavCom == waypointTgt) continue;
+			u->Assign_Destination(waypointTgt);
+			u->Assign_Mission(MISSION_GUARD_AREA);
 		}
 	}
 }
