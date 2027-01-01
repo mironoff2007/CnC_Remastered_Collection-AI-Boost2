@@ -187,6 +187,18 @@ class RulesClass {
 		// closer ore ring; harvesters crush the fences on the way.
 		int AIHarvesterGemPriority = 1;
 		int AIHarvesterGemDistanceFactor = 99;
+		// AIBoost 01.01 (user): "если руда есть прям рядом с базой, пусть
+		// собирает ее для расширения базы" + "можно один прям рядом с базой,
+		// второй чуть дальше отправлять". Harvesters of one house split into
+		// HOME (even index among the house's harvesters: vanilla nearest-ore
+		// semantics - the ore next to the base is the expansion money; gems
+		// only when the scan found no ore at all) and SCOUT (odd index: gem
+		// priority, but ONLY gem fields within AIHarvesterGemNearRadius cells
+		// - "чуть дальше"; farther crystal fields are ignored so nobody treks
+		// across the map while the base starves). AIHarvesterScoutSplit=0
+		// restores the unified pre-01.01 factor comparison for every harvester.
+		int AIHarvesterGemNearRadius = 12;
+		int AIHarvesterScoutSplit = 1;
 		// AIBoost 31.12: small-map tank-rush doctrine gate - a match whose
 		// playable area (in cells) is at most this is a "small map": the rush
 		// wave hunts enemy ore trucks that threaten our economy (see the

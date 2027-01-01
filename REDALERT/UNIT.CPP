@@ -2693,6 +2693,28 @@ static const bool* StratHarvReachability(CELL start, UnitClass const* self)
 }
 
 
+//----------------------------------------------------------------------------
+// AIBoost 01.01 (user): "можно один прям рядом с базой, второй чуть дальше
+// отправлять" - the harvesters of one house are split into HOME / SCOUT by
+// their order among the house's harvesters (sorted by ID). The first harvester
+// ever built is index 0 = HOME, so the early game always has a home miner on
+// the base's ore while the second one scouts the nearby gem fields. O(units)
+// per target acquisition - trivial next to the ring scan itself.
+//----------------------------------------------------------------------------
+static int StratHarvHouseIndex(UnitClass const* self)
+{
+	int idx = 0;
+	for (int i = 0; i < Units.Count(); ++i) {
+		UnitClass* u = Units.Ptr(i);
+		if (u != NULL && u->IsActive && u->Class->IsToHarvest &&
+			u->House == self->House && u->ID < self->ID) {
+			idx++;
+		}
+	}
+	return(idx);
+}
+
+
 /***********************************************************************************************
  * UnitClass::Goto_Tiberium -- Searches for and heads toward tiberium.                         *
  *                                                                                             *
@@ -2762,6 +2784,14 @@ bool UnitClass::Goto_Tiberium(int rad)
 				CELL bestoreR = 0;
 				int bestorevalueR = 0;
 				int bestoreringR = 0;
+				// AIBoost 01.01: gem cells INSIDE the scout near radius
+				// (AIHarvesterGemNearRadius) - see the pick logic below.
+				CELL bestgemnear = 0;
+				int bestgemnearvalue = 0;
+				int bestgemnearring = 0;
+				CELL bestgemnearR = 0;
+				int bestgemnearvalueR = 0;
+				int bestgemnearringR = 0;
 
 				for (int radius = 1; radius < rad; radius++) {
 					for (int x = -radius; x <= radius; x++) {
@@ -2804,6 +2834,26 @@ bool UnitClass::Goto_Tiberium(int rad)
 									bestgemvalueR = tiberium;
 									bestgemringR = radius;
 								}
+								/*
+								**	AIBoost 01.01: separate "gem inside the scout
+								**	near radius" pick - bestgem is the RICHEST cell,
+								**	which may sit far away while a cheaper gem is
+								**	inside the radius (a gem-only map would then
+								**	starve the scouts). First ring wins, richest
+								**	cell inside it.
+								*/
+								if (radius <= Rule.AIHarvesterGemNearRadius) {
+									if (tiberium > bestgemnearvalue) {
+										bestgemnear = cell;
+										bestgemnearvalue = tiberium;
+										bestgemnearring = radius;
+									}
+									if (reachable && tiberium > bestgemnearvalueR) {
+										bestgemnearR = cell;
+										bestgemnearvalueR = tiberium;
+										bestgemnearringR = radius;
+									}
+								}
 							} else {
 								/*
 								**	Vanilla semantics: the FIRST ring holding ore
@@ -2837,13 +2887,59 @@ bool UnitClass::Goto_Tiberium(int rad)
 				CELL pickore = (bestoreR != 0) ? bestoreR : bestore;
 				int pickorering = (bestoreR != 0) ? bestoreringR : bestorering;
 
-				if (pickgem != 0 && (pickore == 0 || pickgemring <= pickorering * factor)) {
-					Assign_Destination(::As_Target(pickgem));
-					return(false);
-				}
-				if (pickore != 0) {
-					Assign_Destination(::As_Target(pickore));
-					return(false);
+				/*
+				**	AIBoost 01.01 (user): "если руда есть прям рядом с базой, пусть
+				**	собирает ее для расширения базы, если мало места а кристаллов
+				**	рядом нет - косить ближайшую руду" + "можно один прям рядом с
+				**	базой, второй чуть дальше отправлять". The house's harvesters
+				**	split into HOME (even index: vanilla nearest-ore semantics -
+				**	the ore next to the base is the expansion money, gems only
+				**	when the scan found no ore at all) and SCOUT (odd index: gem
+				**	priority limited to AIHarvesterGemNearRadius cells, "чуть
+				**	дальше"; farther crystal fields are ignored so nobody treks
+				**	across the map while the base starves). See
+				**	StratHarvHouseIndex. AIHarvesterScoutSplit=0 restores the
+				**	unified pre-01.01 factor comparison for every harvester.
+				*/
+				bool split = (Rule.AIHarvesterScoutSplit != 0);
+				bool scout = split && ((StratHarvHouseIndex(this) & 1) == 1);
+
+				if (!split) {
+					// Unified pre-01.01 behaviour: factor=99 => a gem field
+					// anywhere in the scan outranks a closer ore ring.
+					if (pickgem != 0 && (pickore == 0 || pickgemring <= pickorering * factor)) {
+						Assign_Destination(::As_Target(pickgem));
+						return(false);
+					}
+					if (pickore != 0) {
+						Assign_Destination(::As_Target(pickore));
+						return(false);
+					}
+				} else if (scout) {
+					// SCOUT: the best gem INSIDE the near radius outranks ore;
+					// pickgem (the richest cell overall) is not used here - it
+					// may sit beyond the radius while a gem is inside it.
+					CELL scoutgem = (bestgemnearR != 0) ? bestgemnearR : bestgemnear;
+					int scoutgemring = (bestgemnearR != 0) ? bestgemnearringR : bestgemnearring;
+					if (scoutgem != 0 && (pickore == 0 || scoutgemring <= pickorering * factor)) {
+						Assign_Destination(::As_Target(scoutgem));
+						return(false);
+					}
+					if (pickore != 0) {
+						Assign_Destination(::As_Target(pickore));
+						return(false);
+					}
+				} else {
+					// HOME: ore (nearest ring = the ore next to the base) wins;
+					// gems are only the fallback on ore-less maps.
+					if (pickore != 0) {
+						Assign_Destination(::As_Target(pickore));
+						return(false);
+					}
+					if (pickgem != 0) {
+						Assign_Destination(::As_Target(pickgem));
+						return(false);
+					}
 				}
 			} else {
 

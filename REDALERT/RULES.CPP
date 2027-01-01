@@ -439,6 +439,8 @@ bool RulesClass::ProcessStrategySettings(CCINIClass & ini)
 	if (!ini.Is_Present(STRATEGY)) {
 		AIHarvesterGemPriority = 1;
 		AIHarvesterGemDistanceFactor = 99;
+		AIHarvesterGemNearRadius = 12;
+		AIHarvesterScoutSplit = 1;
 		AISmallMapMaxCells = 9216;
 		AITruckHuntContestRadius = 6;
 		AITruckHuntBaseRadius = 10;
@@ -471,6 +473,10 @@ bool RulesClass::ProcessStrategySettings(CCINIClass & ini)
 	// --- strategy knobs (moved from AIBOOST.INI [AIBoost], AIBOOST 31.12) ---
 	AIHarvesterGemPriority = ini.Get_Int(STRATEGY, "AIHarvesterGemPriority", 1);
 	AIHarvesterGemDistanceFactor = ini.Get_Int(STRATEGY, "AIHarvesterGemDistanceFactor", 99);
+	// AIBoost 01.01 (user): "один прям рядом с базой, второй чуть дальше" -
+	// HOME/SCOUT harvester cohorts; gem-priority radius of the scouts.
+	AIHarvesterGemNearRadius = ini.Get_Int(STRATEGY, "AIHarvesterGemNearRadius", 12);
+	AIHarvesterScoutSplit = ini.Get_Int(STRATEGY, "AIHarvesterScoutSplit", 1);
 	AISmallMapMaxCells = ini.Get_Int(STRATEGY, "AISmallMapMaxCells", 9216);
 	// AIBoost 31.12 (user): truck-hunt threat gate - radii in cells for
 	// "the truck occupies the resources the bot mines / is close to its base".
