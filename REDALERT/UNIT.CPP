@@ -99,6 +99,7 @@
 
 #include	"function.h"
 #include "COORDA.h"
+#include "LLMStrategist.h"	// AIBoost FIX-01.01: LLMStrategist_BreachFarmGem (wall-breach farm routing)
 #include <new>	// AIBoost FIX-31.12(4): std::nothrow for StratHarvReachability buffers
 //#include "CFEDEBUG.H"
 
@@ -2771,6 +2772,33 @@ bool UnitClass::Goto_Tiberium(int rad)
 				**	of that vault all match. See StratHarvReachability.
 				*/
 				const bool* reach = StratHarvReachability(center, this);
+
+				/*
+				**	AIBoost 01.01 (user test): breached-vault routing.
+				**	StratWallBreach registered this harvester as the farmer of
+				**	a gem vault its rocket soldiers breached open ("пробивает,
+				**	а трак туда не запускает"): the HOME/SCOUT split below would
+				**	keep it on base ore (HOME) or ignore a gem beyond
+				**	AIHarvesterGemNearRadius (SCOUT), so the breached pocket sat
+				**	untouched. The registration outranks the split - the track
+				**	farms the pocket until it dries up (overlay gone / unreachable
+				**	-> falls through to the normal picks).
+				*/
+				long breachGem = (House ? LLMStrategist_BreachFarmGem((int)House->ID, (int)ID) : 0);
+				if (breachGem != 0) {
+					CELL bc = (CELL)breachGem;
+					bool inb = (Cell_X(bc) >= Map.MapCellX &&
+						Cell_X(bc) < Map.MapCellX + Map.MapCellWidth &&
+						Cell_Y(bc) >= Map.MapCellY &&
+						Cell_Y(bc) < Map.MapCellY + Map.MapCellHeight);
+					OverlayType bov = inb ? Map[bc].Overlay : OVERLAY_NONE;
+					if (inb && bov >= OVERLAY_GEMS1 && bov <= OVERLAY_GEMS4 &&
+						reach != NULL &&
+						reach[Cell_Y(bc) * MAP_CELL_W + Cell_X(bc)]) {
+						Assign_Destination(::As_Target(bc));
+						return(false);
+					}
+				}
 
 				CELL bestgem = 0;
 				int bestgemvalue = 0;

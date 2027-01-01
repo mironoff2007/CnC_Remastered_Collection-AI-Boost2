@@ -2928,6 +2928,17 @@ static void StratEnsureWorker(void)
 // Lifecycle / hot-path queries
 //============================================================================
 
+// AIBoost 01.01 (user test): wall-breach state, per house, per match.
+//   s_BreachGem: gem vault currently being breached open (walls standing on
+//     the planned gate); cleared the moment the gem becomes reachable.
+//   s_FarmGem / s_FarmHarv: the OPENED vault and the harvester registered to
+//     farm it - consumed by Goto_Tiberium via LLMStrategist_BreachFarmGem so
+//     the HOME/SCOUT split cannot strand the breached pocket ("пробивает, а
+//     трак туда не запускает"). Reset on every new match.
+static CELL s_BreachGem[HOUSE_COUNT] = {};
+static CELL s_FarmGem[HOUSE_COUNT] = {};
+static int  s_FarmHarv[HOUSE_COUNT] = {};
+
 void LLMStrategist_NewMatch(void)
 {
 	InterlockedIncrement(&g_CurrentMatchId);
@@ -2981,6 +2992,10 @@ void LLMStrategist_NewMatch(void)
 		InterlockedExchange(&g_DropAdvice[i], -1);
 		InterlockedExchange(&g_DropAdviceMatch[i], 0);
 		g_DropAdviceTick[i] = 0;
+		// AIBoost 01.01 (user test): wall-breach / farm routing is per match.
+		s_BreachGem[i] = 0;
+		s_FarmGem[i] = 0;
+		s_FarmHarv[i] = 0;
 	}
 	{
 		std::lock_guard<std::mutex> lock(g_MailboxMutex);
@@ -3849,6 +3864,57 @@ static bool StratBreachBFS(CELL start, CELL gem, bool wallsPass, bool harvIsCrus
 	return false;
 }
 
+//----------------------------------------------------------------------------
+// AIBoost 01.01 (user test): register the harvester that farms a gem vault
+// StratWallBreach breached open. Goto_Tiberium splits the house's harvesters
+// HOME (even ID index: base ore) / SCOUT (odd: gems within a near radius), so
+// on its own NO harvester ever enters a FAR breached pocket - user 01.01:
+// "пробивает, а трак туда не запускает". The registered farmer outranks the
+// split (see LLMStrategist_BreachFarmGem, consumed in UNIT.CPP Goto_Tiberium).
+// The SCOUT is preferred ("один прямо рядом с базой, второй чуть дальше"); a
+// solo house sends its only track instead of leaving the vault unused.
+//----------------------------------------------------------------------------
+static void StratRegisterBreachFarm(HouseClass* house, CELL gem)
+{
+	int id = house->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return;
+
+	UnitClass* farmer = NULL;
+	UnitClass* fallback = NULL;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (!u->Class->IsToHarvest) continue;
+		if (fallback == NULL) fallback = u;
+		// Same ID-ordered index as StratHarvHouseIndex (UNIT.CPP): odd = SCOUT.
+		int idx = 0;
+		for (int j = 0; j < Units.Count(); j++) {
+			UnitClass* x = Units.Ptr(j);
+			if (x != NULL && x->IsActive && x->Class->IsToHarvest &&
+				x->House == u->House && x->ID < u->ID) {
+				idx++;
+			}
+		}
+		if ((idx & 1) == 1) { farmer = u; break; }
+	}
+	if (farmer == NULL) farmer = fallback;
+	if (farmer == NULL) return;
+
+	if (s_FarmGem[id] != gem || s_FarmHarv[id] != farmer->ID) {
+		s_FarmGem[id] = gem;
+		s_FarmHarv[id] = farmer->ID;
+		StratLogInfo("WallBreach: house=%d gem vault at (%d,%d) OPEN - harvester ID%d routed in",
+			(int)id, Cell_X(gem), Cell_Y(gem), (int)farmer->ID);
+	}
+}
+
+long LLMStrategist_BreachFarmGem(int houseID, int harvID)
+{
+	if (houseID < 0 || houseID >= (int)HOUSE_COUNT) return 0;
+	if (s_FarmGem[houseID] == 0 || s_FarmHarv[houseID] != harvID) return 0;
+	return (long)s_FarmGem[houseID];
+}
+
 static void StratWallBreach(HouseClass* house)
 {
 	if (house == NULL) return;
@@ -3899,7 +3965,23 @@ static void StratWallBreach(HouseClass* house)
 
 	static CELL parent[MAP_CELL_W * MAP_CELL_H];
 	// Already reachable for the harvester? Then no breach is needed.
-	if (StratBreachBFS(start, gem, false, harvIsCrusher, house, NULL)) return;
+	if (StratBreachBFS(start, gem, false, harvIsCrusher, house, NULL)) {
+		// AIBoost 01.01 (user test): if this is the vault we breached open,
+		// register the farm route so Goto_Tiberium actually sends the track in
+		// (user: "пробивает, а трак туда не запускает" - the HOME/SCOUT split
+		// alone keeps every harvester on base ore / near gems only, so the
+		// breached pocket would sit untouched). Also keep an existing route
+		// fresh: if the registered farmer died, StratRegisterBreachFarm picks
+		// a new one. A normally reachable gem (never breached) is left alone -
+		// the 12-cell scout radius stands.
+		if (s_BreachGem[id] == gem) {
+			s_BreachGem[id] = 0;
+			StratRegisterBreachFarm(house, gem);
+		} else if (s_FarmGem[id] == gem) {
+			StratRegisterBreachFarm(house, gem);
+		}
+		return;
+	}
 	// Reachable once the walls come down? Then there is a gate to breach.
 	if (!StratBreachBFS(start, gem, true, harvIsCrusher, house, parent)) {
 		// Sealed by rock / water terrain - indestructible, log once per minute.
@@ -3928,6 +4010,12 @@ static void StratWallBreach(HouseClass* house)
 		cur = parent[Cell_Y(cur) * MAP_CELL_W + Cell_X(cur)];
 	}
 	if (gateN == 0) return;  // path avoided walls entirely - should not happen
+
+	// AIBoost 01.01 (user test): remember the vault being breached - the farm
+	// route registers the moment the last wall section falls (reachable branch
+	// above), even though per-cell reachability already opens through a 1-cell
+	// gap mid-breach (a 2x2 harvester needs the full 2-wide doorway).
+	s_BreachGem[id] = gem;
 
 	// Expand to a 2-wide doorway for the 2x2 harvester: add wall neighbours.
 	CELL gate2[12];
@@ -3977,6 +4065,13 @@ static void StratWallBreach(HouseClass* house)
 			if (u->Class->PrimaryWeapon == NULL || u->Class->PrimaryWeapon->WarheadPtr == NULL) continue;
 			WarheadTypeClass const* wh = u->Class->PrimaryWeapon->WarheadPtr;
 			if (!wh->IsWallDestroyer && !(anyWood && wh->IsWoodDestroyer)) continue;
+			// AIBoost 01.01: dedupe - the second pass over the same list used
+			// to pick the SAME unit again when the house had only one
+			// wall-destroyer (the mission is assigned after the scan), so both
+			// "sections" went to one rocketeer and the neighbour stayed up.
+			bool dup = false;
+			for (int j = 0; j < assignedN; j++) if (assigned[j] == u) { dup = true; break; }
+			if (dup) continue;
 			assigned[assignedN++] = u;
 		}
 		for (int i = 0; i < Infantry.Count() && assignedN < 2; i++) {
@@ -3987,18 +4082,43 @@ static void StratWallBreach(HouseClass* house)
 			if (inf->Class->PrimaryWeapon == NULL || inf->Class->PrimaryWeapon->WarheadPtr == NULL) continue;
 			WarheadTypeClass const* wh = inf->Class->PrimaryWeapon->WarheadPtr;
 			if (!wh->IsWallDestroyer && !(anyWood && wh->IsWoodDestroyer)) continue;
+			bool dup2 = false;
+			for (int j = 0; j < assignedN; j++) if ((TechnoClass*)assigned[j] == (TechnoClass*)inf) { dup2 = true; break; }
+			if (dup2) continue;
 			assigned[assignedN++] = inf;
 		}
 	}
 
 	// Order the breachers at the wall sections (same order the drive code
 	// issues itself when blocked by a wall: MISSION_ATTACK on the cell).
-	for (int i = 0; i < assignedN && i < 2; i++) {
+	for (int i = 0; i < assignedN && i < 2 && i < gate2N; i++) {
 		TARGET tt = ::As_Target(gate2[i]);
 		if (assigned[i]->Mission != MISSION_ATTACK || assigned[i]->TarCom != tt) {
 			assigned[i]->Assign_Target(tt);
 			assigned[i]->Assign_Mission(MISSION_ATTACK);
 		}
+	}
+
+	// Diagnostics: do wall-destroyers exist at all? The old "NO wall-destroyer
+	// unit available!" log also fired when the rocket soldiers were merely busy
+	// on another MISSION_ATTACK (they get skipped by the picker).
+	int whTotal = 0;
+	for (int i = 0; i < Units.Count(); i++) {
+		UnitClass* u = Units.Ptr(i);
+		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
+		if (u->Class->Type == UNIT_HARVESTER) continue;
+		if (u->Class->PrimaryWeapon == NULL || u->Class->PrimaryWeapon->WarheadPtr == NULL) continue;
+		WarheadTypeClass const* wh = u->Class->PrimaryWeapon->WarheadPtr;
+		if (!wh->IsWallDestroyer && !(anyWood && wh->IsWoodDestroyer)) continue;
+		whTotal++;
+	}
+	for (int i = 0; i < Infantry.Count(); i++) {
+		InfantryClass* inf = Infantry.Ptr(i);
+		if (!StratObjectAlive(inf) || StratHouseOf(inf) != house) continue;
+		if (inf->Class->PrimaryWeapon == NULL || inf->Class->PrimaryWeapon->WarheadPtr == NULL) continue;
+		WarheadTypeClass const* wh = inf->Class->PrimaryWeapon->WarheadPtr;
+		if (!wh->IsWallDestroyer && !(anyWood && wh->IsWoodDestroyer)) continue;
+		whTotal++;
 	}
 
 	static ULONG s_LastBreachLog[HOUSE_COUNT] = {};
@@ -4008,7 +4128,9 @@ static void StratWallBreach(HouseClass* house)
 		StratLogInfo("WallBreach: house=%d harvester gem at (%d,%d) walled off - %d breacher(s) attacking wall section(s) at (%d,%d)%s",
 			(int)id, Cell_X(gem), Cell_Y(gem), assignedN,
 			Cell_X(gate2[0]), Cell_Y(gate2[0]),
-			assignedN < 2 ? " (NO wall-destroyer unit available!)" : "");
+			assignedN < 2 ? (whTotal > 0 ?
+				" (wall-destroyers exist but busy or dead)" :
+				" (NO wall-destroyer unit available!)") : "");
 	}
 }
 

@@ -313,4 +313,17 @@ bool LLMStrategist_FindBaseCell(HouseClass* h, int& wx, int& wy);
 // (early match) - callers must handle that.
 HouseClass* LLMStrategist_FindMainEnemy(HouseClass* h);
 
+//----------------------------------------------------------------------------
+// AIBoost 01.01 (user test): wall-breach farm routing. StratWallBreach
+// (LLMStrategist.cpp) breaches the wall gate sealing a gem vault and
+// registers ONE harvester of the house as its farmer. Goto_Tiberium (UNIT.CPP)
+// consults this so the HOME/SCOUT harvester split - which on its own keeps
+// every track on base ore / gems within AIHarvesterGemNearRadius - does not
+// leave the breached vault untouched (user: "пробивает, а трак туда не
+// запускает"). Returns the registered gem cell (as long; 0 = none) for the
+// given harvester of the given house, else 0. int/long keep this header free
+// of game headers.
+//----------------------------------------------------------------------------
+long LLMStrategist_BreachFarmGem(int houseID, int harvID);
+
 #endif // LLMSTRATEGIST_H
