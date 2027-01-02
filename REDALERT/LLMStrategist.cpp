@@ -2951,17 +2951,23 @@ static int  s_FarmHarv[HOUSE_COUNT] = {};
 // same tank cannot flap; slot validation follows the g_HarvGuard pattern
 // (StratObjectAlive + ID + house). Reset on every new match.
 static const int  STRAT_MICRO_SLOTS        = 8;
-static const long STRAT_MICRO_PAUSE_FRAMES = 2;	// "1-2 ticks" pause (phase A -> B)
+// AIBoost 02.01 (user: "не заметил ... чтобы они куда-то переключались" - make
+// the jitter visible): the pause grew from the original 1-2 ticks to 12 (~0.8 s
+// at TICKS_PER_SECOND=15) and the step to 2 cells toward the enemy (fallback 1
+// cell) - the tank now visibly halts, repositions and re-attacks. Trade-off
+// accepted: the first shot is delayed by the pause length.
+static const long STRAT_MICRO_PAUSE_FRAMES = 12;	// visible pause (phase A -> B)
 static const long STRAT_MICRO_COOLDOWN     = 36;	// per-unit cooldown (30-45 range)
 
 struct StratUnitMicro {
 	UnitClass* unit;			// live pointer; validated via StratObjectAlive + ID + house
 	int         unitId;			// owner unit ID (pointer-reuse guard)
 	TARGET      target;			// saved enemy target (object target, never a cell)
+	int         targetId;		// saved target's ID (log-only; survives a mid-pause death)
 	int         phase;			// 0 = idle (or cooling down), 1 = paused, waiting to re-attack
 	long        pauseFrame;		// frame at which phase B re-issues the attack order
 	long        coolFrame;		// no new micro for this unit before this frame
-	StratUnitMicro() : unit(NULL), unitId(0), target(TARGET_NONE), phase(0), pauseFrame(0), coolFrame(0) {}
+	StratUnitMicro() : unit(NULL), unitId(0), target(TARGET_NONE), targetId(0), phase(0), pauseFrame(0), coolFrame(0) {}
 };
 static StratUnitMicro g_UnitMicro[HOUSE_COUNT][STRAT_MICRO_SLOTS];
 
@@ -3797,9 +3803,12 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 //    non-anti-ground weapons (TECHNO.CPP:3286).
 //  * The player's fix is a jitter: move-stop for 1-2 ticks, then re-target.
 //    We do the same for the bot's tanks (Heavy/Mammoth/Medium):
-//      Phase A (tick T):   Assign_Target(TARGET_NONE) + Assign_Destination(1
-//                          cell toward the enemy) + Assign_Mission(MISSION_MOVE)
-//      Phase B (tick T+2): Assign_Target(saved enemy) + Assign_Mission(MISSION_ATTACK)
+//      Phase A (tick T):    Assign_Target(TARGET_NONE) + Assign_Destination(1-2
+//                           cells toward the enemy) + Assign_Mission(MISSION_MOVE)
+//      Phase B (tick T+12): Assign_Target(saved enemy) + Assign_Mission(MISSION_ATTACK)
+//    (AIBoost 02.01: the pause grew from the original 1-2 ticks to 12 and the
+//    step to 2 cells so the jitter is visible in game - the user did not notice
+//    the 2-tick / 1-cell version at all.)
 //    MISSION_MOVE is picked up by Commence() on the next tick (the tank is
 //    stationary - UNIT.CPP:443) and steps toward the neighbour cell; the
 //    re-issued ATTACK restarts the Mission_Attack state machine (Commence
@@ -3814,10 +3823,17 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 //    outside the Rule.AIUseLLM gate.
 //----------------------------------------------------------------------------
 
-// Pick the neighbour cell to step to: the 8 surrounding cells, preferring the
-// one pointing at the enemy (diagonal > side > back). Same clearance idiom as
-// FootClass::Approach_Target (FOOT.CPP:988). Returns 0 when no legal step
-// exists (the tank is then left alone).
+// Cell clearance, same idiom as FootClass::Approach_Target (FOOT.CPP:988).
+static bool StratMicroCellClear(UnitClass* u, CELL c)
+{
+	return Map.In_Radar(c) && Map[c].Is_Clear_To_Move(u->Techno_Type_Class()->Speed, false, false,
+		Map[u->Coord].Zones[u->Techno_Type_Class()->MZone], u->Techno_Type_Class()->MZone);
+}
+
+// Pick the cell to step to (AIBoost 02.01: 2 cells toward the enemy when both
+// the intermediate and the final cell are clear - a visibly visible
+// reposition; otherwise the best of the 8 neighbours, the diagonal toward the
+// enemy winning). Returns 0 when no legal step exists (the tank is left alone).
 static CELL StratMicroNearCell(UnitClass* u)
 {
 	CELL own = Coord_Cell(u->Center_Coord());
@@ -3833,9 +3849,26 @@ static CELL StratMicroNearCell(UnitClass* u)
 	int dx = Cell_X(tcell) - cx; if (dx > 0) dx = 1; else if (dx < 0) dx = -1;
 	int dy = Cell_Y(tcell) - cy; if (dy > 0) dy = 1; else if (dy < 0) dy = -1;
 
-	// Ring of the 8 neighbours; the score is the projection onto the enemy
-	// direction, so the diagonal toward the enemy wins, then the sides, then
-	// the back cells.
+	// Preferred: a 2-cell step along the enemy direction (needs both cells).
+	if (dx != 0 || dy != 0) {
+		int mx = cx + dx,	   my = cy + dy;
+		int fx = cx + 2 * dx,  fy = cy + 2 * dy;
+		if (mx >= ox0 && mx < ox0 + mapW && my >= oy0 && my < oy0 + mapH &&
+			fx >= ox0 && fx < ox0 + mapW && fy >= oy0 && fy < oy0 + mapH) {
+			CELL mc = XY_Cell(mx, my);
+			CELL fc = XY_Cell(fx, fy);
+			// Assign_Destination early-returns on the current NavCom (DRIVE.CPP:590) -
+			// stepping there would be a no-op, so skip it.
+			if (StratMicroCellClear(u, mc) && StratMicroCellClear(u, fc) &&
+				!(Target_Legal(u->NavCom) && u->NavCom == ::As_Target(fc))) {
+				return fc;
+			}
+		}
+	}
+
+	// Fallback: ring of the 8 neighbours; the score is the projection onto the
+	// enemy direction, so the diagonal toward the enemy wins, then the sides,
+	// then the back cells.
 	static const int NX[8] = { 1,  1,  0, -1, -1,  0,  1, -1 };
 	static const int NY[8] = { 0,  1,  1,  1,  0, -1, -1, -1 };
 	CELL best = 0;
@@ -3845,11 +3878,7 @@ static CELL StratMicroNearCell(UnitClass* u)
 		int ny = cy + NY[k];
 		if (nx < ox0 || nx >= ox0 + mapW || ny < oy0 || ny >= oy0 + mapH) continue;
 		CELL c = XY_Cell(nx, ny);
-		if (!Map.In_Radar(c)) continue;
-		if (!Map[c].Is_Clear_To_Move(u->Techno_Type_Class()->Speed, false, false,
-			Map[u->Coord].Zones[u->Techno_Type_Class()->MZone], u->Techno_Type_Class()->MZone)) continue;
-		// Assign_Destination early-returns on the current NavCom (DRIVE.CPP:590) -
-		// stepping there would be a no-op, so skip it.
+		if (!StratMicroCellClear(u, c)) continue;
 		if (Target_Legal(u->NavCom) && u->NavCom == ::As_Target(c)) continue;
 		int score = NX[k] * dx + NY[k] * dy;
 		if (score > bestScore) {
@@ -3885,6 +3914,9 @@ void LLMStrategist_UnitMicroTick(HouseClass* house)
 			u->Assign_Target(m.target);
 			u->Assign_Mission(MISSION_ATTACK);
 			resumed++;
+			// AIBoost 02.01: per-unit resume line (pairs with the issue line).
+			StratLogInfo("UnitMicro: house=%d tank ID=%d resumed attack target ID=%d",
+				(int)id, (int)u->ID, m.targetId);
 		}
 		// Target died during the pause: leave the tank on its 1-cell MOVE -
 		// the vanilla AI re-targets it. Keep the slot for the cooldown (anti-flap).
@@ -3936,16 +3968,26 @@ void LLMStrategist_UnitMicroTick(HouseClass* house)
 		if (stepCell == 0) continue;	// no legal step - leave the tank alone
 
 		TARGET saved = u->TarCom;
+		ObjectClass* savedObj = ::As_Object(saved);		// log-only: target ID
+		int savedId = (savedObj != NULL) ? savedObj->ID : 0;
 		u->Assign_Target(TARGET_NONE);					// stop Firing_AI / turret tracking
-		u->Assign_Destination(::As_Target(stepCell));	// 1-cell step toward the enemy
+		u->Assign_Destination(::As_Target(stepCell));	// 1-2-cell step toward the enemy
 		u->Assign_Mission(MISSION_MOVE);					// queued; Commence() picks it up next tick
 		m->unit = u;
 		m->unitId = u->ID;
 		m->target = saved;
+		m->targetId = savedId;
 		m->phase = 1;
 		m->pauseFrame = frame + STRAT_MICRO_PAUSE_FRAMES;
 		m->coolFrame = 0;
 		issued++;
+		// AIBoost 02.01 (user: per-unit visibility): one line per micro so the
+		// jitter can be followed in aiboost-action.log without touching gameplay.
+		StratLogInfo("UnitMicro: house=%d %s tank ID=%d fire=%s -> step (%d,%d) target ID=%d resume in %ld ticks",
+			(int)id,
+			(type == UNIT_HTANK) ? "Mammoth" : ((type == UNIT_MTANK) ? "Heavy" : "Medium"),
+			(int)u->ID, (fe == FIRE_FACING) ? "FACING" : "ROTATING",
+			Cell_X(stepCell), Cell_Y(stepCell), savedId, (long)STRAT_MICRO_PAUSE_FRAMES);
 	}
 
 	// Throttled log (30 s per house), same pattern as the harv-guard skip log.

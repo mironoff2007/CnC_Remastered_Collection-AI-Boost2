@@ -1150,10 +1150,11 @@ void HouseClass::AI(void)
 		LLMStrategist_UpdateDropAdvice(this);
 		// SPEC 2027-01-01 (unit micro): tank fire micro-maneuver "click the ground,
 		// shoot" - a stationary bot tank that cannot fire yet (turret rotating /
-		// facing off) gets a 2-tick move-stop jitter, then the enemy is re-targeted
-		// with MISSION_ATTACK. Deliberately OUTSIDE the Rule.AIUseLLM gate below:
-		// the jitter must work even with the LLM disabled. Slot-capped and
-		// cooldown-throttled internally (see LLMStrategist_UnitMicroTick).
+		// facing off) gets a 12-tick move-stop jitter (1-2-cell step toward the
+		// enemy), then the enemy is re-targeted with MISSION_ATTACK. Deliberately
+		// OUTSIDE the Rule.AIUseLLM gate below: the jitter must work even with the
+		// LLM disabled. Slot-capped and cooldown-throttled internally (see
+		// LLMStrategist_UnitMicroTick).
 		LLMStrategist_UnitMicroTick(this);
 	}
 	if (!IsHuman && Rule.AIUseLLM) {
