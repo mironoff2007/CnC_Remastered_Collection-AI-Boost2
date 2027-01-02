@@ -9640,7 +9640,14 @@ int HouseClass::AI_Unit(void)
 	if (!IsHuman && (int)CurUnits > AIMaxTanksNr) {
 		bool econNeeded = ((int)BQuantity[STRUCT_REFINERY] < AI_Economy_RefineryFloor());
 		bool baseNeeded = (BQuantity[STRUCT_CONST] == 0 && UQuantity[UNIT_MCV] > 0);
-		if (!econNeeded && !baseNeeded) {
+		// AIBOOST 02.02 (user fix 6): a space-starved base may keep producing
+		// harvesters even above the tank cap ("если нет земли пусть руду собирает
+		// и ставит туда. на этой карте конкретно так можно") - the trucks are the
+		// land-clearing workforce of the cramped-base episode.
+		AIBaseExpansionState const & capbst = BaseExpState((int)ID);
+		bool cramped = (!capbst.GiveUp && (capbst.Active || capbst.Starved || capbst.Failed
+			|| capbst.MCVDeployMode || capbst.BuildMCV || capbst.MCVPending));
+		if (!econNeeded && !baseNeeded && !cramped) {
 			return(TICKS_PER_SECOND);
 		}
 	}
@@ -9716,6 +9723,25 @@ int HouseClass::AI_Unit(void)
 	// 		}
 	// 	}
 	// }
+
+	// AIBOOST 02.02 (user fix 6): "если нет земли пусть руду собирает и ставит туда.
+	// на этой карте конкретно так можно" - while the base is space-starved the war
+	// factory MAY queue harvesters (the 26.12 "only tanks" rule is relaxed for the
+	// cramped-base episode): the trucks mine the ore overlay under/around the base,
+	// the depleted cells become buildable land and the normal build path places the
+	// ordered building on them ("и ставит туда"). Capped at quota+2 so the tank line
+	// still gets most of the queue once land appears.
+	if (!IsHuman && BQuantity[STRUCT_REFINERY] > 0 && Has_Live_Producer(RTTI_UNITTYPE)) {
+		AIBaseExpansionState const & bst = BaseExpState((int)ID);
+		bool cramped = (!bst.GiveUp && (bst.Active || bst.Starved || bst.Failed
+			|| bst.MCVDeployMode || bst.BuildMCV || bst.MCVPending));
+		if (cramped
+			&& (int)UQuantity[UNIT_HARVESTER] < AI_Economy_HarvesterQuota() + 2
+			&& UnitTypeClass::As_Reference(UNIT_HARVESTER).Level <= (unsigned)Control.TechLevel) {
+			BuildUnit = UNIT_HARVESTER;
+			return(TICKS_PER_SECOND);
+		}
+	}
 
 	//Make MCV by Bast75, if no conyard directly, otherwise 33% change of expanding
 	if (!IsHuman) {

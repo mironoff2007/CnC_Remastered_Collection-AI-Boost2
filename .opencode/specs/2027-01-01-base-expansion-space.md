@@ -263,3 +263,30 @@ Fix (one method + module statics, HouseClass layout frozen):
 
 Build Release|Win32 0 errors; DLL deployed, SHA256 EC4901E8... verified on both
 copies.
+
+---
+
+## 10. FIX-6 (02.02): no land -> harvest the ore and build on the cleared cells
+
+User: "если нет земли пусть руду собирает и ставит туда. на этой карте конкретно так
+можно". Log 16:22-16:27: houses starved with "harvesters still clearing land" but
+zero harvester production all match (only 3TNK in the war factory queue) - the 26.12
+"war factory queues tanks only" rule leaves the cramped-base episode with a fixed,
+non-replenishing truck force, so land clears too slowly and buildings never land on
+it.
+
+Fix (relax the 26.12 rule ONLY for the cramped-base episode, module-state based):
+
+1. **Harvester queue while starved.** In AI_Unit, while the base-expansion episode is
+   live (`Active || Starved || Failed || MCVDeployMode || BuildMCV || MCVPending`,
+   not GiveUp) and a refinery exists, the war factory may queue UNIT_HARVESTER up to
+   `AI_Economy_HarvesterQuota() + 2` (quota = refinery count, min 1). The trucks mine
+   the ore overlay under/around the base; depleted cells become buildable and the
+   normal build path places the ordered building on them. Once land appears and the
+   episode ends, the tank doctrine regains the queue.
+2. **Tank-cap exemption.** The `CurUnits > AIMaxTanksNr` freeze in AI_Unit now also
+   skips while the episode is cramped, so the harvester queue is not cut off by the
+   tank cap.
+
+Build Release|Win32 0 errors; DLL deployed, SHA256 E8ADA9A0... verified on both
+copies.
