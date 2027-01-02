@@ -545,9 +545,24 @@ static void StratLogInfo(const char* fmt, ...)
 //    the UnitMicro log showed old target IDs that do NOT chain - our "new"
 //    target is already gone by the next tick - so an external writer
 //    re-assigns it; every write now lands here with old -> new + timestamp.
-// Only the three round-5 tank types are traced; ID=0 means TARGET_NONE
-// (target cleared / died). Pure diagnostics - no behaviour is changed.
+// Only the three round-5 tank types are traced. Round 7 upgrade (02.01): the
+// 17:24-17:33 match log showed thousands of ambiguous "ID=0 -> ID=0" lines -
+// As_Object resolves TARGET_NONE, cells and dead objects all to NULL. Each
+// side is now decoded with its kind: N = TARGET_NONE, C = cell (fire-at-ground),
+// O = object (the ID is resolved even when the object is already dead - a
+// target can die AFTER it was assigned), ? = anything else (raw value). Pure
+// diagnostics - no behaviour is changed.
 //----------------------------------------------------------------------------
+// Decode one TARGET for the trace log (kind char + number).
+static void StratTraceTar(TARGET t, char* kind, long* num)
+{
+	if (t == TARGET_NONE) { *kind = 'N'; *num = 0; return; }
+	if (Is_Target_Cell(t)) { *kind = 'C'; *num = (long)::As_Cell(t); return; }
+	ObjectClass* o = ::As_Object(t, false);	// check_active=false: dead objects still resolve
+	if (o != NULL) { *kind = 'O'; *num = o->ID; return; }
+	*kind = '?'; *num = (long)t;
+}
+
 void LLMStrategist_TraceTankTarget(TechnoClass* obj, long oldTarget, long newTarget)
 {
 	if (obj == NULL) return;
@@ -558,15 +573,16 @@ void LLMStrategist_TraceTankTarget(TechnoClass* obj, long oldTarget, long newTar
 	UnitType t = u->Class->Type;
 	if (t != UNIT_HTANK && t != UNIT_MTANK && t != UNIT_MTANK2) return;
 
-	ObjectClass* oldObj = ::As_Object((TARGET)oldTarget);
-	ObjectClass* newObj = ::As_Object((TARGET)newTarget);
-	StratLogInfo("TankTarCom: house=%d human=%d %s tank ID=%d TarCom ID=%d -> ID=%d",
+	char ok = '?', nk = '?';
+	long on = 0, nn = 0;
+	StratTraceTar((TARGET)oldTarget, &ok, &on);
+	StratTraceTar((TARGET)newTarget, &nk, &nn);
+	StratLogInfo("TankTarCom: house=%d human=%d %s tank ID=%d TarCom %c%ld -> %c%ld",
 		(int)h->ID,
 		h->IsHuman ? 1 : 0,
 		(t == UNIT_HTANK) ? "Mammoth" : ((t == UNIT_MTANK) ? "Heavy" : "Medium"),
 		(int)u->ID,
-		(oldObj != NULL) ? oldObj->ID : 0,
-		(newObj != NULL) ? newObj->ID : 0);
+		ok, on, nk, nn);
 }
 
 // AIBoost 28.12 (user): transport boarding / unloading lifecycle lines go to
@@ -3199,8 +3215,25 @@ static int  s_FarmHarv[HOUSE_COUNT] = {};
 // Movement / mission / NavCom are never touched: only the targeting computer
 // rotates. Slots hold per-unit bookkeeping only; validation follows the
 // g_HarvGuard pattern (alive + ID + house). Reset on every new match.
+//
+// Round 7 (02.01, user: "я до смерти еще кликаю с одной цели на другую ...
+// после каждого выстрела клик на другую цель или землю"): the 17:24-17:33
+// match log gave the human baseline (house 12: group clicks - all ~11 tanks
+// acquire the SAME enemy within ms, volley, target dies, next click; ~1.5-3 s
+// cycles, 402 acquires paired with 402 clears) and the two bot failure modes:
+// (a) our 30-tick rotation is diluted by ~2500 external TarCom writes per
+// match, (b) tanks whose TarCom died / was cleared / is a fire-at-ground CELL
+// were skipped entirely by the round-5 legality check - the "shoots one spot
+// without turret rotation" end-game state. Now the switch is SHOT-DRIVEN:
+// LLMStrategist_OnTankFired (hooked from UnitClass::Firing_AI after Fire_At)
+// stamps the shot frame and the next due tick re-targets after only
+// STRAT_VOLLEY_MIN_FRAMES; tanks that did not shoot keep the round-5 periodic
+// cadence; tanks with a dead/cell TarCom RE-ACQUIRE a live enemy (paced by
+// STRAT_REACQ_FRAMES) instead of freezing.
 static const int  STRAT_MICRO_SLOTS          = 16;	// per-house tank cap (a wave can exceed 8)
-static const long STRAT_RETARGET_FRAMES      = 30;	// retarget cadence per tank (~2 s)
+static const long STRAT_RETARGET_FRAMES      = 30;	// periodic retarget cadence (~0.5 s @ 60 fps)
+static const long STRAT_VOLLEY_MIN_FRAMES    = 20;	// min gap after a shot -> volley switch (~0.33 s)
+static const long STRAT_REACQ_FRAMES         = 10;	// dead/cell-target re-acquire scan pacing (~0.17 s)
 static const int  STRAT_RETARGET_MAX_CANDS   = 8;	// enemy candidates kept per scan
 
 struct StratUnitMicro {
@@ -3208,7 +3241,10 @@ struct StratUnitMicro {
 	int         unitId;			// owner unit ID (pointer-reuse guard)
 	long        nextFrame;		// frame the next retarget is due (0 = due now)
 	int         rot;			// round-robin cursor over the enemy candidates
-	StratUnitMicro() : unit(NULL), unitId(0), nextFrame(0), rot(0) {}
+	long        firedFrame;		// round 7: frame of the last shot (-1 = none pending);
+								// stamped by LLMStrategist_OnTankFired, consumed by the
+								// tick's successful switch
+	StratUnitMicro() : unit(NULL), unitId(0), nextFrame(0), rot(0), firedFrame(-1) {}
 };
 static StratUnitMicro g_UnitMicro[HOUSE_COUNT][STRAT_MICRO_SLOTS];
 
@@ -4154,6 +4190,37 @@ static int StratMicroCollectEnemies(UnitClass* u, HouseClass* house, TARGET* can
 	return n;
 }
 
+//----------------------------------------------------------------------------
+// AIBoost 02.01 round 7 (user: "после каждого выстрела клик на другую цель или
+// землю"): SHOT EVENT HOOK. Called from UnitClass::Firing_AI right after a
+// successful Fire_At (UNIT.CPP:877 - the single auto-fire path of a unit).
+// Stamps the firing tank's micro slot with the current frame so the next
+// LLMStrategist_UnitMicroTick pass performs a volley switch (re-target +
+// Arm = 0 on the shorter STRAT_VOLLEY_MIN_FRAMES cadence) - the bot imitates
+// the human "click after every shot" rhythm measured in the 17:24-17:33 match
+// (house 12: group clicks every ~1.5-3 s, turrets swinging between enemies).
+// Pure bookkeeping: no behaviour happens here. Non-tank types, human houses
+// and units without a slot are ignored (the tick claims slots lazily; a
+// missed stamp only loses one volley trigger, the periodic cadence covers it).
+//----------------------------------------------------------------------------
+void LLMStrategist_OnTankFired(UnitClass* u)
+{
+	if (u == NULL) return;
+	UnitType t = u->Class->Type;
+	if (t != UNIT_HTANK && t != UNIT_MTANK && t != UNIT_MTANK2) return;
+	HouseClass* h = StratHouseOf(u);
+	if (h == NULL || h->IsHuman) return;
+	int id = h->ID;
+	if (id < 0 || id >= (int)HOUSE_COUNT) return;
+	StratUnitMicro* slots = g_UnitMicro[id];
+	for (int k = 0; k < STRAT_MICRO_SLOTS; k++) {
+		if (slots[k].unit == u && StratObjectAlive(slots[k].unit)) {
+			slots[k].firedFrame = Frame;
+			return;
+		}
+	}
+}
+
 void LLMStrategist_UnitMicroTick(HouseClass* house)
 {
 	if (house == NULL || house->IsHuman) return;
@@ -4172,7 +4239,6 @@ void LLMStrategist_UnitMicroTick(HouseClass* house)
 		if (LLMStrategist_IsAmphibBoarder(u)) continue;	// amphib op pipeline: leave for boarding
 		if (StratIsHarvGuard(house, u)) continue;		// harvester guards stay near the harvesters
 		if (u->Mission != MISSION_ATTACK) continue;
-		if (!Target_Legal(u->TarCom) || Is_Target_Cell(u->TarCom)) continue;
 
 		// Per-unit slot (g_HarvGuard pattern): find the tank's slot or claim a
 		// free one; stale slots (died / pointer reused) are freed on sight.
@@ -4195,9 +4261,57 @@ void LLMStrategist_UnitMicroTick(HouseClass* house)
 			m->unitId = u->ID;
 		}
 
-		// Retarget only when due (per-tank cadence, ~2 s).
+		// AIBoost 02.01 round 7 (stickiness + visibility): round 5 SKIPPED
+		// every tank whose TarCom was illegal (target died / cleared) or a
+		// fire-at-ground CELL - exactly the "shoots one spot without turret
+		// rotation" end-game state the user saw on 02.01 (17:31 match: the
+		// log showed per-frame NONE<->cell churn on house 13/14 tanks while
+		// they pounded the base). Instead of skipping, such a tank now
+		// RE-ACQUIRES a live enemy object (round-robin over the candidates,
+		// same hostility filter), so it keeps visibly fighting. Paced by
+		// STRAT_REACQ_FRAMES: the churn cannot turn this into a per-frame
+		// scan. Nothing in range -> stay as is (the engine keeps its own
+		// attack-move behaviour).
+		if (!Target_Legal(u->TarCom) || Is_Target_Cell(u->TarCom)) {
+			if (frame < m->nextFrame) continue;
+			m->nextFrame = frame + STRAT_REACQ_FRAMES;
+			m->firedFrame = -1;
+			TARGET cand[STRAT_RETARGET_MAX_CANDS];
+			int n = StratMicroCollectEnemies(u, house, cand);
+			TARGET chosen = TARGET_NONE;
+			for (int t = 0; t < n; t++) {
+				int idx = (m->rot + t) % n;
+				if (Target_Legal(cand[idx]) && !Is_Target_Cell(cand[idx])) {
+					chosen = cand[idx];
+					m->rot = (idx + 1) % n;
+					break;
+				}
+			}
+			if (chosen == TARGET_NONE) continue;
+			u->Assign_Target(chosen);
+			if (u->TarCom != chosen) continue;	// Assign_Target refused it: safety net
+			ObjectClass* newObj = ::As_Object(chosen);
+			bool rearmReset = (u->Arm != 0);
+			if (rearmReset) u->Arm = 0;
+			StratLogInfo("UnitMicro: house=%d %s tank ID=%d reacquire -> ID=%d%s",
+				(int)id,
+				(type == UNIT_HTANK) ? "Mammoth" : ((type == UNIT_MTANK) ? "Heavy" : "Medium"),
+				(int)u->ID,
+				(newObj != NULL) ? newObj->ID : 0,
+				rearmReset ? " (rearm reset)" : "");
+			continue;
+		}
+
+		// Retarget only when due (per-tank cadence). Round 7: a shot since
+		// the last due tick (LLMStrategist_OnTankFired) makes this a VOLLEY
+		// switch - the gap shrinks to STRAT_VOLLEY_MIN_FRAMES so the bot
+		// re-aims right after shooting, like the human player does ("после
+		// каждого выстрела клик на другую цель или землю"). Tanks that did
+		// not shoot keep the round-5 periodic cadence.
 		if (frame < m->nextFrame) continue;
-		m->nextFrame = frame + STRAT_RETARGET_FRAMES;
+		bool volley = (m->firedFrame >= 0);
+		m->firedFrame = -1;	// consume: this due tick handles the shot
+		m->nextFrame = frame + (volley ? STRAT_VOLLEY_MIN_FRAMES : STRAT_RETARGET_FRAMES);
 
 		// Round-robin: the next candidate that is NOT the current target. When
 		// only the current enemy is in range there is nothing to rotate onto -
@@ -4228,13 +4342,14 @@ void LLMStrategist_UnitMicroTick(HouseClass* house)
 		bool rearmReset = (u->Arm != 0);
 		if (rearmReset) u->Arm = 0;
 
-		StratLogInfo("UnitMicro: house=%d %s tank ID=%d retarget ID=%d -> ID=%d%s",
+		StratLogInfo("UnitMicro: house=%d %s tank ID=%d retarget ID=%d -> ID=%d%s%s",
 			(int)id,
 			(type == UNIT_HTANK) ? "Mammoth" : ((type == UNIT_MTANK) ? "Heavy" : "Medium"),
 			(int)u->ID,
 			(oldObj != NULL) ? oldObj->ID : 0,
 			(newObj != NULL) ? newObj->ID : 0,
-			rearmReset ? " (rearm reset)" : "");
+			rearmReset ? " (rearm reset)" : "",
+			volley ? " (volley)" : "");
 	}
 }
 

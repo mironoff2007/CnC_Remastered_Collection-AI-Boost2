@@ -171,23 +171,37 @@ int  LLMStrategist_DropAdvice(HouseClass* house);   // -1 / 0 / 1
 bool LLMStrategist_DropAdviceAir(HouseClass* house);
 bool LLMStrategist_DropAdviceGround(HouseClass* house);
 
-// SPEC 2027-01-02 (fire-rate micro): periodic target rotation for bot tanks.
-// Every eligible tank (Heavy/Mammoth/Medium, MISSION_ATTACK with a legal
-// object TarCom, no Team / amphib / harv-guard) is given a DIFFERENT legal
-// enemy object target within its own primary weapon range every ~2 s
-// (round-robin), and its reload countdown is reset (Arm = 0) on the switch so
-// it fires at the new target sooner ("переключение цели должно ускорить
-// стрельбу за счет сброса перезарядки"). Movement / mission / NavCom are never
-// touched. Called from HouseClass::AI (!IsHuman, outside the Rule.AIUseLLM
-// gate) every tick; per-tank cadence and a 16-slot table cap internally.
+// SPEC 2027-01-02 (fire-rate micro, round 7): shot-driven target rotation for
+// bot tanks. When a tank fires (LLMStrategist_OnTankFired, hooked from
+// UnitClass::Firing_AI after Fire_At), the next due tick of
+// LLMStrategist_UnitMicroTick switches it to a DIFFERENT legal enemy object
+// target within its own primary weapon range (round-robin) and resets its
+// reload (Arm = 0) - the bot imitates the human "select group - volley -
+// click another target" rhythm (user 02.01: "после каждого выстрела клик на
+// другую цель или землю"). Tanks whose TarCom died / was cleared / is a
+// fire-at-ground CELL re-acquire a live enemy instead of freezing (the
+// "shoots one spot without turret rotation" end-game state). Tanks that did
+// not shoot keep the round-5 periodic cadence. Movement / mission / NavCom
+// are never touched. Called from HouseClass::AI (!IsHuman, outside the
+// Rule.AIUseLLM gate); per-tank pacing and a 16-slot table cap internally.
 void LLMStrategist_UnitMicroTick(HouseClass* house);
+
+// AIBoost 02.01 round 7: shot-event hook from UnitClass::Firing_AI
+// (UNIT.CPP:877, after a successful Fire_At). Stamps the firing tank's micro
+// slot with the current frame so the next UnitMicroTick pass performs a
+// volley re-target (+ Arm = 0) on the shorter STRAT_VOLLEY_MIN_FRAMES
+// cadence. No-op for non-tank types, human houses and tanks without a micro
+// slot. Pure bookkeeping: no behaviour happens here.
+void LLMStrategist_OnTankFired(UnitClass* u);
 
 // AIBoost 02.01 (user: "добавь логи моих танков, посмотришь как у игрока то
 // работает"): diagnostic hook from TechnoClass::Assign_Target - logs EVERY
 // TarCom change of a tank (UNIT_HTANK / UNIT_MTANK / UNIT_MTANK2), human and
-// bot alike: `TankTarCom: house=%d human=%d %s tank ID=%d TarCom ID=%d ->
-// ID=%d` (ID=0 = TARGET_NONE). oldTarget / newTarget are TARGET (= long,
-// DEFINES.H:587). Pure diagnostics: no behaviour is changed.
+// bot alike: `TankTarCom: house=%d human=%d %s tank ID=%d TarCom %c%ld ->
+// %c%ld`; kind chars: N = TARGET_NONE, C = cell (fire-at-ground), O = object
+// (ID resolved even when the object is dead), ? = other (raw value).
+// oldTarget / newTarget are TARGET (= long, DEFINES.H:587). Pure diagnostics:
+// no behaviour is changed.
 void LLMStrategist_TraceTankTarget(TechnoClass* obj, long oldTarget, long newTarget);
 
 // AIBoost 28.12.2026 (user: "ПОСТОЯННО ЗАГРУЖАЮТСЯ И РАЗГРУЖАЮТСЯ"): ownership

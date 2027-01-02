@@ -1172,12 +1172,16 @@ void HouseClass::AI(void)
 		// Rule.AIUseLLM gate below - user: "дроп выбирает чисто алгоритм (дистанция+
 		// доты, без LLM)". Throttled internally to one evaluation per ~5 s per house.
 		LLMStrategist_UpdateDropAdvice(this);
-		// SPEC 2027-01-02 (fire-rate micro): periodic target rotation - every bot
-		// tank in combat switches to a DIFFERENT nearby enemy every ~2 s and its
-		// reload is reset (Arm = 0) on the switch, so the turret visibly re-aims
-		// and the tank fires sooner. Deliberately OUTSIDE the Rule.AIUseLLM gate
-		// below: it must work even with the LLM disabled. No movement / mission
-		// changes; per-tank cadence and slot cap enforced internally.
+		// SPEC 2027-01-02 (fire-rate micro, round 7): shot-driven target
+		// rotation - when a bot tank fires (LLMStrategist_OnTankFired, hooked
+		// from UnitClass::Firing_AI), the next due tick switches it to a
+		// DIFFERENT nearby enemy and resets the reload (Arm = 0), imitating the
+		// human "click after every shot" rhythm; tanks with a dead/cleared/CELL
+		// TarCom re-acquire a live enemy instead of freezing ("shoots one spot
+		// without turret rotation" state). Deliberately OUTSIDE the
+		// Rule.AIUseLLM gate below: it must work even with the LLM disabled. No
+		// movement / mission changes; per-tank pacing and slot cap enforced
+		// internally.
 		LLMStrategist_UnitMicroTick(this);
 	}
 	if (!IsHuman && Rule.AIUseLLM) {

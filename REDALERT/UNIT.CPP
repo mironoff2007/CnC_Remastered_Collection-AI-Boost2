@@ -875,6 +875,12 @@ void UnitClass::Firing_AI(void)
 				}
 
 				Fire_At(TarCom, primary);
+				// AIBoost 02.01 round 7 (user: "после каждого выстрела клик на
+				// другую цель или землю"): stamp the shot frame so the bot
+				// volley re-target (LLMStrategist_UnitMicroTick) triggers right
+				// after this shot. Bookkeeping only; filtered inside (bot houses,
+				// Heavy/Mammoth/Medium, existing micro slot).
+				LLMStrategist_OnTankFired(this);
 				break;
 
 			case FIRE_FACING:
