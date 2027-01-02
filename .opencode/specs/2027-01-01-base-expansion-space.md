@@ -234,3 +234,32 @@ Fixes (module statics only, HouseClass layout still frozen):
 
 Build Release|Win32 0 errors; DLL deployed to the mod folder, SHA256 255A20E1...
 verified on both copies.
+
+---
+
+## 9. FIX-5 (02.02 16:22-16:27 session): base exit must stay open - always-on gate
+
+User report (screenshot; no image input available): "опять застроил выход на двух
+базах". Session log 16:22-16:27: no chain even started (houses 13/14/15 starved,
+"no outward chain cell yet") - so the exits were plugged by ORDINARY buildings.
+Root cause: the relief gate in `Find_Build_Location` only guards GOAL connectivity
+(`Base_Expansion_Route_Kept`), and buildings placed before any episode are ungated;
+once the base's only ground exit is plugged, the goal baseline flood goes vacuous
+("goal already cut off") and every later placement is allowed - the base packs its
+own doorway and the tanks/harvesters stay trapped.
+
+Fix (one method + module statics, HouseClass layout frozen):
+
+1. **`Base_Exit_Kept(cell)`** - BFS from every doorstep cell of our live buildings
+   over ground-passable cells (`Is_Clear_To_Move(SPEED_TRACK, true, false)`) with the
+   candidate's 3x3 blocked; success = the flood reaches open land (a passable
+   ZONE_NONE cell). Baseline comparison: if the base had no open exit even without
+   the candidate (rock-sealed pocket), the check is vacuous (allow). Rejections are
+   logged (5 s throttle per house): "refused placement cell %d - would plug the
+   base's last ground exit".
+2. **Always-on for computer houses** in `Find_Build_Location` (both zone loops), and
+   applied to chain cells (`Find_Base_Chain_Cell`, both loops) and MCV deploy spots
+   (`Find_Base_MCV_Cell` preference loop).
+
+Build Release|Win32 0 errors; DLL deployed, SHA256 EC4901E8... verified on both
+copies.

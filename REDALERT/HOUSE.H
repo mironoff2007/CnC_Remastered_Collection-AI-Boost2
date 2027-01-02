@@ -676,6 +676,10 @@ class HouseClass {
 		bool Has_Placement_In_Zone(StructType type) const;
 		int Count_Clear_Cells_In_Zone(void) const;
 		bool Base_Expansion_Route_Kept(CELL cell) const;
+		// AIBOOST 02.02 (user fix 5): would a building at `cell` plug the base's last
+		// ground exit to open land? Always-on gate for computer houses (the relief
+		// route-keeps goal connectivity only; "опять застроил выход на двух базах").
+		bool Base_Exit_Kept(CELL cell) const;
 		StructType AI_BaseExpansion_Probe(void) const;
 		COORDINATE Find_Base_Expansion_Coord(void) const;
 		CELL Find_Base_Chain_Cell(StructType type) const;

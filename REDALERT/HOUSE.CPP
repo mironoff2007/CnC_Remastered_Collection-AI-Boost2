@@ -6318,8 +6318,12 @@ COORDINATE HouseClass::Find_Build_Location(BuildingClass * building) const
 			|| bst.MCVDeployMode || bst.BuildMCV || bst.MCVPending));
 	}
 
+	// AIBOOST 02.02 (user fix 5): ALWAYS keep the base's own ground exit to open
+	// land open (computer houses) - the relief route-keeps check only guards the
+	// goal connectivity, and the 02.02 16:22-16:27 session plugged the exit on two
+	// bases with ordinary buildings.
 	CELL zcell = Find_Cell_In_Zone(building, zone);
-	if (zcell && (!relief || Base_Expansion_Route_Kept(zcell))) {
+	if (zcell && (!relief || Base_Expansion_Route_Kept(zcell)) && (IsHuman || Base_Exit_Kept(zcell))) {
 		return(Cell_Coord(zcell));
 	}
 
@@ -6331,7 +6335,7 @@ COORDINATE HouseClass::Find_Build_Location(BuildingClass * building) const
 	for (int zz = 0; zz < ARRAY_SIZE(_zones); zz++) {
 		ZoneType tryzone = _zones[(zz + start) % ARRAY_SIZE(_zones)];
 		zcell = Find_Cell_In_Zone(building, tryzone);
-		if (zcell && (!relief || Base_Expansion_Route_Kept(zcell))) return(zcell);
+		if (zcell && (!relief || Base_Expansion_Route_Kept(zcell)) && (IsHuman || Base_Exit_Kept(zcell))) return(zcell);
 	}
 
 	return(NULL);
@@ -13700,7 +13704,7 @@ CELL HouseClass::Find_Base_Chain_Cell(StructType type) const
 			if (dy < 0) dy = -dy;
 			if (dx > 3 || dy > 3) continue;		// must step off the last silo
 			if (canddist[i] >= lastdist) continue;	// must get strictly closer
-			if (Base_Expansion_Route_Kept(candcell[i])) {
+			if (Base_Expansion_Route_Kept(candcell[i]) && Base_Exit_Kept(candcell[i])) {
 				g_BaseExpChainLastPick[(int)ID] = candcell[i];
 				return(candcell[i]);
 			}
@@ -13709,7 +13713,7 @@ CELL HouseClass::Find_Base_Chain_Cell(StructType type) const
 	}
 
 	for (int i = 0; i < candcount; i++) {
-		if (Base_Expansion_Route_Kept(candcell[i])) {
+		if (Base_Expansion_Route_Kept(candcell[i]) && Base_Exit_Kept(candcell[i])) {
 			g_BaseExpChainLastPick[(int)ID] = candcell[i];
 			return(candcell[i]);
 		}
@@ -13865,6 +13869,117 @@ bool HouseClass::Base_Expansion_Route_Kept(CELL cell) const
 
 
 /***********************************************************************************************
+ * HouseClass::Base_Exit_Kept -- Would a building at `cell` plug the base's last exit?         *
+ *                                                                                             *
+ *    AIBOOST 02.02 (user fix 5): "опять застроил выход на двух базах". The relief route-keeps *
+ *    check only protects the GOAL connectivity, and buildings placed before any episode are   *
+ *    ungated: once the base's only ground exit to open land is plugged, the goal baseline      *
+ *    flood goes vacuous ("goal already cut off") and every later placement is allowed - the   *
+ *    base packs its own doorway and the tanks/harvesters stay trapped inside.                  *
+ *    BFS from every doorstep cell of our live buildings over ground-passable cells with the   *
+ *    candidate's 3x3 blocked; success = the flood reaches open land (a ZONE_NONE cell, i.e.   *
+ *    ground outside any base zone). Baseline comparison: if the base had no open exit even    *
+ *    without the candidate (rock-sealed pocket), the check is vacuous (allow).                 *
+ *=============================================================================================*/
+bool HouseClass::Base_Exit_Kept(CELL cell) const
+{
+	int const xlo = Map.MapCellX;
+	int const ylo = Map.MapCellY;
+	int const xhi = Map.MapCellX + Map.MapCellWidth;
+	int const yhi = Map.MapCellY + Map.MapCellHeight;
+
+	// Mark the doorstep: every cell adjacent (8-way) to one of our live buildings.
+	memset(g_BaseExpBaseTouch, 0, sizeof(g_BaseExpBaseTouch));
+	for (int index = 0; index < Buildings.Count(); index++) {
+		BuildingClass const * b = Buildings.Ptr(index);
+		if (b == NULL || b->IsInLimbo || (HouseClass *)b->House != this || b->Strength <= 0) {
+			continue;
+		}
+		CELL bcell = Coord_Cell(b->Center_Coord());
+		int bx = Cell_X(bcell);
+		int by = Cell_Y(bcell);
+		for (int dy = -1; dy <= 1; dy++) {
+			int ny = by + dy;
+			if (ny < ylo || ny >= yhi) continue;
+			for (int dx = -1; dx <= 1; dx++) {
+				int nx = bx + dx;
+				if (nx < xlo || nx >= xhi) continue;
+				g_BaseExpBaseTouch[XY_Cell(nx, ny)] = true;
+			}
+		}
+	}
+
+	// Two BFS runs through the shared scratch: unblocked (baseline) first, then
+	// with the candidate's 3x3 blocked. Success = the flood reaches open land.
+	bool reach = false;
+	for (int pass = 0; pass < 2; pass++) {
+		bool const blocked = (pass == 1);
+		memset(g_BaseExpRouteSeen, 0, sizeof(g_BaseExpRouteSeen));
+		if (blocked) {
+			int bx = Cell_X(cell);
+			int by = Cell_Y(cell);
+			for (int dy = -1; dy <= 1; dy++) {
+				int ny = by + dy;
+				if (ny < ylo || ny >= yhi) continue;
+				for (int dx = -1; dx <= 1; dx++) {
+					int nx = bx + dx;
+					if (nx < xlo || nx >= xhi) continue;
+					g_BaseExpRouteSeen[XY_Cell(nx, ny)] = true;
+				}
+			}
+		}
+		int head = 0;
+		int tail = 0;
+		for (int c = 0; c < MAP_CELL_TOTAL; c++) {
+			if (!g_BaseExpBaseTouch[c] || g_BaseExpRouteSeen[c]) continue;
+			g_BaseExpRouteSeen[c] = true;
+			if (tail < MAP_CELL_TOTAL) g_BaseExpRouteQueue[tail++] = c;
+		}
+		reach = false;
+		while (head < tail) {
+			CELL cur = g_BaseExpRouteQueue[head++];
+			int x = Cell_X(cur);
+			int y = Cell_Y(cur);
+			for (int dy = -1; dy <= 1; dy++) {
+				int ny = y + dy;
+				if (ny < ylo || ny >= yhi) continue;
+				for (int dx = -1; dx <= 1; dx++) {
+					if (dx == 0 && dy == 0) continue;
+					int nx = x + dx;
+					if (nx < xlo || nx >= xhi) continue;
+					CELL nc = XY_Cell(nx, ny);
+					if (g_BaseExpRouteSeen[nc]) continue;
+					if (!Map[nc].Is_Clear_To_Move(SPEED_TRACK, true, false)) continue;
+					if (Which_Zone(nc) == ZONE_NONE) { reach = true; g_BaseExpRouteSeen[nc] = true; break; }
+					g_BaseExpRouteSeen[nc] = true;
+					if (tail < MAP_CELL_TOTAL) g_BaseExpRouteQueue[tail++] = nc;
+				}
+				if (reach) break;
+			}
+			if (reach) break;
+		}
+		if (pass == 0) {
+			if (!reach) {
+				return(true);	// baseline: base already has no open exit -> vacuous, allow
+			}
+		} else if (!reach) {
+			// The candidate is the last connector to open land -> refuse.
+			static unsigned long last_exit_log[HOUSE_COUNT] = { 0 };
+			unsigned long const now_tick = GetTickCount();
+			if (AILog.IsEnabled() && (last_exit_log[(int)ID] == 0 || (long)(now_tick - last_exit_log[(int)ID]) >= 5000)) {
+				last_exit_log[(int)ID] = now_tick;
+				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+					"house %d: refused placement cell %d - would plug the base's last ground exit (open land unreachable)",
+					(int)ID, (int)cell);
+			}
+			return(false);
+		}
+	}
+	return(true);
+}
+
+
+/***********************************************************************************************
  * HouseClass::Find_Base_MCV_Cell -- CONST-deploy cell near the base-expansion goal.           *
  *                                                                                             *
  *    Mirror of Find_Naval_MCV_Cell: the goal is the open area, scan a window around it and     *
@@ -13926,7 +14041,7 @@ CELL HouseClass::Find_Base_MCV_Cell(void) const
 	}
 
 	for (int i = 0; i < candcount; i++) {
-		if (Base_Expansion_Route_Kept(candblock[i])) {
+		if (Base_Expansion_Route_Kept(candblock[i]) && Base_Exit_Kept(candblock[i])) {
 			return(candcell[i]);
 		}
 	}
