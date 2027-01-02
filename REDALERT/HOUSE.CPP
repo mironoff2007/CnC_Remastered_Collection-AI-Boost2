@@ -231,6 +231,14 @@ struct AIBaseExpansionState {
 	int ClearedCells;			// buildable (clear-to-build) cells in the base zones
 	unsigned long ClearedGrowthMs;	// last tick the cleared count grew (harvester progress)
 	bool ChainCellReady;			// cached: Find_Base_Chain_Cell has an outward cell
+	// AIBOOST 01.02 (user fix 3): "бот застроил проход и застрял ... их смысл
+	// ставить чтобы узкой проход дорожкой пройти". StarvedSinceMs bounds the
+	// harvester-clear wait (the 02.01 10:44-10:51 houses 14/15 waited 7+ min
+	// because the cleared count kept creeping up, so the 45 s plateau never came).
+	// ChainStartDist detects a dead-end chain walk (6+ silos, goal still ~as far
+	// -> fail over to the MCV fallback instead of sealing ground with silos).
+	unsigned long StarvedSinceMs;	// first starved scan of this episode (0 = not starved)
+	int ChainStartDist;		// Center->goal distance when the chain started
 };
 
 static AIBaseExpansionState g_AIBaseExpansion[HOUSE_COUNT];
@@ -6174,11 +6182,17 @@ COORDINATE HouseClass::Find_Build_Location(BuildingClass * building) const
 		StructType btype = building->Class->Type;
 		if (btype == STRUCT_STORAGE) {
 			AIBaseExpansionState const & bst = BaseExpState((int)ID);
-			if (bst.Active && !bst.Failed && !bst.GiveUp && bst.Goal != 0) {
+			// AIBOOST 01.02 (user fix 3): while the expansion episode is live a silo
+			// NEVER falls through to the generic scan - the 02.01 game stuffed silos
+			// into the base's own gaps during the starved wait phase ("внутри базы
+			// натыкал silo"). A silo exists to walk the narrow pass outward as a path
+			// ("их смысл ставить чтобы узкой проход дорожкой пройти"), so during an
+			// episode it is either an outward chain step or not placed at all.
+			// Find_Base_Chain_Cell enforces outward + legal + route-kept and returns
+			// 0 while Failed (chain abandoned; the MCV fallback owns that phase).
+			if (!bst.GiveUp && bst.Goal != 0) {
 				CELL chainCell = Find_Base_Chain_Cell(btype);
-				if (chainCell) {
-					return(Cell_Coord(chainCell));
-				}
+				return(chainCell ? Cell_Coord(chainCell) : NULL);
 			}
 		}
 	}
@@ -6274,8 +6288,24 @@ COORDINATE HouseClass::Find_Build_Location(BuildingClass * building) const
 		}
 	}
 	
+	// AIBOOST 01.02 (user fix 3): while the base-expansion relief is active the bot
+	// is trying to get OUT of a cramped base - an ordinary building placed across the
+	// only ground pass seals it ("бот зданиями проход застроил"). Refuse any cell
+	// whose placement would cut the goal side off from the base; the building waits
+	// for a non-sealing cell (harvesters clearing more land / the silo chain opening
+	// a route). Outside relief mode placement is untouched.
+	bool relief = false;
+	{
+		AIBaseExpansionState const & bst = BaseExpState((int)ID);
+		// AIBOOST 01.02 (user fix 3): Starved counts too - the 45 s/90 s harvester
+		// wait phase is part of the episode, and an ordinary building placed across
+		// the pass while waiting seals it just the same.
+		relief = (!bst.GiveUp && (bst.Active || bst.Starved || bst.Failed
+			|| bst.MCVDeployMode || bst.BuildMCV || bst.MCVPending));
+	}
+
 	CELL zcell = Find_Cell_In_Zone(building, zone);
-	if (zcell) {
+	if (zcell && (!relief || Base_Expansion_Route_Kept(zcell))) {
 		return(Cell_Coord(zcell));
 	}
 
@@ -6287,7 +6317,7 @@ COORDINATE HouseClass::Find_Build_Location(BuildingClass * building) const
 	for (int zz = 0; zz < ARRAY_SIZE(_zones); zz++) {
 		ZoneType tryzone = _zones[(zz + start) % ARRAY_SIZE(_zones)];
 		zcell = Find_Cell_In_Zone(building, tryzone);
-		if (zcell) return(zcell);
+		if (zcell && (!relief || Base_Expansion_Route_Kept(zcell))) return(zcell);
 	}
 
 	return(NULL);
@@ -13572,30 +13602,45 @@ CELL HouseClass::Find_Base_Chain_Cell(StructType type) const
 	short const * list = btype->Occupy_List(true);
 	HousesType house = Class->House;
 	COORDINATE goal = bst.Goal;
-	int bestval = -1;
-	CELL bestcell = 0;
+	// AIBOOST 01.02 (user fix 3): keep the few best candidates and return the
+	// first one that does NOT seal the ground route to the goal - the silo chain
+	// must walk the narrow pass outward as a path ("их смысл ставить чтобы узкой
+	// проход дорожкой пройти"), never pack it ("бот застроил проход"). If no
+	// outward step keeps a bypass open, the chain waits (0) instead of spending
+	// silos on a sealing / dead-end step.
+	enum { MAXCAND = 5 };
+	CELL candcell[MAXCAND];
+	int canddist[MAXCAND];
+	int candcount = 0;
 
 	for (CELL cell = 0; cell < MAP_CELL_TOTAL; cell++) {
 		if (!Map.In_Radar(cell)) continue;
 		if (Which_Zone(cell) == ZONE_NONE) continue;
-		// AIBOOST 01.01 (user fix 2): the chain must walk OUT of the cramped zone,
-		// not pack the gaps INSIDE it. The 01.01 23:55 match queued ~23 silos into
-		// the base's own leftover gaps (37 buildings, still starved) because the
-		// only legal cells on a tiny island were interior. Requiring the candidate
-		// to sit beyond the crowded core (dist > Radius) makes every silo extend
-		// the frontier toward the goal; interior gaps stay reserved for real
-		// buildings. Recalc_Center shifts Center/Radius as silos land, so the next
-		// cell is again the outermost frontier -> a real path outward.
+		// AIBOOST 01.01 (user fix 2): outward frontier only (dist > Radius) -
+		// never the base's own interior gaps (the 01.01 23:55 base-filling bug).
 		if (Distance(Cell_Coord(cell), Center) <= Radius) continue;
 		if (!btype->Legal_Placement(cell)) continue;
 		if (list != NULL && !Map.Passes_Proximity_Check(btype, house, list, cell)) continue;
 		int dist = Distance(Cell_Coord(cell), goal);
-		if (bestval == -1 || dist < bestval) {
-			bestval = dist;
-			bestcell = cell;
+		// Insert into the best-MAXCAND array (sorted by distance to goal).
+		if (candcount == MAXCAND && dist >= canddist[MAXCAND - 1]) continue;
+		int pos = candcount < MAXCAND ? candcount : MAXCAND - 1;
+		while (pos > 0 && canddist[pos - 1] > dist) {
+			canddist[pos] = canddist[pos - 1];
+			candcell[pos] = candcell[pos - 1];
+			pos--;
+		}
+		canddist[pos] = dist;
+		candcell[pos] = cell;
+		if (candcount < MAXCAND) candcount++;
+	}
+
+	for (int i = 0; i < candcount; i++) {
+		if (Base_Expansion_Route_Kept(candcell[i])) {
+			return(candcell[i]);
 		}
 	}
-	return(bestcell);
+	return(0);
 }
 
 
@@ -13620,6 +13665,132 @@ int HouseClass::Count_Clear_Cells_In_Zone(void) const
 
 
 /***********************************************************************************************
+ * AIBOOST 01.02 (user fix 3) -- base-expansion route flood-fill scratch.                       *
+ *                                                                                             *
+ *    "бот застроил проход и застрял ... их смысл ставить чтобы узкой проход дорожкой пройти":   *
+ *    a silo chain must WALK a narrow pass outward as a path, and neither chain silos nor       *
+ *    ordinary buildings may seal the last ground route between the base and the open area.     *
+ *    These statics back Base_Expansion_Route_Kept's flood fill (single-threaded game loop, so  *
+ *    one shared scratch is safe; the map is 128x128 max).                                      *
+ *=============================================================================================*/
+static bool g_BaseExpRouteSeen[MAP_CELL_TOTAL];	// flood-fill visited set
+static int  g_BaseExpRouteQueue[MAP_CELL_TOTAL];	// flood-fill BFS queue
+static bool g_BaseExpBaseTouch[MAP_CELL_TOTAL];	// cells touching our base (flood success)
+
+
+/***********************************************************************************************
+ * Base_Expansion_Flood_TouchesBase -- Flood from the goal over ground-passable cells.           *
+ *                                                                                             *
+ *    Passability = Is_Clear_To_Move(SPEED_TRACK, true, false): infantry ignored, vehicles and   *
+ *    buildings block, terrain cost for tracks (walls block). With `blocked`, the candidate's    *
+ *    3x3 window is treated as occupied (conservative for any footprint <= 3x3 whatever the     *
+ *    anchor convention). Success = the flood reaches a g_BaseExpBaseTouch cell (the goal side   *
+ *    still connects to the base doorstep). Caller fills g_BaseExpBaseTouch first.               *
+ *=============================================================================================*/
+static bool Base_Expansion_Flood_TouchesBase(CELL goalcell, CELL blockcell, bool blocked)
+{
+	int const xlo = Map.MapCellX;
+	int const ylo = Map.MapCellY;
+	int const xhi = Map.MapCellX + Map.MapCellWidth;
+	int const yhi = Map.MapCellY + Map.MapCellHeight;
+
+	memset(g_BaseExpRouteSeen, 0, sizeof(g_BaseExpRouteSeen));
+	if (blocked) {
+		int bx = Cell_X(blockcell);
+		int by = Cell_Y(blockcell);
+		for (int dy = -1; dy <= 1; dy++) {
+			int ny = by + dy;
+			if (ny < ylo || ny >= yhi) continue;
+			for (int dx = -1; dx <= 1; dx++) {
+				int nx = bx + dx;
+				if (nx < xlo || nx >= xhi) continue;
+				g_BaseExpRouteSeen[XY_Cell(nx, ny)] = true;
+			}
+		}
+	}
+	int head = 0;
+	int tail = 0;
+	g_BaseExpRouteSeen[goalcell] = true;
+	g_BaseExpRouteQueue[tail++] = goalcell;	// seed even if occupied: expand from it
+	bool touches = g_BaseExpBaseTouch[goalcell];
+	while (head < tail) {
+		CELL c = g_BaseExpRouteQueue[head++];
+		int x = Cell_X(c);
+		int y = Cell_Y(c);
+		for (int dy = -1; dy <= 1; dy++) {
+			int ny = y + dy;
+			if (ny < ylo || ny >= yhi) continue;
+			for (int dx = -1; dx <= 1; dx++) {
+				if (dx == 0 && dy == 0) continue;
+				int nx = x + dx;
+				if (nx < xlo || nx >= xhi) continue;
+				CELL nc = XY_Cell(nx, ny);
+				if (g_BaseExpRouteSeen[nc]) continue;
+				if (!Map[nc].Is_Clear_To_Move(SPEED_TRACK, true, false)) continue;
+				g_BaseExpRouteSeen[nc] = true;
+				if (g_BaseExpBaseTouch[nc]) touches = true;
+				if (tail < MAP_CELL_TOTAL) g_BaseExpRouteQueue[tail++] = nc;
+			}
+		}
+	}
+	return(touches);
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Base_Expansion_Route_Kept -- Would a building at `cell` seal the pass?           *
+ *                                                                                             *
+ *    Flood-fills from the base-expansion goal over ground-passable cells with the candidate's   *
+ *    footprint blocked; success = the flood still touches our base doorstep (a cell adjacent    *
+ *    to one of our buildings). Failure WITH the candidate but success WITHOUT it means the      *
+ *    candidate is the last connector: placing it seals the pass ("бот зданиями проход            *
+ *    застроил") - the building must NOT go there. If the goal was already cut off even without  *
+ *    the candidate, the check is vacuous (allow): the placement is not making connectivity      *
+ *    worse (e.g. the goal sits across impassable rock; the MCV fallback owns that case).        *
+ *=============================================================================================*/
+bool HouseClass::Base_Expansion_Route_Kept(CELL cell) const
+{
+	AIBaseExpansionState const & bst = BaseExpState((int)ID);
+	if (bst.Goal == 0) {
+		return(true);
+	}
+
+	int const xlo = Map.MapCellX;
+	int const ylo = Map.MapCellY;
+	int const xhi = Map.MapCellX + Map.MapCellWidth;
+	int const yhi = Map.MapCellY + Map.MapCellHeight;
+
+	// Mark the base doorstep: every cell adjacent (8-way) to one of our buildings.
+	memset(g_BaseExpBaseTouch, 0, sizeof(g_BaseExpBaseTouch));
+	for (int index = 0; index < Buildings.Count(); index++) {
+		BuildingClass const * b = Buildings.Ptr(index);
+		if (b == NULL || b->IsInLimbo || (HouseClass *)b->House != this || b->Strength <= 0) {
+			continue;
+		}
+		CELL bcell = Coord_Cell(b->Center_Coord());
+		int bx = Cell_X(bcell);
+		int by = Cell_Y(bcell);
+		for (int dy = -1; dy <= 1; dy++) {
+			int ny = by + dy;
+			if (ny < ylo || ny >= yhi) continue;
+			for (int dx = -1; dx <= 1; dx++) {
+				int nx = bx + dx;
+				if (nx < xlo || nx >= xhi) continue;
+				g_BaseExpBaseTouch[XY_Cell(nx, ny)] = true;
+			}
+		}
+	}
+
+	CELL goalcell = Coord_Cell(bst.Goal);
+	if (Base_Expansion_Flood_TouchesBase(goalcell, cell, true)) {
+		return(true);	// candidate does not cut the goal side off from the base
+	}
+	// Baseline: was the goal already disconnected without the candidate?
+	return(!Base_Expansion_Flood_TouchesBase(goalcell, 0, false));
+}
+
+
+/***********************************************************************************************
  * HouseClass::Find_Base_MCV_Cell -- CONST-deploy cell near the base-expansion goal.           *
  *                                                                                             *
  *    Mirror of Find_Naval_MCV_Cell: the goal is the open area, scan a window around it and     *
@@ -13637,8 +13808,17 @@ CELL HouseClass::Find_Base_MCV_Cell(void) const
 	int gx = Cell_X(goalcell);
 	int gy = Cell_Y(goalcell);
 	enum { RADIUS = 20 };
-	int bestval = -1;
-	CELL bestcell = 0;
+	// AIBOOST 01.02 (user fix 3): "развернулся mcv бот зданиями проход застроил" -
+	// prefer a CONST deploy spot that does NOT seal the ground route between the
+	// old base and the goal. Keep the few closest candidates and return the first
+	// whose CONST footprint keeps the route open. If none does, deploy at the
+	// closest anyway (a deployed base beats an MCV that wanders until the mode
+	// times out; later buildings are still route-checked while the episode lives).
+	enum { MAXCAND = 6 };
+	CELL candcell[MAXCAND];
+	CELL candblock[MAXCAND];
+	int canddist[MAXCAND];
+	int candcount = 0;
 
 	int x1 = gx - RADIUS;
 	int x2 = gx + RADIUS;
@@ -13655,13 +13835,28 @@ CELL HouseClass::Find_Base_MCV_Cell(void) const
 			CELL checkcell = Adjacent_Cell(cell, FACING_NW);
 			if (!constype->Legal_Placement(checkcell)) continue;
 			int dist = Distance(Cell_Coord(cell), goal);
-			if (bestval == -1 || dist < bestval) {
-				bestval = dist;
-				bestcell = cell;
+			// Insert into the best-MAXCAND array (sorted by distance to goal).
+			if (candcount == MAXCAND && dist >= canddist[MAXCAND - 1]) continue;
+			int pos = candcount < MAXCAND ? candcount : MAXCAND - 1;
+			while (pos > 0 && canddist[pos - 1] > dist) {
+				canddist[pos] = canddist[pos - 1];
+				candcell[pos] = candcell[pos - 1];
+				candblock[pos] = candblock[pos - 1];
+				pos--;
 			}
+			canddist[pos] = dist;
+			candcell[pos] = cell;
+			candblock[pos] = checkcell;
+			if (candcount < MAXCAND) candcount++;
 		}
 	}
-	return(bestcell);
+
+	for (int i = 0; i < candcount; i++) {
+		if (Base_Expansion_Route_Kept(candblock[i])) {
+			return(candcell[i]);
+		}
+	}
+	return(candcount > 0 ? candcell[0] : 0);
 }
 
 
@@ -13723,8 +13918,15 @@ void HouseClass::AI_Base_Expansion(void)
 		bst.Starved = starved;
 		if (starved) {
 			if (bst.StarvedScans < 1000) bst.StarvedScans++;
+			// AIBOOST 01.02 (user fix 3): bound the harvester-clear wait - the
+			// 02.01 10:44-10:51 houses 14/15 sat 7+ min in "harvesters still
+			// clearing land" because the cleared count kept creeping up (trucks
+			// mining + buildings consuming make it oscillate), so the 45 s
+			// plateau alone never came. StarvedSinceMs caps the wait at 90 s.
+			if (bst.StarvedSinceMs == 0) bst.StarvedSinceMs = now;
 		} else {
 			bst.StarvedScans = 0;
+			bst.StarvedSinceMs = 0;
 		}
 		// AIBOOST 01.01 (user fix 2): track how much buildable land the zones offer.
 		// Harvesters mining ore deplete the overlay and RAISE this count, so a growing
@@ -13767,13 +13969,19 @@ void HouseClass::AI_Base_Expansion(void)
 			}
 		}
 		if (bst.Goal != 0 && (bst.Failed || bst.MCVDeployMode)) {
-			CELL oldtarget = bst.TargetCell;
-			bst.TargetCell = Find_Base_MCV_Cell();
-			if (AILog.IsEnabled() && bst.TargetCell != oldtarget) {
-				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
-					"house %d: base expansion MCV deploy target cell=%d (goal=%d, %s)",
-					(int)ID, (int)bst.TargetCell, (int)bst.Goal,
-					bst.TargetCell != 0 ? "routed" : "no legal CONST spot near goal");
+			// AIBOOST 01.02 (user fix 3): commit to the first found deploy cell.
+			// Re-scanning every 1.5 s made the target flip (3297 <-> 0) whenever
+			// the MCV or a unit stood on a candidate, and the MCV shuttled between
+			// the old base and the goal without ever deploying (the 02.01
+			// 10:44-10:49 loop). Keep the target until the mode ends; if none is
+			// found yet, retry on the next scan.
+			if (bst.TargetCell == 0) {
+				bst.TargetCell = Find_Base_MCV_Cell();
+				if (AILog.IsEnabled() && bst.TargetCell != 0) {
+					AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+						"house %d: base expansion MCV deploy target cell=%d (goal=%d, routed)",
+						(int)ID, (int)bst.TargetCell, (int)bst.Goal);
+				}
 			}
 		}
 	}
@@ -13804,7 +14012,12 @@ void HouseClass::AI_Base_Expansion(void)
 			// AND (b) an OUTWARD chain cell actually exists (dist > Radius, legal,
 			// proximate), so the first silo steps the frontier instead of filling the
 			// base. Otherwise wait - the normal build path keeps using new cleared land.
-			bool plateaued = (long)(now - bst.ClearedGrowthMs) >= 45000;
+			// AIBOOST 01.02 (user fix 3): the wait is BOUNDED - 90 s since the
+			// first starved scan even if the cleared count keeps creeping (see
+			// StarvedSinceMs above); the 45 s plateau alone never came for the
+			// 02.01 10:44-10:51 houses 14/15 and they sat idle 7+ min.
+			bool plateaued = (long)(now - bst.ClearedGrowthMs) >= 45000
+				|| (bst.StarvedSinceMs != 0 && (long)(now - bst.StarvedSinceMs) >= 90000);
 			if (!plateaued || !bst.ChainCellReady) {
 				return;
 			}
@@ -13814,6 +14027,7 @@ void HouseClass::AI_Base_Expansion(void)
 			bst.Anchor = Center;
 			bst.ModeStartMs = now;
 			bst.ChainMaxPlants = 12;
+			bst.ChainStartDist = Distance(Center, bst.Goal);
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
 					"house %d: base expansion chain started (attempt %d, up to %d ore silos toward open area, goal=%d)",
@@ -13832,13 +14046,21 @@ void HouseClass::AI_Base_Expansion(void)
 					(int)Distance(Center, bst.Goal), (int)Center, (int)Radius);
 			}
 		}
-		if (bst.ChainCount >= bst.ChainMaxPlants || (long)(now - bst.ModeStartMs) > 360000) {
+		// AIBOOST 01.02 (user fix 3): dead-end walk detection - if 6+ silos landed
+		// and the goal is still ~as far away, the chain is not opening a route
+		// (blocked pass / wrong direction); fail over to the MCV fallback instead
+		// of spending the whole 12-silo budget sealing ground.
+		bool stalled = bst.ChainCount >= 6
+			&& (long)Distance(Center, bst.Goal) * 10 >= (long)bst.ChainStartDist * 9;
+		if (stalled || bst.ChainCount >= bst.ChainMaxPlants || (long)(now - bst.ModeStartMs) > 360000) {
 			bst.Failed = true;
 			bst.Active = false;
 			bst.ModeStartMs = now;
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "house %d: base expansion chain %s -> MCV fallback",
-					(int)ID, bst.ChainCount >= bst.ChainMaxPlants ? "exhausted" : "timed out");
+					(int)ID,
+					stalled ? "stalled (no progress toward goal)"
+					: bst.ChainCount >= bst.ChainMaxPlants ? "exhausted" : "timed out");
 			}
 			// fall through to MCV mode
 		} else {

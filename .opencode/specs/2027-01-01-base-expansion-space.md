@@ -136,3 +136,58 @@ Files: HOUSE.CPP (state fields, `Count_Clear_Cells_In_Zone`, `Find_Base_Chain_Ce
 outward + no-Active, scan clear-tracking + ChainCellReady cache, chain-start plateau
 gate, AI_Building queue gate), HOUSE.H (declaration). Build Release|Win32 0 errors,
 DLL 1,599,488 bytes deployed, hashes match.
+
+## 7. FIX 3 (user, game 02.01 10:43-10:51): "MCV развернулся, проход застроили, silo внутри базы"
+
+User (RU): «развернулся mcv бот зданиями проход застроил, а внутри базы натыкал silo,
+в этом нет смысла, их смысл ставить чтобы узкой проход дорожкой пройти». Two rules:
+(1) silos exist ONLY as an outward walking path through the narrow pass - never base
+interior; (2) neither silos nor ordinary buildings nor the MCV-deployed CONST may seal
+the ground route.
+
+Log evidence (02.01): house 13 chain 10:43:30 walked 12 silos outward (dist 914->407),
+exhausted -> MCV mode; MCV target oscillated 3297<->0 for 5+ min (`Find_Base_MCV_Cell`
+returned 0 whenever the routed MCV itself blocked a CONST anchor, and
+`AI_Base_Expansion` re-scanned every 1.5 s -> `Goto_Clear_Spot` shuttle loop). Houses
+14/15 sat 7+ min in "harvesters still clearing land" - the cleared count oscillated
+42-54 (trucks mine + buildings consume) so the 45 s plateau never fired and the chain
+never started. Meanwhile ordinary buildings and the CONST deployment sealed the pass.
+
+Fix:
+
+- **Bounded harvester wait.** New `StarvedSinceMs` (first starved scan of the episode).
+  Chain-start gate = 45 s plateau OR 90 s since starvation started - kills the infinite
+  "harvesters still clearing land" stall.
+- **MCV target hysteresis.** `TargetCell` is computed ONLY while it is 0 (commit to the
+  first found deploy cell; never re-oscillate). Removes the 3297<->0 shuttle loop.
+- **Route-kept flood fill (`Base_Expansion_Route_Kept`).** New check: flood from the
+  goal over ground-passable cells (`Is_Clear_To_Move(SPEED_TRACK, true, false)`) with
+  the candidate's 3x3 window blocked; success = the flood still reaches the base
+  doorstep (cells adjacent to our buildings). Baseline flood distinguishes "candidate
+  seals the pass" (reject) from "goal was already cut off" (vacuous, allow). Static
+  scratch arrays, single-threaded game loop, 128x128 map.
+- **Chain cells are path steps.** `Find_Base_Chain_Cell` keeps the 5 best outward
+  candidates (dist > Radius, legal, proximate) and returns the first that keeps the
+  route open; if every outward step would seal the pass it returns 0 - the chain waits
+  instead of packing the pass. `Find_Build_Location` NEVER falls through to the generic
+  scan with a silo while an episode is live (`!GiveUp && Goal != 0`): a silo is either
+  an outward route-kept step or not placed at all (kills "внутри базы натыкал silo",
+  including the starved wait phase and the generic storage-demand silo path).
+- **Ordinary buildings respect the route during the episode.** Relief-mode check in
+  `Find_Build_Location` refuses any zone cell whose placement would cut the goal side
+  off from the base; relief is live while `Active || Starved || Failed || MCVDeployMode
+  || BuildMCV || MCVPending` (the starved wait phase included) and not `GiveUp`.
+- **MCV deploy spot is route-checked too.** `Find_Base_MCV_Cell` keeps the 6 closest
+  CONST candidates and prefers the first whose CONST placement keeps the route open;
+  falls back to the closest (a deployed base beats a wandering MCV; later buildings are
+  still route-checked).
+- **Dead-end chain detection.** `ChainStartDist` snapshot; if 6+ silos landed and the
+  goal is still >= 90% as far, the chain fails over to the MCV fallback instead of
+  spending the whole 12-silo budget on a walk that goes nowhere.
+
+Files: HOUSE.CPP (state fields `StarvedSinceMs`/`ChainStartDist`, flood-fill statics +
+`Base_Expansion_Flood_TouchesBase`, `Base_Expansion_Route_Kept`, rewritten
+`Find_Base_Chain_Cell`/`Find_Base_MCV_Cell`, `Find_Build_Location` no-fall-through +
+relief gate, scan-block StarvedSinceMs + MCV hysteresis, chain-start bounded wait,
+stall detection), HOUSE.H (`Base_Expansion_Route_Kept` declaration). HouseClass layout
+still frozen (module statics only).
