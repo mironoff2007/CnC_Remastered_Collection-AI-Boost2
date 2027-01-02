@@ -2940,36 +2940,41 @@ static CELL s_FarmGem[HOUSE_COUNT] = {};
 static int  s_FarmHarv[HOUSE_COUNT] = {};
 
 // AIBoost 01.01 (user): tank fire micro-maneuver state, per house, per match.
-// A stationary bot tank that has a legal object TarCom but cannot fire YET
-// (turret still rotating: FIRE_ROTATING / FIRE_FACING, UNIT.CPP:5155/5174)
-// gets the player's "click the ground" jitter: phase A clears the target and
-// queues a 1-cell MOVE toward the enemy, phase B (2 ticks later) puts the
-// enemy back and re-issues MISSION_ATTACK - restarting the mission state
-// machine (Commence resets Timer=0/Status=0, MISSION.CPP:351-352) and
-// repositioning the tank one step. See LLMStrategist_UnitMicroTick for the
-// full pipeline. Each slot holds its unit through the 36-tick cooldown so the
-// same tank cannot flap; slot validation follows the g_HarvGuard pattern
-// (StratObjectAlive + ID + house). Reset on every new match.
-static const int  STRAT_MICRO_SLOTS        = 8;
-// AIBoost 02.01 (user: "не заметил ... чтобы они куда-то переключались" - make
-// the jitter visible): the pause grew from the original 1-2 ticks to 12 (~0.8 s
-// at TICKS_PER_SECOND=15) and the step to 2 cells toward the enemy (fallback 1
-// cell) - the tank now visibly halts, repositions and re-attacks. Trade-off
-// accepted: the first shot is delayed by the pause length.
-static const long STRAT_MICRO_PAUSE_FRAMES = 12;	// visible pause (phase A -> B)
-static const long STRAT_MICRO_COOLDOWN     = 36;	// per-unit cooldown (30-45 range)
+// Round 3 (02.01, user: "у всех пауза, потом выстрел, тыкаешь на другого врага,
+// потом обратно, снова синхронный выстрел ... визуально это хорошо читается"):
+// the micro is now a HOUSE-LEVEL GROUP order, reproducing the human player's
+// group maneuver. When ANY stationary attack tank of the house is delayed
+// (turret rotating / barrel off: FIRE_ROTATING / FIRE_FACING), EVERY eligible
+// tank gets the same tick's jitter: target cleared, 1-2-cell step toward its
+// own enemy, MISSION_MOVE; 12 ticks later (~0.8 s) the whole group resumes in
+// ONE tick (Assign_Target(saved) + MISSION_ATTACK) -> one synchronized volley.
+// The house then cools down (~6 s) before the next group. Slots hold the
+// paused members only; validation follows the g_HarvGuard pattern (alive +
+// ID + house). Reset on every new match.
+static const int  STRAT_MICRO_SLOTS          = 16;	// group cap (a wave can exceed 8)
+static const long STRAT_MICRO_PAUSE_FRAMES   = 12;	// visible pause (phase A -> B, ~0.8 s)
+static const long STRAT_MICRO_GROUP_COOLDOWN = 90;	// house cooldown between group volleys (~6 s)
 
 struct StratUnitMicro {
 	UnitClass* unit;			// live pointer; validated via StratObjectAlive + ID + house
 	int         unitId;			// owner unit ID (pointer-reuse guard)
 	TARGET      target;			// saved enemy target (object target, never a cell)
 	int         targetId;		// saved target's ID (log-only; survives a mid-pause death)
-	int         phase;			// 0 = idle (or cooling down), 1 = paused, waiting to re-attack
-	long        pauseFrame;		// frame at which phase B re-issues the attack order
-	long        coolFrame;		// no new micro for this unit before this frame
-	StratUnitMicro() : unit(NULL), unitId(0), target(TARGET_NONE), targetId(0), phase(0), pauseFrame(0), coolFrame(0) {}
+	int         phase;			// 0 = free, 1 = paused group member, waiting to re-attack
+	StratUnitMicro() : unit(NULL), unitId(0), target(TARGET_NONE), targetId(0), phase(0) {}
 };
 static StratUnitMicro g_UnitMicro[HOUSE_COUNT][STRAT_MICRO_SLOTS];
+
+// House-level group state: the whole eligible tank group pauses and resumes in
+// lockstep (one synchronized volley), then the house cools down before the
+// next group micro (the group rhythm replaces the old per-unit cooldown).
+struct StratMicroGroup {
+	long resumeFrame;	// frame the whole group resumes (0 = no active group pause)
+	long coolUntil;		// no new group micro before this frame
+	int  count;			// tanks in the current group (log-only)
+	StratMicroGroup() : resumeFrame(0), coolUntil(0), count(0) {}
+};
+static StratMicroGroup g_MicroGroup[HOUSE_COUNT];
 
 void LLMStrategist_NewMatch(void)
 {
@@ -3032,6 +3037,7 @@ void LLMStrategist_NewMatch(void)
 		for (int k = 0; k < STRAT_MICRO_SLOTS; k++) {
 			g_UnitMicro[i][k] = StratUnitMicro();
 		}
+		g_MicroGroup[i] = StratMicroGroup();
 	}
 	{
 		std::lock_guard<std::mutex> lock(g_MailboxMutex);
@@ -3789,36 +3795,34 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 
 //----------------------------------------------------------------------------
 // AIBoost 01.01 (user): tank fire micro-maneuver "click the ground, shoot".
-// User: "клик по земле (Force-Fire / Move-Stop) -> через 1-2 тика вернуть
-// Assign_Target на врага с MISSION_ATTACK", чтобы ускорить первый выстрел,
-// обойти задержку наведения/разворота или сбросить застывшее состояние атаки.
+// Round 3 (02.01, user): the human player's group maneuver is visible and
+// readable - "у всех пауза, потом выстрел, тыкаешь на другого врага, потом
+// обратно, снова синхронный выстрел". The bot's tanks now do the same at the
+// HOUSE level: one group order per house, everyone pauses together, steps,
+// and resumes together -> one synchronized volley.
 //
 // Engine pipeline (all verified in code):
 //  * A stationary bot tank with a legal object TarCom may fail to fire yet:
 //    UnitClass::Can_Fire returns FIRE_ROTATING (UNIT.CPP:5155 - turret still
 //    tracking, non-homing shell) or FIRE_FACING (:5174 - barrel >= 8 steps
-//    off), and a stale attack state (old NavCom / DesiredFacing / mission
-//    status) can leave it sitting without firing at all. Force-fire is not
-//    an option: Assign_Target onto a ground cell is FIRE_CANT for
-//    non-anti-ground weapons (TECHNO.CPP:3286).
-//  * The player's fix is a jitter: move-stop for 1-2 ticks, then re-target.
-//    We do the same for the bot's tanks (Heavy/Mammoth/Medium):
-//      Phase A (tick T):    Assign_Target(TARGET_NONE) + Assign_Destination(1-2
-//                           cells toward the enemy) + Assign_Mission(MISSION_MOVE)
-//      Phase B (tick T+12): Assign_Target(saved enemy) + Assign_Mission(MISSION_ATTACK)
-//    (AIBoost 02.01: the pause grew from the original 1-2 ticks to 12 and the
-//    step to 2 cells so the jitter is visible in game - the user did not notice
-//    the 2-tick / 1-cell version at all.)
+//    off). When ANY such tank exists, the group is "about to fire but not in
+//    sync" - the player's cue to click and re-sync everyone.
+//  * Phase A (tick T, ALL eligible tanks in the SAME tick):
+//    Assign_Target(TARGET_NONE) + Assign_Destination(1-2 cells toward the
+//    tank's OWN enemy) + Assign_Mission(MISSION_MOVE). Tanks that could fire
+//    this tick also join: the synchronized volley is the point.
+//  * Phase B (tick T+12, ONE tick for the whole group):
+//    Assign_Target(saved enemy) + Assign_Mission(MISSION_ATTACK) for every
+//    member -> the Mission_Attack state machine restarts (Commence resets
+//    Timer=0/Status=0, MISSION.CPP:351-352) and the house fires together.
 //    MISSION_MOVE is picked up by Commence() on the next tick (the tank is
-//    stationary - UNIT.CPP:443) and steps toward the neighbour cell; the
-//    re-issued ATTACK restarts the Mission_Attack state machine (Commence
-//    resets Timer=0/Status=0 - MISSION.CPP:351-352), and Approach_Target
-//    recomputes the firing position when needed (FOOT.CPP:939 - the NavCom
-//    was cleared on arrival, DRIVE.CPP:862-866).
-//  * Safety: this is a Move+Stop, NOT a force-fire - during the pause the
-//    tank fires nothing (no friendly fire). Arm (rearm timer) is never
-//    touched: the micro is only issued when Arm == 0, so a reload is never
-//    interrupted.
+//    stationary - UNIT.CPP:443); Approach_Target recomputes the firing
+//    position when needed (FOOT.CPP:939 - the NavCom was cleared on arrival,
+//    DRIVE.CPP:862-866).
+//  * Safety: Move+Stop, NOT force-fire - during the pause no tank fires (no
+//    friendly fire). Arm (rearm timer) is never touched: the micro is only
+//    issued when Arm == 0. House cooldown ~6 s between volleys; slot cap 16;
+//    Team / amphib-boarding / harv-guard units are skipped.
 //  * Runs WITHOUT the LLM: called from the HouseClass::AI !IsHuman block,
 //    outside the Rule.AIUseLLM gate.
 //----------------------------------------------------------------------------
@@ -3897,75 +3901,88 @@ void LLMStrategist_UnitMicroTick(HouseClass* house)
 
 	long frame = Frame;
 	StratUnitMicro* slots = g_UnitMicro[id];
-	int issued = 0;
-	int resumed = 0;
+	StratMicroGroup& grp = g_MicroGroup[id];
 
-	// Phase B first: finish any paused micro (put the enemy back + re-attack).
-	for (int k = 0; k < STRAT_MICRO_SLOTS; k++) {
-		StratUnitMicro& m = slots[k];
-		if (m.phase != 1) continue;
-		UnitClass* u = m.unit;
-		if (u == NULL || !StratObjectAlive(u) || u->ID != m.unitId || StratHouseOf(u) != house) {
-			m = StratUnitMicro();	// died during the pause: free the slot
-			continue;
+	// Phase B: the paused group resumes in ONE tick - every member gets its
+	// enemy back and MISSION_ATTACK together, so the whole house fires one
+	// synchronized volley (the player's "click target" moment).
+	if (grp.resumeFrame != 0) {
+		if (frame < grp.resumeFrame) return;	// still paused
+		int resumed = 0;
+		for (int k = 0; k < STRAT_MICRO_SLOTS; k++) {
+			StratUnitMicro& m = slots[k];
+			if (m.phase != 1) continue;
+			UnitClass* u = m.unit;
+			if (u == NULL || !StratObjectAlive(u) || u->ID != m.unitId || StratHouseOf(u) != house) {
+				m = StratUnitMicro();	// died during the pause: free the slot
+				continue;
+			}
+			if (Target_Legal(m.target) && !Is_Target_Cell(m.target)) {
+				u->Assign_Target(m.target);
+				u->Assign_Mission(MISSION_ATTACK);
+				resumed++;
+				StratLogInfo("UnitMicro: house=%d tank ID=%d resumed attack target ID=%d",
+					(int)id, (int)u->ID, m.targetId);
+			}
+			// Target died during the pause: leave the tank on its MOVE - the
+			// vanilla AI re-targets it. Free the slot either way.
+			m = StratUnitMicro();
 		}
-		if (frame < m.pauseFrame) continue;
-		if (Target_Legal(m.target) && !Is_Target_Cell(m.target)) {
-			u->Assign_Target(m.target);
-			u->Assign_Mission(MISSION_ATTACK);
-			resumed++;
-			// AIBoost 02.01: per-unit resume line (pairs with the issue line).
-			StratLogInfo("UnitMicro: house=%d tank ID=%d resumed attack target ID=%d",
-				(int)id, (int)u->ID, m.targetId);
-		}
-		// Target died during the pause: leave the tank on its 1-cell MOVE -
-		// the vanilla AI re-targets it. Keep the slot for the cooldown (anti-flap).
-		m.phase = 0;
-		m.coolFrame = frame + STRAT_MICRO_COOLDOWN;
+		grp.resumeFrame = 0;
+		grp.count = 0;
+		grp.coolUntil = frame + STRAT_MICRO_GROUP_COOLDOWN;
+		StratLogInfo("UnitMicro: house=%d GROUP resumed %d tank(s); cooldown %ld ticks",
+			(int)id, resumed, (long)STRAT_MICRO_GROUP_COOLDOWN);
+		return;
 	}
 
-	// Phase A: scan for stationary tanks that want to fire but cannot yet.
+	// House cooldown between group volleys (anti-flap; the group rhythm
+	// replaces the old per-unit cooldown).
+	if (frame < grp.coolUntil) return;
+
+	// Phase A: scan the house's stationary attack tanks ONCE. Trigger: ANY
+	// member is delayed (turret rotating / barrel off - the group is about to
+	// fire but is not in sync). Group: ALL eligible members that have a legal
+	// step - even the ones that could fire this tick, because the whole point
+	// is one synchronized pause + volley (user, 02.01: the human clicks
+	// between targets / empty ground and the tanks fire in sync).
+	UnitClass* cand[STRAT_MICRO_SLOTS];
+	bool      candDelayed[STRAT_MICRO_SLOTS];
+	int       count = 0;
+	bool      anyDelayed = false;
 	for (int i = 0; i < Units.Count(); i++) {
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
 		UnitType type = u->Class->Type;
 		if (type != UNIT_HTANK && type != UNIT_MTANK && type != UNIT_MTANK2) continue;
-		if (u->Team) continue;						// keep AI Boost teams intact
+		if (u->Team) continue;							// keep AI Boost teams intact
 		if (LLMStrategist_IsAmphibBoarder(u)) continue;	// amphib op pipeline: leave for boarding
-		if (StratIsHarvGuard(house, u)) continue;	// harvester guards stay near the harvesters
+		if (StratIsHarvGuard(house, u)) continue;		// harvester guards stay near the harvesters
 		if (u->Mission != MISSION_ATTACK) continue;
 		if (!Target_Legal(u->TarCom) || Is_Target_Cell(u->TarCom)) continue;
-		if (u->IsDriving) continue;					// only stalled (stationary) tanks
-		if (u->Arm != 0) continue;					// never interrupt a reload (FIRE_REARM)
+		if (u->IsDriving) continue;						// only stalled (stationary) tanks
+		if (u->Arm != 0) continue;						// never interrupt a reload (FIRE_REARM)
 		int primary = u->What_Weapon_Should_I_Use(u->TarCom);
 		FireErrorType fe = u->Can_Fire(u->TarCom, primary);
-		if (fe != FIRE_FACING && fe != FIRE_ROTATING) continue;	// FIRE_OK fires this tick anyway
-
-		// Already tracked (paused or cooling down)? Leave it alone.
-		bool tracked = false;
-		for (int k = 0; k < STRAT_MICRO_SLOTS; k++) {
-			if (slots[k].unit == u) { tracked = true; break; }
+		bool delayed = (fe == FIRE_FACING || fe == FIRE_ROTATING);
+		if (delayed) anyDelayed = true;
+		if (count < STRAT_MICRO_SLOTS) {
+			cand[count] = u;
+			candDelayed[count] = delayed;
+			count++;
 		}
-		if (tracked) continue;
+	}
+	if (!anyDelayed || count == 0) return;	// nobody delayed: the group is in sync / firing
 
-		// Find a free slot: an expired or dead one is reused first.
-		StratUnitMicro* m = NULL;
-		for (int k = 0; k < STRAT_MICRO_SLOTS; k++) {
-			StratUnitMicro& s = slots[k];
-			if (s.phase == 1) continue;
-			if (s.unit != NULL) {
-				bool alive = StratObjectAlive(s.unit) && s.unit->ID == s.unitId
-					&& StratHouseOf(s.unit) == house;
-				if (alive && frame < s.coolFrame) continue;	// still cooling down
-				s.unit = NULL; s.unitId = 0; s.target = TARGET_NONE;	// dead / stale: free
-			}
-			m = &s;
-			break;
-		}
-		if (m == NULL) continue;	// all slots busy or cooling
-
+	// Issue the group micro: every member with a legal step stops, steps 1-2
+	// cells toward ITS OWN enemy target, and the whole group resumes together
+	// at T+12. Slots are filled contiguously (no per-unit cooldown needed -
+	// the house cooldown is the anti-flap).
+	int used = 0;
+	for (int k = 0; k < count; k++) {
+		UnitClass* u = cand[k];
 		CELL stepCell = StratMicroNearCell(u);
-		if (stepCell == 0) continue;	// no legal step - leave the tank alone
+		if (stepCell == 0) continue;	// no legal step - leave it shooting
 
 		TARGET saved = u->TarCom;
 		ObjectClass* savedObj = ::As_Object(saved);		// log-only: target ID
@@ -3973,39 +3990,28 @@ void LLMStrategist_UnitMicroTick(HouseClass* house)
 		u->Assign_Target(TARGET_NONE);					// stop Firing_AI / turret tracking
 		u->Assign_Destination(::As_Target(stepCell));	// 1-2-cell step toward the enemy
 		u->Assign_Mission(MISSION_MOVE);					// queued; Commence() picks it up next tick
-		m->unit = u;
-		m->unitId = u->ID;
-		m->target = saved;
-		m->targetId = savedId;
-		m->phase = 1;
-		m->pauseFrame = frame + STRAT_MICRO_PAUSE_FRAMES;
-		m->coolFrame = 0;
-		issued++;
-		// AIBoost 02.01 (user: per-unit visibility): one line per micro so the
-		// jitter can be followed in aiboost-action.log without touching gameplay.
-		StratLogInfo("UnitMicro: house=%d %s tank ID=%d fire=%s -> step (%d,%d) target ID=%d resume in %ld ticks",
+
+		StratUnitMicro& m = slots[used];
+		m.unit = u;
+		m.unitId = u->ID;
+		m.target = saved;
+		m.targetId = savedId;
+		m.phase = 1;
+		used++;
+
+		UnitType type = u->Class->Type;
+		StratLogInfo("UnitMicro: house=%d %s tank ID=%d %s -> step (%d,%d) target ID=%d",
 			(int)id,
 			(type == UNIT_HTANK) ? "Mammoth" : ((type == UNIT_MTANK) ? "Heavy" : "Medium"),
-			(int)u->ID, (fe == FIRE_FACING) ? "FACING" : "ROTATING",
-			Cell_X(stepCell), Cell_Y(stepCell), savedId, (long)STRAT_MICRO_PAUSE_FRAMES);
+			(int)u->ID, candDelayed[k] ? "delayed" : "ready",
+			Cell_X(stepCell), Cell_Y(stepCell), savedId);
 	}
+	if (used == 0) return;	// nobody could step - leave the group alone
 
-	// Throttled log (30 s per house), same pattern as the harv-guard skip log.
-	static int s_MicroIssued[HOUSE_COUNT] = {};
-	static int s_MicroResumed[HOUSE_COUNT] = {};
-	static ULONG s_LastMicroLogMs[HOUSE_COUNT] = {};
-	s_MicroIssued[id] += issued;
-	s_MicroResumed[id] += resumed;
-	if (s_MicroIssued[id] > 0 || s_MicroResumed[id] > 0) {
-		ULONG nowMs = GetTickCount();
-		if ((long)(nowMs - s_LastMicroLogMs[id]) >= 30000L) {
-			s_LastMicroLogMs[id] = nowMs;
-			StratLogInfo("UnitMicro: house=%d issued=%d resumed=%d (30s window)",
-				(int)id, s_MicroIssued[id], s_MicroResumed[id]);
-			s_MicroIssued[id] = 0;
-			s_MicroResumed[id] = 0;
-		}
-	}
+	grp.resumeFrame = frame + STRAT_MICRO_PAUSE_FRAMES;
+	grp.count = used;
+	StratLogInfo("UnitMicro: house=%d GROUP pause issued=%d resume in %ld ticks",
+		(int)id, used, (long)STRAT_MICRO_PAUSE_FRAMES);
 }
 
 //----------------------------------------------------------------------------
