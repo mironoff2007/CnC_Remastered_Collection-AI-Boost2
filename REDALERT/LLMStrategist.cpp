@@ -2948,6 +2948,11 @@ static int  s_FarmHarv[HOUSE_COUNT] = {};
 // tank gets the same tick's jitter: target cleared, 1-2-cell step toward its
 // own enemy, MISSION_MOVE; 12 ticks later (~0.8 s) the whole group resumes in
 // ONE tick (Assign_Target(saved) + MISSION_ATTACK) -> one synchronized volley.
+// AIBoost 02.01 round 4 (user: "не заметил разницы" - 12 of 14 groups were a
+// single tank): besides the delayed trigger, the house runs a PERIODIC DRILL -
+// when the house cooldown is up and >= 2 eligible stationary tanks exist, ALL
+// of them drill together (no delayed tank required) -> the visible
+// synchronized pause+volley rhythm during combat.
 // The house then cools down (~6 s) before the next group. Slots hold the
 // paused members only; validation follows the g_HarvGuard pattern (alive +
 // ID + house). Reset on every new match.
@@ -3810,7 +3815,10 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 //  * Phase A (tick T, ALL eligible tanks in the SAME tick):
 //    Assign_Target(TARGET_NONE) + Assign_Destination(1-2 cells toward the
 //    tank's OWN enemy) + Assign_Mission(MISSION_MOVE). Tanks that could fire
-//    this tick also join: the synchronized volley is the point.
+//    this tick also join: the synchronized volley is the point. Round 4: a
+//    group of >= 2 drills on house-cooldown expiry WITHOUT the delayed
+//    trigger (the delayed trigger alone gave mostly single-tank groups -
+//    "не заметил разницы"); a single tank still needs to be delayed.
 //  * Phase B (tick T+12, ONE tick for the whole group):
 //    Assign_Target(saved enemy) + Assign_Mission(MISSION_ATTACK) for every
 //    member -> the Mission_Attack state machine restarts (Commence resets
@@ -3972,7 +3980,18 @@ void LLMStrategist_UnitMicroTick(HouseClass* house)
 			count++;
 		}
 	}
-	if (!anyDelayed || count == 0) return;	// nobody delayed: the group is in sync / firing
+	// AIBoost 02.01 round 4 (user: "не заметил разницы"): the delayed trigger
+	// alone almost never produced a GROUP - today's log: 12 of 14 group pauses
+	// were a SINGLE tank (the other house tanks are usually moving / reloading
+	// / in a team at that moment), i.e. indistinguishable from the round-2
+	// per-unit jitter. So the house also runs a PERIODIC DRILL: whenever the
+	// house cooldown is up and >= 2 eligible stationary tanks exist, ALL of
+	// them pause+step+volley together WITHOUT waiting for a delayed tank -
+	// the visible synchronized rhythm the user sees in human play ("у всех
+	// пауза, потом выстрел"). A single tank still needs the delayed trigger
+	// (that jitter is the original first-shot fix).
+	if (count == 0) return;
+	if (!anyDelayed && count < 2) return;	// solo tank: only when delayed
 
 	// Issue the group micro: every member with a legal step stops, steps 1-2
 	// cells toward ITS OWN enemy target, and the whole group resumes together
@@ -4010,8 +4029,12 @@ void LLMStrategist_UnitMicroTick(HouseClass* house)
 
 	grp.resumeFrame = frame + STRAT_MICRO_PAUSE_FRAMES;
 	grp.count = used;
-	StratLogInfo("UnitMicro: house=%d GROUP pause issued=%d resume in %ld ticks",
-		(int)id, used, (long)STRAT_MICRO_PAUSE_FRAMES);
+	int delayedCount = 0;
+	for (int k = 0; k < count; k++) {
+		if (candDelayed[k]) delayedCount++;
+	}
+	StratLogInfo("UnitMicro: house=%d GROUP pause issued=%d (eligible=%d delayed=%d) resume in %ld ticks",
+		(int)id, used, count, delayedCount, (long)STRAT_MICRO_PAUSE_FRAMES);
 }
 
 //----------------------------------------------------------------------------

@@ -1161,7 +1161,9 @@ void HouseClass::AI(void)
 		// fire yet (turret rotating / facing off), every eligible tank of the house
 		// pauses together (12 ticks, 1-2-cell step toward its own enemy) and
 		// resumes together with MISSION_ATTACK -> one synchronized volley, like the
-		// human player's group maneuver. Deliberately OUTSIDE the Rule.AIUseLLM
+		// human player's group maneuver. With >= 2 eligible stationary tanks the house
+		// drills them on cooldown expiry without waiting for a delayed tank (periodic
+		// drill). Deliberately OUTSIDE the Rule.AIUseLLM
 		// gate below: the jitter must work even with the LLM disabled. Slot-capped
 		// and cooldown-throttled internally (see LLMStrategist_UnitMicroTick).
 		LLMStrategist_UnitMicroTick(this);
