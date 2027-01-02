@@ -1,6 +1,6 @@
 # SPEC: Танковая волна бьёт группой — общий штурм у waypoints + удержание резерва
 
-- **Status:** COMPLETE (раунд 2: 01.01.2027 — синхронный групповой штурм вместо ring+gate; сборка OK, деплой после закрытия игры)
+- **Status:** COMPLETE (раунд 4: 02.01.2027 — настоящий attack-move к ОБЩЕЙ точке сбора вместо MISSION_ATTACK; сборка OK, деплой сверен)
 - **Date:** 2027-01-01
 - **Repo:** CnC_Remastered_Collection-AI-Boost2 (мод AIBoost, RedAlert.dll)
 
@@ -133,3 +133,77 @@ GUARD_AREA у базы получают только домашние резер
 Волна выходит батчем ≥ AITankWaveMin, идёт и дерётся группой (attack-move),
 новые танки не подкидываются по одному; в логе нет цикла
 `holding → wave away → holding` с отзывами марширующих.
+
+---
+
+## 7. РАУНД 4 (02.01, лог сессии 23:50→00:03): причина найдена — MISSION_ATTACK НЕ является attack-move; настоящий attack-move к ОБЩЕЙ точке
+
+### 7.1 Истинная причина растянутой цепи (подтверждена кодом движка)
+
+Раунды 2–3 починили shuttle и поштучную подпитку, но оставили неверный приказ.
+В этом движке `MISSION_ATTACK` (DEFINES.H:1010-1041) означает «атакуй
+БЛИЖАЙШЕГО врага», и каждый юнит затем сам выбирает СВОЮ огневую клетку через
+`Approach_Target` (UnitClass::Approach_Target UNIT.CPP:5577 →
+DriveClass::Approach_Target): танки расходятся цепочкой по разным клеткам
+подхода и приходят/дерутся по одному. Comment раунда 2 «MISSION_ATTACK =
+attack-move» был неверной предпосылкой.
+
+Настоящий attack-move движка — это `MISSION_MOVE` к ОБЩЕЙ точке + флаг
+`AttackMove = 1` + `RememberedNavCom = dest`: именно так его строит
+обработчик MEGAMISSION (EVENT.CPP:753-793) для player-команды. Прямой
+`Assign_Mission(MISSION_ATTACKMOVE)` из кода мода НЕ конвертируется
+(конвертация живёт только в event-пути), поэтому флаги выставляются вручную.
+Механика флага: TechnoClass::AI (TECHNO.CPP:2642-2758) — цель в пределах
+THREAT_RANGE захватывается на ходу (`AttackMoveEnterAttackMode`), после гибели
+цели `FootClass::Mission_Attack` (FOOT.CPP:606-610) возвращает юнит к
+`AttackMoveEnterMoveMode` → движение к RememberedNavCom; прибытие/потеря пути →
+`ResetAttackMove` + idle (FOOT.CPP:503-529). Флаг сбрасывает ТОЛЬКО
+`ResetAttackMove` (TECHNO.CPP:7775-7811) — устаревший RememberedNavCom после
+переназначения тянул бы юнит на старую точку (механизм shuttle раунда 2).
+
+### 7.2 Что сделано (REDALERT/LLMStrategist.cpp)
+
+**F1 — helper `StratAttackMove(u, dest)`**: `ResetAttackMove(0)` →
+`Assign_Target(TARGET_NONE)` → `Assign_Destination(dest)` →
+`Assign_Mission(MISSION_MOVE)` → `AttackMove = 1` → `RememberedNavCom = dest`.
+Порядок повторяет переходы самого движка (AttackMoveEnterMoveMode +
+MEGAMISSION-конверсия); сброс флага ВСЕГДА первым — никакого stale-состояния.
+
+**F2 — ОБЩАЯ точка сбора `rushDest`**: клетка rushTgt
+(`::As_Target(As_Cell(rushTgt))`, TARGET.CPP:496 — клеточная цель валидна даже
+после гибели объекта, волна не растворяется в среднем марше), фолбэк —
+flank/window waypoint. Вся волна получает ОДИН И ТОТ ЖЕ attack-move в ОДИН И
+ТОТ ЖЕ тик к ОДНОЙ И ТОЙ ЖЕ клетке: марш плотной группой, огонь на ходу по
+всему в THREAT_RANGE, сходка в общей точке.
+
+**F3 — hold-ветка не трогает attack-move юниты**: `if (u->AttackMove) continue;`
+сразу после MISSION_ATTACK-skip — отозвать/переназначить marcher теперь
+невозможно в принципе (шuttle исключён механически). Bridgehead-юниты за
+водной преградой получают `StratAttackMove(rushDest)` вместо
+Assign_Target+MISSION_ATTACK; дальние марширующие (>10 от базы) —
+attack-move на waypoint (огонь на ходу) вместо слепого MOVE.
+
+**F4 — engagedCount считает attack-move как бой**: условие
+`(MISSION_ATTACK && legal TarCom) || (AttackMove && legal RememberedNavCom)`.
+Без этого волна в attack-move (Mission == MISSION_MOVE) считалась бы «не в
+бою», и reserve hold не срабатывал бы, пока вся волна уже ушла (потеря
+резерв-удадержания раунда 3).
+
+**F5 — диспетч без churn**: engaged-дуэлянты не трогаются (R3); юниты уже в
+attack-move к ТЕКУЩЕМУ rushDest пропускаются (захваченные по пути цели не
+сбрасываются); смена rushTgt → новая rushDest → приказ переиздаётся.
+Фолбэк при `Rule.AttackMoveCommandAllowed == 0` (по умолчанию 1,
+RULES.H:375): обычный MOVE к общей точке — всё равно без fan-out.
+
+**Лог**: `wave away ... [group attack-move]` (маркер новой ветки, троттл 30 с).
+
+### 7.3 Верификация
+
+- Сборка: MSBuild Release|Win32 REDALERT\RedAlert.vcxproj → 0 errors,
+  WorkshopContent\AIBoost\Data\RedAlert.dll.
+- Деплой: %USERPROFILE%\Documents\CnCRemastered\Mods\Red_Alert\AIBoost2\Data\
+  (игра закрыта; DLL+PDB, 1600512 bytes, 02.01.2027 05:56 — размеры/время
+  сверены со сборкой).
+- В игре/логе: `wave away ... [group attack-move]`; танки выходят и
+  сходятся в точку ЦЕПЬЮ НЕ РАСТЯГИВАЯСЬ, в бой входят группой; в
+  aiboost-action.log нет возвратов marchers на базу во время hold.

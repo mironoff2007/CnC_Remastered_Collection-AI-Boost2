@@ -4398,6 +4398,36 @@ static void StratWallBreach(HouseClass* house)
 }
 
 //----------------------------------------------------------------------------
+// AIBoost 02.01 (SPEC 2027-01-01 tank-wave group attack, round 4): issue the
+// engine's REAL attack-move order to one unit - the group order the tank wave
+// needs. MISSION_ATTACK is NOT attack-move: it means "attack the nearest
+// enemy" and every unit then picks its OWN firing cell via Approach_Target
+// (UnitClass::Approach_Target -> DriveClass::Approach_Target), fanning the
+// wave out into a stretched chain that arrives and fights one tank at a time.
+// Attack-move instead = MISSION_MOVE toward a COMMON destination + the
+// AttackMove flag + RememberedNavCom - exactly what the MEGAMISSION
+// player-input handler builds (EVENT.CPP:753-793). A direct
+// Assign_Mission(MISSION_ATTACKMOVE) is never converted (the conversion lives
+// in the event path only), so the flag has to be set by hand. While the flag
+// is up the unit advances on the shared destination, stops to shoot whatever
+// comes within THREAT_RANGE (TechnoClass::AI, TECHNO.CPP:2642-2758) and snaps
+// back to the destination when its target dies (FootClass::Mission_Attack ->
+// AttackMoveEnterMoveMode, FOOT.CPP:606-610). Only ResetAttackMove clears the
+// flag, so it is ALWAYS called first here: a stale RememberedNavCom would
+// drag the unit back to an old destination after any later reassignment (the
+// round-2 shuttle mechanism).
+//----------------------------------------------------------------------------
+static void StratAttackMove(UnitClass* u, TARGET dest)
+{
+	u->ResetAttackMove(0);			// clear any stale attack-move state
+	u->Assign_Target(TARGET_NONE);	// fresh start: no fixed target
+	u->Assign_Destination(dest);	// NavCom = the common destination
+	u->Assign_Mission(MISSION_MOVE);
+	u->AttackMove = 1;
+	u->RememberedNavCom = dest;
+}
+
+//----------------------------------------------------------------------------
 // Tank-rush orders. Guard tanks (g_HarvGuard) stay behind to protect our
 // harvesters; the rest of the wave strikes the LLM-chosen ground_target once
 // enough tanks are ready.
@@ -4425,9 +4455,13 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 	// Count the free wave-eligible vehicles (same filter as the dispatch loop).
 	// AIBoost 01.01 (user: "доходят по одному и их легко по одному расстреливать,
 	// надо держать их группой"): engagedCount tracks the vehicles ALREADY
-	// committed to the fight (MISSION_ATTACK with a legal target) - that is
-	// the main wave. The rest is the reserve, which must not be fed into the
-	// battle one tank at a time (see the reserve hold below).
+	// committed to the fight - that is the main wave. The rest is the reserve,
+	// which must not be fed into the battle one tank at a time (see the reserve
+	// hold below). AIBoost 02.01 (round 4): committed = dueling (MISSION_ATTACK
+	// with a legal target) OR under the group attack-move order (AttackMove flag
+	// + a legal RememberedNavCom) - the wave marches with Mission == MISSION_MOVE
+	// now, so the old MISSION_ATTACK test alone undercounts it and the reserve
+	// hold would fire while the whole wave is already away.
 	int readyCount = 0;
 	int engagedCount = 0;
 	for (int i = 0; i < Units.Count(); i++) {
@@ -4440,7 +4474,10 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 			type == UNIT_MRJ || type == UNIT_MGG || type == UNIT_TRUCK) continue;
 		if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
 		if (LLMStrategist_IsAmphibBoarder(u)) continue;	// boarding / staged for an LST (amphib op)
-		if (u->Mission == MISSION_ATTACK && Target_Legal(u->TarCom)) engagedCount++;
+		if ((u->Mission == MISSION_ATTACK && Target_Legal(u->TarCom)) ||
+			(u->AttackMove && Target_Legal(u->RememberedNavCom))) {
+			engagedCount++;
+		}
 		readyCount++;
 	}
 	int reserveCount = readyCount - engagedCount;
@@ -4539,6 +4576,17 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 		if (enemyHarv != NULL) rushTgt = enemyHarv->As_Target();
 	}
 
+	// AIBoost 02.01 (SPEC 2027-01-01 R4): the COMMON attack-move destination
+	// for the whole wave - the rush target's cell, fallback the flank waypoint.
+	// A CELL target (not the object target) is used on purpose: it stays valid
+	// even if the object dies, so the wave never dissolves mid-march when its
+	// designated target drops - it keeps converging on the shared cell and the
+	// threat scan re-acquires whatever is there. Every tank attack-moves to
+	// THIS cell: they advance together, stop to shoot whatever comes within
+	// THREAT_RANGE and fight as a group instead of fanning out into the
+	// one-by-one chain the MISSION_ATTACK order produced.
+	TARGET rushDest = (rushTgt != TARGET_NONE) ? ::As_Target(As_Cell(rushTgt)) : waypointTgt;
+
 	// Wave not ready yet: hold the FREE home-side vehicles at our base so they
 	// mass instead of feeding into the enemy one by one. Units already committed
 	// to an attack keep fighting - no pointless recall mid-duel.
@@ -4574,12 +4622,21 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 			if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
 			if (LLMStrategist_IsAmphibBoarder(u)) continue;	// boarding / staged for an LST (amphib op)
 			if (u->Mission == MISSION_ATTACK) continue;
+			// AIBoost 02.01 (SPEC 2027-01-01 R4): a unit under the group
+			// attack-move order IS the committed wave - the hold branch must
+			// NEVER touch it (round 2 shuttle bug: recalling marchers home).
+			// It keeps advancing on the common destination while the reserve
+			// holds at base; the engine clears the flag on arrival / when the
+			// path is gone, and only then can this branch re-order the unit.
+			if (u->AttackMove) continue;
 			if (StratUnitSide(house, u) != SIDE_HOME) {
 				// Across the barrier: keep pushing, never walk back home.
 				across++;
 				if (rushTgt != TARGET_NONE) {
-					u->Assign_Target(rushTgt);
-					u->Assign_Mission(MISSION_ATTACK);
+					// AIBoost 02.01 R4: group attack-move to the common
+					// destination instead of a per-tank MISSION_ATTACK (the
+					// fan-out chain the 02.01 log shows).
+					StratAttackMove(u, rushDest);
 				}
 				continue;
 			}
@@ -4594,7 +4651,13 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 			// time. Only the home-side reserve (near our base) holds here.
 			CELL hc2 = Coord_Cell(u->Center_Coord());
 			if (StratCellGridDist(Cell_X(hc2), Cell_Y(hc2), hx, hy) > 10) {
-				if (u->Mission != MISSION_MOVE || u->NavCom != waypointTgt) {
+				// AIBoost 02.01 R4: a marcher away from base advances WITH
+				// fire on the move (attack-move to the waypoint) instead of a
+				// dumb MOVE. Units already under an attack-move order were
+				// skipped above, so this only fires once per flag-clear cycle.
+				if (Rule.AttackMoveCommandAllowed) {
+					StratAttackMove(u, waypointTgt);
+				} else if (u->Mission != MISSION_MOVE || u->NavCom != waypointTgt) {
 					u->Assign_Destination(waypointTgt);
 					u->Assign_Mission(MISSION_MOVE);
 				}
@@ -4631,29 +4694,36 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 	ULONG nowMs = GetTickCount();
 	if ((long)(nowMs - lastTgtLogMs) >= 30000L) {
 		lastTgtLogMs = nowMs;
-		StratLogInfo("TankRush: house=%d wave away - %d tanks ready, ground_target=%s%s",
+		StratLogInfo("TankRush: house=%d wave away - %d tanks ready, ground_target=%s%s%s",
 			(int)house->ID, readyCount, d.ground_target.c_str(),
 			(smallMap && truckTgt != TARGET_NONE) ? " [small-map: hunting ore trucks]" :
-			(smallMap ? " [small-map: base attack via window]" : ""));
+			(smallMap ? " [small-map: base attack via window]" : ""),
+			Rule.AttackMoveCommandAllowed ? " [group attack-move]" : " [shared-destination move]");
 	}
 
 	// AIBoost 01.01 (user: "бот отправляет танки и они растягиваются сильно,
 	// доходят по одному и их легко по одному расстреливать, надо держать их
-	// группой"; round 2: "все равно до моей базы доезжали по одному").
+	// группой"; round 2: "все равно до моей базы доезжали по одному"; round 4
+	// 02.01: "надо их держать группой" - the wave STILL stretched out).
 	//
-	// SYNCHRONIZED GROUP CHARGE. The first attempt (ring + attack gate at the
-	// waypoint) failed in the field (15:35 match): the "group attack" line
-	// NEVER fired - the gate never opened, because every death / temporary
-	// engage fired the reserve hold and the hold branch recalled the ring
-	// tanks home (the wave shuttled); and the ring itself sat inside the
-	// defender's gun range, so the assembling tanks were shot one at a time.
+	// ROOT CAUSE (found 02.01): MISSION_ATTACK is NOT attack-move in this
+	// engine - it is "attack the NEAREST enemy", and every tank then picks its
+	// OWN firing cell via Approach_Target (UnitClass::Approach_Target ->
+	// DriveClass::Approach_Target), so the wave fans out into a stretched
+	// chain and arrives / fights one tank at a time. Rounds 2-3 fixed the
+	// shuttle and the reserve hold, but kept the fan-out order.
 	//
-	// Now the whole wave gets the SAME attack order in the SAME tick:
-	// MISSION_ATTACK is attack-move - the tanks advance together, stop to
-	// shoot whatever blocks them (walls, guns, units) and converge on the
-	// common target as a group. No waiting under the guns, no lone peels,
-	// no shuttle. Tanks whose target died fall through the engaged-skip and
-	// rejoin the group on the fresh rushTgt.
+	// SYNCHRONIZED GROUP CHARGE, round 4: the engine's REAL attack-move -
+	// MISSION_MOVE to a COMMON destination cell + AttackMove=1 +
+	// RememberedNavCom=dest, exactly what the MEGAMISSION player-input handler
+	// builds (EVENT.CPP:753-793). The whole wave gets the SAME order toward the
+	// SAME cell in the SAME tick: the tanks advance together, stop to shoot
+	// whatever comes within THREAT_RANGE (TechnoClass::AI, TECHNO.CPP:2642-
+	// 2758) and snap back to the shared destination when a target dies
+	// (FootClass::Mission_Attack -> AttackMoveEnterMoveMode). No waiting under
+	// the guns, no lone peels, no shuttle, no firing-cell fan-out. Tanks whose
+	// target died fall through the engaged-skip and rejoin the group on the
+	// fresh rushDest.
 	for (int i = 0; i < Units.Count(); i++) {
 		UnitClass* u = Units.Ptr(i);
 		if (!StratObjectAlive(u) || StratHouseOf(u) != house) continue;
@@ -4666,18 +4736,24 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 		if (!StratIsCombatVehicle(type) && type != UNIT_JEEP) continue;
 		// AIBoost 01.01: an engaged tank keeps fighting - it is never dragged
 		// off mid-duel (SPEC 2026-12-29 R3). A tank whose target died has an
-		// illegal TarCom: it falls through and rejoins the group on rushTgt.
+		// illegal TarCom: it falls through and rejoins the group on rushDest.
 		if (u->Mission == MISSION_ATTACK && Target_Legal(u->TarCom)) continue;
+		// AIBoost 02.01 R4: already attack-moving to the common destination -
+		// leave it alone (no per-tick churn; the targets it acquired en route
+		// stay). A changed rushTgt means a changed rushDest and the order is
+		// re-issued below.
+		if (u->AttackMove && u->RememberedNavCom == rushDest) continue;
 
-		if (rushTgt != TARGET_NONE) {
-			if (u->Mission != MISSION_ATTACK || u->TarCom != rushTgt) {
-				u->Assign_Target(rushTgt);
-				u->Assign_Mission(MISSION_ATTACK);
-			}
+		if (Rule.AttackMoveCommandAllowed) {
+			// One common destination for the whole wave: rush target's cell,
+			// or the waypoint when there is no target yet (mass on the move).
+			StratAttackMove(u, rushDest);
 		} else {
-			// No target yet: mass at the waypoint instead of standing idle.
-			if (u->Mission != MISSION_MOVE || u->NavCom != waypointTgt) {
-				u->Assign_Destination(waypointTgt);
+			// Rule off: fall back to a plain shared-destination MOVE - still
+			// no per-tank firing-cell fan-out.
+			if (u->Mission != MISSION_MOVE || u->NavCom != rushDest) {
+				u->ResetAttackMove(0);
+				u->Assign_Destination(rushDest);
 				u->Assign_Mission(MISSION_MOVE);
 			}
 		}
