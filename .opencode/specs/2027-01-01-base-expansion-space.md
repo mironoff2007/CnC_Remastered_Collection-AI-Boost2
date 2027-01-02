@@ -290,3 +290,61 @@ Fix (relax the 26.12 rule ONLY for the cramped-base episode, module-state based)
 
 Build Release|Win32 0 errors; DLL deployed, SHA256 E8ADA9A0... verified on both
 copies.
+
+---
+
+## 11. FIX-7 (02.01 17:24-17:33 session): tanks and ore trucks jammed in the base
+
+User: "бот застревает на базе танками и ore track блокируют друг друга". Session
+log (map 96x96, 65% tiberium, map SCM119EA.INI): 17:24:47-17:33:45, houses 13/14/15,
+9 HARV built (FIX-6 works), `TankRush: holding the wave - 19/4 tanks ready (18
+engaged, 1 reserve, reserve held - no lone feeds)`, 3896 `TankTarCom` retargets,
+no "refused placement"/"would plug" (FIX-5 gate held - no building plugged the
+exit). Root causes found in the order code (LLMStrategist.cpp):
+
+1. **Reserve held on the CONYARD CELL in the middle of the base.**
+   `StratOrderTankRush` hold branch set `holdTgt = StratGetHouseBaseCell(house)` =
+   conyard centre, and `StratOrderDefend` did the same (`baseTarget`). All reserve
+   tanks converged on one cell inside the cramped base (passages + refinery lane),
+   blocking each other and the harvesters.
+2. **NavCom churn + ArchiveTarget ping-pong.** The hold branch re-issued
+   `Assign_Destination(holdTgt)` on every ~3 s directive tick (after arrival the
+   engine clears NavCom, so the `NavCom == holdTgt` skip stopped matching), and it
+   never pinned `ArchiveTarget`: `Mission_Guard_Area` books the cell the unit stood
+   on when the mission first ran (factory apron). Once at the conyard the tank was
+   farther from its archive target than `Threat_Range/2` and walked straight back,
+   then was ordered to the conyard again - an endless shuttle through the base
+   lanes right through the harvesters.
+3. **Harvester guards chased the truck.** `StratUpdateHarvesterGuards` sent every
+   guard to `firstHarv->Center_Coord()` on `MISSION_MOVE`, re-issued every 90
+   frames (the harvester's pixel coordinate changes constantly), so up to 3 tanks
+   per house followed the truck into the base lanes, onto the refinery apron and
+   into its path.
+
+Fix (all in LLMStrategist.cpp, module statics only, HouseClass layout frozen):
+
+1. **Outside-base assembly plan.** `StratBuildAssemblyPlan`: picks the best open
+   ground cell 3..10 cells from the conyard on the enemy-facing side, 5x5 window
+   free of buildings, terrain-passable to tracks, connected to the base over land
+   (`StratLandPathExists`), preferably off tiberium; builds up to 16 parking slots
+   in a 5x5 window around it (3x3 building-free). Deterministic terrain-only
+   checks (own tanks do not invalidate it).
+2. **`StratOrderHoldAtAssembly(u, plan, slotUsed, baseX, baseY)`**: assigns the
+   nearest free slot (or the slot the tank already stands on), pins
+   `ArchiveTarget = slot` and `MISSION_GUARD_AREA`; a tank already parked on its
+   slot with no NavCom is left alone (no churn). Used by the TankRush hold branch
+   and by `StratOrderDefend` (both now spread over slots outside the base).
+   Fallback without a plan: old hold cell, ArchiveTarget still pinned.
+3. **Harvester guards hold a fixed post, not the truck.** Near the base (harvester
+   within 8 cells of the conyard or in a base zone): the guard holds on its
+   assembly slot outside the base (never the refinery apron / passages). Out on
+   the ore field: a fixed clear cell 2-3 cells off the truck (preferring the one
+   nearest the guard), kept while the truck works the same patch
+   (`g_HarvGuardPost[HOUSE_COUNT][3]`, hysteresis radius 6). Orders use
+   `MISSION_GUARD_AREA` + `ArchiveTarget = post`; the guard still shoots threats
+   in weapon range.
+4. **Diagnostics**: `TankRush: house=%d reserve assembly outside base at (%d,%d),
+   %d parking slots (conyard at (%d,%d))` (30 s per house).
+
+Build Release|Win32 0 errors; DLL deployed, SHA256 8E5CF8F1... (1,607,680 bytes)
+verified on both copies (PDB too).

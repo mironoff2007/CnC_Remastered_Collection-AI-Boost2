@@ -1614,6 +1614,217 @@ static int StratUnitSide(HouseClass* house, UnitClass* u)
 	return StratCellSide(house, Cell_X(c), Cell_Y(c));
 }
 
+//----------------------------------------------------------------------------
+// AIBoost 02.01 (SPEC 2027-01-01 FIX-7, user: "бот застревает на базе танками
+// и ore track блокируют друг друга"): the tank-wave reserve used to hold ON
+// THE CONYARD CELL in the middle of the base (StratGetHouseBaseCell), and the
+// hold branch re-issued Assign_Destination(holdTgt) on every ~3 s directive
+// tick (after arrival the engine clears NavCom, so the `NavCom == holdTgt`
+// skip stopped matching) WITHOUT pinning ArchiveTarget - Mission_Guard_Area
+// books the cell the unit happened to be standing on when the mission first
+// ran (the factory apron), so once the tank arrived at the conyard it found
+// itself farther from its "home" than Threat_Range/2 and walked straight back,
+// then was ordered to the conyard again: an endless shuttle through the base
+// lanes. The reserve tanks meanwhile parked on the SAME conyard cell, right in
+// the middle of the cramped base, plugging the passages and the refinery lane
+// so the harvesters (ore trucks) could not get through - the two jammed each
+// other. Fix:
+//   1. The reserve masses on OPEN GROUND OUTSIDE the building cluster, on the
+//      enemy-facing side of the base, on DISTINCT parking slots spread over a
+//      5x5 window around one assembly cell (no pile-up on a single cell).
+//   2. ArchiveTarget is pinned to the slot: GUARD_AREA scans and returns to
+//      the slot itself, not to wherever the unit was first ordered.
+//   3. A tank already parked on its slot is left alone (no NavCom churn).
+//----------------------------------------------------------------------------
+#define STRAT_ASSEMBLY_SLOTS 16
+
+struct StratAssemblyPlan {
+	bool valid;
+	int cx, cy;
+	CELL slot[STRAT_ASSEMBLY_SLOTS];
+	int slotCount;
+};
+
+// Clear ground for a parked tank: in bounds, terrain-passable to tracks
+// (ignorevehicles=true keeps our own tanks from invalidating the plan - the
+// slot assignment owns overlap), at least `clear` cells away from every
+// building footprint (clear=2 -> a 5x5 window free of buildings).
+static bool StratCellOpenForParking(int x, int y, int clear)
+{
+	if (!StratCellInBounds(x, y)) return false;
+	if (!Map[XY_Cell(x, y)].Is_Clear_To_Move(SPEED_TRACK, true, true)) return false;
+	for (int dy = -clear; dy <= clear; dy++) {
+		for (int dx = -clear; dx <= clear; dx++) {
+			if (!StratCellInBounds(x + dx, y + dy)) return false;
+			if (Map[XY_Cell(x + dx, y + dy)].Cell_Building() != NULL) return false;
+		}
+	}
+	return true;
+}
+
+// Build the reserve assembly plan: the best open-ground cell outside the base
+// buildings (enemy-facing side, 3..10 cells from the conyard, connected to the
+// base over land), plus up to 16 clear parking slots in a 5x5 window around it.
+static void StratBuildAssemblyPlan(HouseClass* house, HouseClass* enemy, StratAssemblyPlan& plan)
+{
+	plan.valid = false;
+	plan.cx = 0;
+	plan.cy = 0;
+	plan.slotCount = 0;
+	if (house == NULL) return;
+	int hx = 0, hy = 0;
+	if (!StratGetHouseBaseCell(house, hx, hy)) return;
+	int ex = hx, ey = hy;
+	if (enemy != NULL) StratGetHouseBaseCell(enemy, ex, ey);
+	int dirX = (ex > hx) ? 1 : ((ex < hx) ? -1 : 0);
+	int dirY = (ey > hy) ? 1 : ((ey < hy) ? -1 : 0);
+
+	// Keep the 6 best-scoring candidates, then take the first one the land
+	// path connects to the base (a cliff pocket must not win).
+	enum { SEARCH = 11, CANDIDATES = 6 };
+	int topScore[CANDIDATES] = { -1000000, -1000000, -1000000, -1000000, -1000000, -1000000 };
+	CELL topCell[CANDIDATES] = { 0, 0, 0, 0, 0, 0 };
+	int topN = 0;
+	for (int y = hy - SEARCH; y <= hy + SEARCH; y++) {
+		for (int x = hx - SEARCH; x <= hx + SEARCH; x++) {
+			int dist = StratCellGridDist(x, y, hx, hy);
+			if (dist < 3 || dist > SEARCH - 1) continue;
+			if (!StratCellOpenForParking(x, y, 2)) continue;
+			int align = (x - hx) * dirX + (y - hy) * dirY;
+			int score = align * 4 - abs(dist - 6) * 3;
+			if (Map[XY_Cell(x, y)].Land_Type() == LAND_TIBERIUM) score -= 12;
+			if (topN < CANDIDATES || score > topScore[topN - 1]) {
+				int pos = (topN < CANDIDATES) ? topN++ : (CANDIDATES - 1);
+				while (pos > 0 && topScore[pos - 1] < score) {
+					topScore[pos] = topScore[pos - 1];
+					topCell[pos] = topCell[pos - 1];
+					pos--;
+				}
+				topScore[pos] = score;
+				topCell[pos] = XY_Cell(x, y);
+			}
+		}
+	}
+	int bx = 0, by = 0;
+	for (int k = 0; k < topN; k++) {
+		if (topCell[k] == 0) continue;
+		int cx = Cell_X(topCell[k]);
+		int cy = Cell_Y(topCell[k]);
+		if (StratLandPathExists(hx, hy, cx, cy)) { bx = cx; by = cy; break; }
+	}
+	if (bx == 0 && by == 0) return;
+
+	plan.valid = true;
+	plan.cx = bx;
+	plan.cy = by;
+	for (int radius = 0; radius <= 2 && plan.slotCount < STRAT_ASSEMBLY_SLOTS; radius++) {
+		for (int oy = -radius; oy <= radius && plan.slotCount < STRAT_ASSEMBLY_SLOTS; oy++) {
+			for (int ox = -radius; ox <= radius && plan.slotCount < STRAT_ASSEMBLY_SLOTS; ox++) {
+				int ring = abs(ox);
+				int oyAbs = abs(oy);
+				if (oyAbs > ring) ring = oyAbs;
+				if (ring != radius) continue;
+				int x = bx + ox;
+				int y = by + oy;
+				if (!StratCellOpenForParking(x, y, 1)) continue;
+				plan.slot[plan.slotCount++] = XY_Cell(x, y);
+			}
+		}
+	}
+	if (plan.slotCount == 0) plan.valid = false;
+}
+
+// Order one reserve tank to its parking slot in the assembly area: nearest
+// free slot (preferring the slot it already stands on), ArchiveTarget pinned
+// to the slot, GUARD_AREA. A tank already parked on its slot is left alone so
+// the directive tick does not churn it. `slotUsed` is per-call scratch.
+static void StratOrderHoldAtAssembly(UnitClass* u, StratAssemblyPlan const& plan,
+	bool* slotUsed, int baseX, int baseY)
+{
+	if (u == NULL) return;
+	CELL uc = Coord_Cell(u->Center_Coord());
+	int ux = Cell_X(uc), uy = Cell_Y(uc);
+	int slotIdx = -1;
+	if (plan.valid && plan.slotCount > 0) {
+		for (int s = 0; s < plan.slotCount; s++) {
+			CELL sc = plan.slot[s];
+			if (StratCellGridDist(ux, uy, Cell_X(sc), Cell_Y(sc)) <= 1) { slotIdx = s; break; }
+		}
+		if (slotIdx < 0) {
+			int bestD = 9999;
+			for (int s = 0; s < plan.slotCount; s++) {
+				if (slotUsed[s]) continue;
+				CELL sc = plan.slot[s];
+				int d = StratCellGridDist(ux, uy, Cell_X(sc), Cell_Y(sc));
+				if (d < bestD) { bestD = d; slotIdx = s; }
+			}
+		}
+		if (slotIdx < 0) {
+			int bestD = 9999;
+			for (int s = 0; s < plan.slotCount; s++) {
+				CELL sc = plan.slot[s];
+				int d = StratCellGridDist(ux, uy, Cell_X(sc), Cell_Y(sc));
+				if (d < bestD) { bestD = d; slotIdx = s; }
+			}
+		}
+	}
+	if (slotIdx >= 0) {
+		slotUsed[slotIdx] = true;
+		CELL sc = plan.slot[slotIdx];
+		TARGET slotTgt = ::As_Target(sc);
+		bool atSlot = (StratCellGridDist(ux, uy, Cell_X(sc), Cell_Y(sc)) <= 1);
+		if (u->Mission == MISSION_GUARD_AREA && u->NavCom == slotTgt) {
+			if (u->ArchiveTarget != slotTgt) u->ArchiveTarget = slotTgt;
+			return;
+		}
+		if (atSlot && u->Mission == MISSION_GUARD_AREA && !Target_Legal(u->NavCom)) {
+			if (u->ArchiveTarget != slotTgt) u->ArchiveTarget = slotTgt;
+			return;
+		}
+		u->Assign_Destination(slotTgt);
+		u->ArchiveTarget = slotTgt;
+		if (u->Mission != MISSION_GUARD_AREA) u->Assign_Mission(MISSION_GUARD_AREA);
+		return;
+	}
+	// No plan (base not placed / no open ground found): old hold cell, but
+	// with ArchiveTarget pinned so the guard stops shuttling back.
+	TARGET holdTgt = ::As_Target(XY_Cell(baseX, baseY));
+	if (u->Mission == MISSION_GUARD_AREA && u->NavCom == holdTgt) {
+		if (u->ArchiveTarget != holdTgt) u->ArchiveTarget = holdTgt;
+		return;
+	}
+	u->Assign_Destination(holdTgt);
+	u->ArchiveTarget = holdTgt;
+	if (u->Mission != MISSION_GUARD_AREA) u->Assign_Mission(MISSION_GUARD_AREA);
+}
+
+// Nearest clear ground cell 2..3 cells off the harvester (guard post on the
+// ore field); prefers the cell closest to the guard so it never crosses the
+// truck. Returns 0 when nothing is clear.
+static CELL StratFindGuardPostCell(int hx, int hy, int fromX, int fromY)
+{
+	for (int radius = 2; radius <= 3; radius++) {
+		CELL best = 0;
+		int bestD = 9999;
+		for (int oy = -radius; oy <= radius; oy++) {
+			for (int ox = -radius; ox <= radius; ox++) {
+				int ax = abs(ox), ay = abs(oy);
+				int r = (ax > ay) ? ax : ay;
+				if (r != radius) continue;
+				int x = hx + ox, y = hy + oy;
+				if (!StratCellInBounds(x, y)) continue;
+				CELL c = XY_Cell(x, y);
+				if (!Map[c].Is_Clear_To_Move(SPEED_TRACK, true, true)) continue;
+				if (Map[c].Cell_Building() != NULL) continue;
+				int d = StratCellGridDist(x, y, fromX, fromY);
+				if (d < bestD) { bestD = d; best = c; }
+			}
+		}
+		if (best != 0) return best;
+	}
+	return 0;
+}
+
 // AIBoost 30.12 (SPEC 2026-12-29 R3): the sticky attack side, per match -
 // latched by StratOrderTankRush on the first rush directive, reset by
 // LLMStrategist_NewMatch. Declared up here because NewMatch (above) resets it.
@@ -3687,6 +3898,10 @@ static void StratOrderInfantryAttackTarget(InfantryClass* inf, TARGET target, bo
 // are released and rejoin the wave.
 //----------------------------------------------------------------------------
 static UnitClass* g_HarvGuard[HOUSE_COUNT][3];
+// AIBoost 02.01 (SPEC 2027-01-01 FIX-7): last guard post cell per guard slot
+// (hysteresis for the ore-field post - the guard holds a fired spot while
+// the truck works the same patch instead of re-chasing its moving coordinate).
+static CELL g_HarvGuardPost[HOUSE_COUNT][3];
 
 static bool StratIsHarvGuard(HouseClass* house, UnitClass* u)
 {
@@ -3789,8 +4004,25 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 	}
 	bool underThreat = (threat != NULL && bestDist <= 15);
 
-	// Order the guards: shoot the threat, otherwise post up on the harvester.
-	COORDINATE postCoord = hc;
+	// Order the guards: shoot the threat, otherwise post up NEAR the harvester
+	// - never ON it. AIBoost 02.01 (SPEC 2027-01-01 FIX-7, user: "танки и ore
+	// track блокируют друг друга"): the old branch sent every guard to
+	// firstHarv->Center_Coord() on MISSION_MOVE, re-issued every 1.5 s (the
+	// harvester's pixel coordinate changes constantly), so up to 3 tanks per
+	// house chased the truck into the base lanes, onto the refinery apron and
+	// into its path. Now the guard holds a FIXED clear post (GUARD_AREA +
+	// ArchiveTarget pinned at the post - it still shoots any threat in weapon
+	// range): outside the base in the assembly area while the truck is docked /
+	// inside the base, or 2-3 cells off the truck out on the ore field.
+	StratAssemblyPlan guardPlan;
+	StratBuildAssemblyPlan(house, StratFindEnemyHouse(house), guardPlan);
+	int baseX = 0, baseY = 0;
+	bool haveBase = StratGetHouseBaseCell(house, baseX, baseY);
+	CELL harvCell = Coord_Cell(firstHarv->Center_Coord());
+	int hcx = Cell_X(harvCell), hcy = Cell_Y(harvCell);
+	bool harvNearBase = haveBase &&
+		(StratCellGridDist(hcx, hcy, baseX, baseY) <= 8 ||
+		 house->Which_Zone(harvCell) != ZONE_NONE);
 	for (int k = 0; k < slots; k++) {
 		UnitClass* g = g_HarvGuard[id][k];
 		if (g == NULL) continue;
@@ -3808,12 +4040,45 @@ static void StratUpdateHarvesterGuards(HouseClass* house)
 				g->Assign_Target(tt);
 				g->Assign_Mission(MISSION_ATTACK);
 			}
-		} else {
-			if (g->Mission != MISSION_MOVE || g->NavCom != ::As_Target(postCoord)) {
-				g->Assign_Destination(::As_Target(postCoord));
-				g->Assign_Mission(MISSION_MOVE);
-			}
+			continue;
 		}
+		CELL post = 0;
+		if (harvNearBase) {
+			// Truck docked / inside the base: the guard must NOT follow it onto
+			// the refinery apron or into the passages - it holds in the outside
+			// assembly area (or on its current cell if no plan exists).
+			if (guardPlan.valid) post = guardPlan.slot[k % guardPlan.slotCount];
+			else post = Coord_Cell(g->Center_Coord());
+		} else {
+			// Out on the ore field: keep the previous post while the truck works
+			// the same patch (hysteresis), otherwise pick a fresh one.
+			CELL prev = g_HarvGuardPost[id][k];
+			if (prev != 0 &&
+				StratCellGridDist(hcx, hcy, Cell_X(prev), Cell_Y(prev)) <= 6 &&
+				StratCellOpenForParking(Cell_X(prev), Cell_Y(prev), 0)) {
+				post = prev;
+			} else {
+				CELL gc = Coord_Cell(g->Center_Coord());
+				post = StratFindGuardPostCell(hcx, hcy, Cell_X(gc), Cell_Y(gc));
+			}
+			if (post == 0) post = Coord_Cell(g->Center_Coord());
+		}
+		g_HarvGuardPost[id][k] = post;
+		TARGET postTgt = ::As_Target(post);
+		CELL gc2 = Coord_Cell(g->Center_Coord());
+		int gx = Cell_X(gc2), gy = Cell_Y(gc2);
+		bool atPost = (StratCellGridDist(gx, gy, Cell_X(post), Cell_Y(post)) <= 1);
+		if (g->Mission == MISSION_GUARD_AREA && g->NavCom == postTgt) {
+			if (g->ArchiveTarget != postTgt) g->ArchiveTarget = postTgt;
+			continue;
+		}
+		if (atPost && g->Mission == MISSION_GUARD_AREA && !Target_Legal(g->NavCom)) {
+			if (g->ArchiveTarget != postTgt) g->ArchiveTarget = postTgt;
+			continue;
+		}
+		g->Assign_Destination(postTgt);
+		g->ArchiveTarget = postTgt;
+		if (g->Mission != MISSION_GUARD_AREA) g->Assign_Mission(MISSION_GUARD_AREA);
 	}
 }
 
@@ -4569,6 +4834,12 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 		if (StratGetHouseBaseCell(house, hx, hy)) {
 			holdTgt = ::As_Target(XY_Cell(hx, hy));
 		}
+		// AIBoost 02.01 (SPEC 2027-01-01 FIX-7): mass the reserve OUTSIDE the
+		// base on spread parking slots - never on the conyard cell in the middle
+		// of the base (see the helper block above).
+		StratAssemblyPlan plan;
+		StratBuildAssemblyPlan(house, enemy, plan);
+		bool slotUsed[STRAT_ASSEMBLY_SLOTS] = {};
 		int across = 0;
 		for (int i = 0; i < Units.Count(); i++) {
 			UnitClass* u = Units.Ptr(i);
@@ -4623,10 +4894,8 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 				continue;
 			}
 			if (holdTgt != TARGET_NONE) {
-				if (u->Mission == MISSION_GUARD_AREA && u->NavCom == holdTgt) continue;
-				u->Assign_Destination(holdTgt);
-			}
-			if (u->Mission != MISSION_GUARD_AREA) {
+				StratOrderHoldAtAssembly(u, plan, slotUsed, hx, hy);
+			} else if (u->Mission != MISSION_GUARD_AREA) {
 				u->Assign_Mission(MISSION_GUARD_AREA);
 			}
 		}
@@ -4637,6 +4906,15 @@ static void StratOrderTankRush(HouseClass* house, HouseClass* enemy, const Strat
 			StratLogInfo("TankRush: house=%d holding the wave - %d/%d tanks ready (%d engaged, %d reserve%s)",
 				(int)house->ID, readyCount, waveMin, engagedCount, reserveCount,
 				reserveHold ? ", reserve held - no lone feeds" : "");
+		}
+		if (plan.valid) {
+			static ULONG lastPlanLogMs[HOUSE_COUNT] = {};
+			int hid = house->ID;
+			if (hid >= 0 && hid < (int)HOUSE_COUNT && (long)(nowMs - lastPlanLogMs[hid]) >= 30000L) {
+				lastPlanLogMs[hid] = nowMs;
+				StratLogInfo("TankRush: house=%d reserve assembly outside base at (%d,%d), %d parking slots (conyard at (%d,%d))",
+					hid, plan.cx, plan.cy, plan.slotCount, hx, hy);
+			}
 		}
 		if (across > 0) {
 			static ULONG lastAcrossLogMs = 0;
@@ -8791,7 +9069,12 @@ static void StratOrderDefend(HouseClass* house, HouseClass* enemy)
 		}
 	}
 	TARGET threatTarget = (threatUnit != NULL) ? threatUnit->As_Target() : TARGET_NONE;
-	TARGET baseTarget = ::As_Target(XY_Cell(bx, by));
+	// AIBoost 02.01 (SPEC 2027-01-01 FIX-7): home guards hold on the spread
+	// assembly slots outside the base, not on the conyard cell (same jam fix
+	// as the tank-wave reserve - StratOrderHoldAtAssembly).
+	StratAssemblyPlan plan;
+	StratBuildAssemblyPlan(house, enemy, plan);
+	bool slotUsed[STRAT_ASSEMBLY_SLOTS] = {};
 	// AIBoost 30.12 (SPEC 2026-12-29 R2): under DEFEND the home-guard sweep must
 	// not recall units that already crossed the water barrier - they keep
 	// fighting, or get the priority target (enemy base) when idle. The 28.12
@@ -8825,9 +9108,7 @@ static void StratOrderDefend(HouseClass* house, HouseClass* enemy)
 				}
 				continue;
 			}
-			if (u->Mission == MISSION_GUARD_AREA && u->NavCom == baseTarget) continue;
-			u->Assign_Destination(baseTarget);
-			u->Assign_Mission(MISSION_GUARD_AREA);
+			StratOrderHoldAtAssembly(u, plan, slotUsed, bx, by);
 		}
 	}
 }
