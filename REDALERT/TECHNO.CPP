@@ -131,6 +131,7 @@
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #include	"function.h"
+#include	"LLMStrategist.h"	// AIBoost 02.01: TankTarCom diagnostic hook (see LLMStrategist.h)
 
 //#include "CFEDEBUG.H"
 #include <math.h> // for ceil()
@@ -3386,6 +3387,7 @@ void TechnoClass::Assign_Target(TARGET target)
 	assert(IsActive);
 
 	if (target == TarCom) return;
+	TARGET oldTarCom = TarCom;	// AIBoost 02.01: diagnostic trace below
 
 	if (!Target_Legal(target)) {
 		target = TARGET_NONE;
@@ -3412,6 +3414,12 @@ void TechnoClass::Assign_Target(TARGET target)
 	**	Set the unit's targeting computer.
 	*/
 	TarCom = target;
+
+	// AIBoost 02.01 (user asked for logs of the player tanks to compare with
+	// the bot rotation): trace every TarCom change of a tank. Units land here
+	// (UnitClass has no Assign_Target override; infantry / buildings / bullets
+	// override it). Pure diagnostics, no behaviour is changed.
+	LLMStrategist_TraceTankTarget(this, oldTarCom, target);
 }
 
 

@@ -532,6 +532,43 @@ static void StratLogInfo(const char* fmt, ...)
 	LLMStrategy_Log(buf);
 }
 
+//----------------------------------------------------------------------------
+// AIBoost 02.01 (user: "добавь логи моих танков, посмотришь как у игрока то
+// работает"): diagnostic trace of EVERY TarCom change of a tank, hooked from
+// TechnoClass::Assign_Target (TECHNO.CPP:3384 - the single choke point:
+// UnitClass has no Assign_Target override; infantry / buildings / bullets do
+// override and never reach the base). It answers the two open questions of
+// the 02.01 match:
+//  * how the HUMAN player's tanks re-target (human=1) - the visible baseline
+//    the bot rotation (LLMStrategist_UnitMicroTick) has to imitate;
+//  * who overwrites the bot tanks' TarCom between our switches (human=0):
+//    the UnitMicro log showed old target IDs that do NOT chain - our "new"
+//    target is already gone by the next tick - so an external writer
+//    re-assigns it; every write now lands here with old -> new + timestamp.
+// Only the three round-5 tank types are traced; ID=0 means TARGET_NONE
+// (target cleared / died). Pure diagnostics - no behaviour is changed.
+//----------------------------------------------------------------------------
+void LLMStrategist_TraceTankTarget(TechnoClass* obj, long oldTarget, long newTarget)
+{
+	if (obj == NULL) return;
+	if (obj->What_Am_I() != RTTI_UNIT) return;
+	HouseClass* h = StratHouseOf(obj);
+	if (h == NULL) return;
+	UnitClass* u = (UnitClass*)obj;
+	UnitType t = u->Class->Type;
+	if (t != UNIT_HTANK && t != UNIT_MTANK && t != UNIT_MTANK2) return;
+
+	ObjectClass* oldObj = ::As_Object((TARGET)oldTarget);
+	ObjectClass* newObj = ::As_Object((TARGET)newTarget);
+	StratLogInfo("TankTarCom: house=%d human=%d %s tank ID=%d TarCom ID=%d -> ID=%d",
+		(int)h->ID,
+		h->IsHuman ? 1 : 0,
+		(t == UNIT_HTANK) ? "Mammoth" : ((t == UNIT_MTANK) ? "Heavy" : "Medium"),
+		(int)u->ID,
+		(oldObj != NULL) ? oldObj->ID : 0,
+		(newObj != NULL) ? newObj->ID : 0);
+}
+
 // AIBoost 28.12 (user): transport boarding / unloading lifecycle lines go to
 // their OWN file (aiboost-transport.log, written by LLMStrategy_LogTransport)
 // instead of the interleaved action log / llm log, so the whole load -> fly ->

@@ -21,6 +21,7 @@ class HouseClass;
 class AircraftClass;
 class VesselClass;
 class UnitClass;
+class TechnoClass;
 
 //----------------------------------------------------------------------------
 // Composite snapshot handed from the game thread to the worker thread.
@@ -180,6 +181,14 @@ bool LLMStrategist_DropAdviceGround(HouseClass* house);
 // touched. Called from HouseClass::AI (!IsHuman, outside the Rule.AIUseLLM
 // gate) every tick; per-tank cadence and a 16-slot table cap internally.
 void LLMStrategist_UnitMicroTick(HouseClass* house);
+
+// AIBoost 02.01 (user: "добавь логи моих танков, посмотришь как у игрока то
+// работает"): diagnostic hook from TechnoClass::Assign_Target - logs EVERY
+// TarCom change of a tank (UNIT_HTANK / UNIT_MTANK / UNIT_MTANK2), human and
+// bot alike: `TankTarCom: house=%d human=%d %s tank ID=%d TarCom ID=%d ->
+// ID=%d` (ID=0 = TARGET_NONE). oldTarget / newTarget are TARGET (= long,
+// DEFINES.H:587). Pure diagnostics: no behaviour is changed.
+void LLMStrategist_TraceTankTarget(TechnoClass* obj, long oldTarget, long newTarget);
 
 // AIBoost 28.12.2026 (user: "ПОСТОЯННО ЗАГРУЖАЮТСЯ И РАЗГРУЖАЮТСЯ"): ownership
 // predicates for the amphibious op, consumed by the vanilla house AI
