@@ -243,6 +243,18 @@ struct AIBaseExpansionState {
 
 static AIBaseExpansionState g_AIBaseExpansion[HOUSE_COUNT];
 
+// AIBOOST 02.02 (user fix 4): chain walkway discipline + stall debounces.
+// g_BaseExpChainLastPick = cell of the last chain silo the walker picked, so the
+// next silo must step off it (a connected outward snake, "узкой проход дорожкой"),
+// never a cluster packing the pass mouth (02.01 13:49-13:52: 9-12 silos in a block).
+// g_BaseExpChainLastCount/NoProgressMs = chain-mode no-progress stall cap.
+// g_BaseExpNonStarvedStreak debounces transient non-starved scans so the 90 s
+// harvester-wait clock and the room-available reset survive oscillation.
+static CELL g_BaseExpChainLastPick[HOUSE_COUNT];
+static int  g_BaseExpChainLastCount[HOUSE_COUNT];
+static unsigned long g_BaseExpChainNoProgressMs[HOUSE_COUNT];
+static int  g_BaseExpNonStarvedStreak[HOUSE_COUNT];
+
 static AIBaseExpansionState & BaseExpState(int house)
 {
 	if (house < 0 || house >= HOUSE_COUNT) house = 0;
@@ -252,6 +264,10 @@ static AIBaseExpansionState & BaseExpState(int house)
 static void AI_BaseExpansion_ResetAll(void)
 {
 	memset(g_AIBaseExpansion, 0, sizeof(g_AIBaseExpansion));
+	memset(g_BaseExpChainLastPick, 0, sizeof(g_BaseExpChainLastPick));
+	memset(g_BaseExpChainLastCount, 0, sizeof(g_BaseExpChainLastCount));
+	memset(g_BaseExpChainNoProgressMs, 0, sizeof(g_BaseExpChainNoProgressMs));
+	memset(g_BaseExpNonStarvedStreak, 0, sizeof(g_BaseExpNonStarvedStreak));
 }
 
 extern bool RedrawOptionsMenu;
@@ -7761,14 +7777,38 @@ int HouseClass::AI_Building(void)
 			}
 			BuildingInProduction = false;
 		}
+		// AIBOOST 02.02 (user fix 4): time-based stall cap. House 15 (02.01
+		// 13:05-13:18) sat 13 min with BuildingInProduction=1 (barracks + infantry
+		// queue dead, credits=4, no decisions) because Has_Active_Factory_Product
+		// still saw a factory product, so the flag watchdog above never fired.
+		// 4 min of in-production without completion is never legitimate - force
+		// clear and unstick the building queue.
+		static unsigned long bprod_since[HOUSE_COUNT] = { 0 };
+		if (BuildingInProduction) {
+			if (bprod_since[(int)ID] == 0) {
+				bprod_since[(int)ID] = GetTickCount();
+			} else if ((long)(GetTickCount() - bprod_since[(int)ID]) > 240000) {
+				if (AILog.IsEnabled()) {
+					AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
+						"AI_Building watchdog: cleared stale BuildingInProduction (stuck > 240 s), house=%d", (int)ID);
+				}
+				BuildingInProduction = false;
+				bprod_since[(int)ID] = 0;
+			}
+		} else {
+			bprod_since[(int)ID] = 0;
+		}
 		if (!hasproducer) return(TICKS_PER_SECOND);
 
 		// Throttled trace (every 5 s) so a stalled building AI can be diagnosed from
 		// the action log instead of guessing which early return fired.
-		static unsigned long last_build_trace = 0;
+		// AIBOOST 02.02 (user fix 4): PER-HOUSE timestamp - the shared static let
+		// only one house (whichever won the 5 s window) reach the log at all (the
+		// 02.01 13:04-13:19 session: houses 14/15/16 had zero trace lines).
+		static unsigned long last_build_trace[HOUSE_COUNT] = { 0 };
 		unsigned long now_tick = GetTickCount();
-		if ((unsigned long)(now_tick - last_build_trace) >= 5000u) {
-			last_build_trace = now_tick;
+		if ((unsigned long)(now_tick - last_build_trace[(int)ID]) >= 5000u) {
+			last_build_trace[(int)ID] = now_tick;
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
 					"AI_Building trace: house=%d cur_buildings=%d credits=%ld producer=%d build_structure=%d building_in_prod=%d unit_in_prod=%d base_building=%d",
@@ -13461,6 +13501,12 @@ void HouseClass::Base_Expansion_Reset(char const * reason)
 			(int)ID, reason != NULL ? reason : "?", bst.ChainCount);
 	}
 	memset(&bst, 0, sizeof(bst));
+	// AIBOOST 02.02 (user fix 4): the walkway snake and the stall debounces belong
+	// to the ended episode; the next one starts fresh from the base doorstep.
+	g_BaseExpChainLastPick[(int)ID] = 0;
+	g_BaseExpChainLastCount[(int)ID] = 0;
+	g_BaseExpChainNoProgressMs[(int)ID] = 0;
+	g_BaseExpNonStarvedStreak[(int)ID] = 0;
 }
 
 
@@ -13637,8 +13683,38 @@ CELL HouseClass::Find_Base_Chain_Cell(StructType type) const
 		if (candcount < MAXCAND) candcount++;
 	}
 
+	// AIBOOST 02.02 (user fix 4): walkway discipline. The chain is a PATH through the
+	// narrow pass ("их смысл ставить чтобы узкой проход дорожкой пройти"), not a dump:
+	// every silo after the first must step off the previously picked cell (within
+	// 3 cells - a 2x2 silo anchor touches at distance 2, 3 leaves a walkable step) and
+	// get strictly closer to the goal. That turns the 02.01 13:49-13:52 9-12-silo
+	// clusters (which packed the pass and trapped the tanks/harvesters) into an
+	// outward snake. If no best-5 candidate satisfies the step, the chain waits (0)
+	// and the no-progress watchdog in AI_Base_Expansion fails over to the MCV.
+	CELL const lastpick = g_BaseExpChainLastPick[(int)ID];
+	int lastdist = -1;
+	if (lastpick != 0) {
+		lastdist = Distance(Cell_Coord(lastpick), goal);
+		int ldx = Cell_X(lastpick);
+		int ldy = Cell_Y(lastpick);
+		for (int i = 0; i < candcount; i++) {
+			int dx = Cell_X(candcell[i]) - ldx;
+			int dy = Cell_Y(candcell[i]) - ldy;
+			if (dx < 0) dx = -dx;
+			if (dy < 0) dy = -dy;
+			if (dx > 3 || dy > 3) continue;		// must step off the last silo
+			if (canddist[i] >= lastdist) continue;	// must get strictly closer
+			if (Base_Expansion_Route_Kept(candcell[i])) {
+				g_BaseExpChainLastPick[(int)ID] = candcell[i];
+				return(candcell[i]);
+			}
+		}
+		return(0);
+	}
+
 	for (int i = 0; i < candcount; i++) {
 		if (Base_Expansion_Route_Kept(candcell[i])) {
+			g_BaseExpChainLastPick[(int)ID] = candcell[i];
 			return(candcell[i]);
 		}
 	}
@@ -13919,6 +13995,7 @@ void HouseClass::AI_Base_Expansion(void)
 		}
 		bst.Starved = starved;
 		if (starved) {
+			g_BaseExpNonStarvedStreak[(int)ID] = 0;
 			if (bst.StarvedScans < 1000) bst.StarvedScans++;
 			// AIBOOST 01.02 (user fix 3): bound the harvester-clear wait - the
 			// 02.01 10:44-10:51 houses 14/15 sat 7+ min in "harvesters still
@@ -13927,8 +14004,16 @@ void HouseClass::AI_Base_Expansion(void)
 			// plateau alone never came. StarvedSinceMs caps the wait at 90 s.
 			if (bst.StarvedSinceMs == 0) bst.StarvedSinceMs = now;
 		} else {
-			bst.StarvedScans = 0;
-			bst.StarvedSinceMs = 0;
+			// AIBOOST 02.02 (user fix 4): debounce. A SINGLE transient non-starved
+			// scan must not wipe the 90 s clock nor trigger the room-available reset
+			// (house 16, 02.01 13:52-13:53: starved/cleared oscillation reset both
+			// every scan, the chain never launched and the house sat idle to the end).
+			// Only a sustained non-starved stretch (3 scans ~4.5 s) clears them.
+			if (g_BaseExpNonStarvedStreak[(int)ID] < 1000) g_BaseExpNonStarvedStreak[(int)ID]++;
+			if (g_BaseExpNonStarvedStreak[(int)ID] >= 3) {
+				bst.StarvedScans = 0;
+				bst.StarvedSinceMs = 0;
+			}
 		}
 		// AIBOOST 01.01 (user fix 2): track how much buildable land the zones offer.
 		// Harvesters mining ore deplete the overlay and RAISE this count, so a growing
@@ -14030,6 +14115,10 @@ void HouseClass::AI_Base_Expansion(void)
 			bst.ModeStartMs = now;
 			bst.ChainMaxPlants = 12;
 			bst.ChainStartDist = Distance(Center, bst.Goal);
+			// AIBOOST 02.02 (user fix 4): fresh snake + no-progress clock per attempt.
+			g_BaseExpChainLastPick[(int)ID] = 0;
+			g_BaseExpChainLastCount[(int)ID] = 0;
+			g_BaseExpChainNoProgressMs[(int)ID] = now;
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE,
 					"house %d: base expansion chain started (attempt %d, up to %d ore silos toward open area, goal=%d)",
@@ -14039,6 +14128,15 @@ void HouseClass::AI_Base_Expansion(void)
 		int curSilos = BQuantity[STRUCT_STORAGE];
 		bst.ChainCount = curSilos - bst.ChainStartSilos;
 		if (bst.ChainCount < 0) bst.ChainCount = 0;
+		// AIBOOST 02.02 (user fix 4): no-progress clock - house 16 (02.01 13:50:36-
+		// 13:51:42) ran a chain that placed NOTHING for 66 s (every outward candidate
+		// was the last connector) and then only escaped via a lucky reset. 45 s
+		// without a single silo landed = fail over to the MCV fallback instead.
+		if (bst.ChainCount != g_BaseExpChainLastCount[(int)ID]) {
+			g_BaseExpChainLastCount[(int)ID] = bst.ChainCount;
+			g_BaseExpChainNoProgressMs[(int)ID] = now;
+		}
+		bool noprog = (long)(now - g_BaseExpChainNoProgressMs[(int)ID]) >= 45000;
 		if (bst.LogTick == 0 || (long)(now - bst.LogTick) >= 15000) {
 			bst.LogTick = now;
 			if (AILog.IsEnabled()) {
@@ -14054,14 +14152,15 @@ void HouseClass::AI_Base_Expansion(void)
 		// of spending the whole 12-silo budget sealing ground.
 		bool stalled = bst.ChainCount >= 6
 			&& (long)Distance(Center, bst.Goal) * 10 >= (long)bst.ChainStartDist * 9;
-		if (stalled || bst.ChainCount >= bst.ChainMaxPlants || (long)(now - bst.ModeStartMs) > 360000) {
+		if (stalled || noprog || bst.ChainCount >= bst.ChainMaxPlants || (long)(now - bst.ModeStartMs) > 360000) {
 			bst.Failed = true;
 			bst.Active = false;
 			bst.ModeStartMs = now;
 			if (AILog.IsEnabled()) {
 				AILog.Log(AI_LOG_INFO, AI_MOD_HOUSE, "house %d: base expansion chain %s -> MCV fallback",
 					(int)ID,
-					stalled ? "stalled (no progress toward goal)"
+					noprog ? "no silo placed for 45 s"
+					: stalled ? "stalled (no progress toward goal)"
 					: bst.ChainCount >= bst.ChainMaxPlants ? "exhausted" : "timed out");
 			}
 			// fall through to MCV mode

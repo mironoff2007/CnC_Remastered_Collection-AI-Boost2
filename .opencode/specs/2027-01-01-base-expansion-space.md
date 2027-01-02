@@ -191,3 +191,46 @@ Files: HOUSE.CPP (state fields `StarvedSinceMs`/`ChainStartDist`, flood-fill sta
 relief gate, scan-block StarvedSinceMs + MCV hysteresis, chain-start bounded wait,
 stall detection), HOUSE.H (`Base_Expansion_Route_Kept` declaration). HouseClass layout
 still frozen (module statics only).
+
+---
+
+## 8. FIX-4 (02.02 13:49-13:53 session): snake chain, debounces, per-house trace, production stall cap
+
+User report (screenshots; no image input available - diagnosis log-based): "застревают
+танки и ортраки, база плотно застраивается, лишние silo и в проходе здания".
+Fresh session log 13:49-13:53 (live reproduction of the same bug):
+
+- House 17: 8 silos in 17 s (dist 566->252), 9th -> exhausted -> MCV fallback.
+- House 15: 9 silos in 17 s, 11 in 37 s (dist 479->186) - a CLUSTER, not a path.
+- House 14: 5 silos -> reset with silos_used=8.
+- House 16: chain started but silos=0/12 for 66 s (every outward candidate is the last
+  connector), then a lucky reset; after that a starved loop to the end of the log
+  (cleared oscillates 45-52, no plateau, and the 90 s cap never fired because transient
+  non-starved scans kept resetting `StarvedSinceMs`).
+- Trace lines only for house 13 (49): the shared function-local static `last_build_trace`
+  let one house win the 5 s window; houses 14-17 had zero trace.
+
+Fixes (module statics only, HouseClass layout still frozen):
+
+1. **Snake chain discipline.** `g_BaseExpChainLastPick[HOUSE_COUNT]`: every silo after
+   the first must step off the previously picked cell (Chebyshev distance <= 3 - a 2x2
+   anchor touches at 2, 3 leaves a walkable step) and get strictly closer to the goal;
+   otherwise `Find_Base_Chain_Cell` returns 0. The 9-12-silo clusters that packed the
+   pass (tanks/harvesters trapped behind them) become an outward snake - the "дорожка"
+   the user asked for. Cleared on reset and at chain start.
+2. **Chain no-progress cap.** `g_BaseExpChainLastCount`/`g_BaseExpChainNoProgressMs`:
+   45 s after chain start without a single silo landing -> MCV fallback ("no silo placed
+   for 45 s") instead of house 16's dead 66 s+ loop.
+3. **Starved debounce.** `g_BaseExpNonStarvedStreak[HOUSE_COUNT]`: a single transient
+   non-starved scan no longer clears `StarvedScans`/`StarvedSinceMs`; only 3 sustained
+   non-starved scans (~4.5 s) do. The 90 s harvester-wait cap and the room-available
+   reset now survive the oscillation that kept house 16 idle to the end of the game.
+4. **Per-house trace.** `last_build_trace[HOUSE_COUNT]` - every house emits its
+   `AI_Building trace` line every 5 s (diagnostics for the next session).
+5. **Production stall cap.** `bprod_since[HOUSE_COUNT]`: `BuildingInProduction` is
+   force-cleared after 240 s (house 15 02.01 13:05-13:18 sat 13 min with
+   building_in_prod=1, barracks + infantry queue dead; the flag watchdog never fired
+   because `Has_Active_Factory_Product` still saw a factory product).
+
+Build Release|Win32 0 errors; DLL deployed to the mod folder, SHA256 255A20E1...
+verified on both copies.
