@@ -170,19 +170,15 @@ int  LLMStrategist_DropAdvice(HouseClass* house);   // -1 / 0 / 1
 bool LLMStrategist_DropAdviceAir(HouseClass* house);
 bool LLMStrategist_DropAdviceGround(HouseClass* house);
 
-// SPEC 2027-01-01 (unit micro): tank fire micro-maneuver "click the ground,
-// shoot" - a HOUSE-LEVEL group order. When any stationary bot tank
-// (Heavy/Mammoth/Medium) with a legal object TarCom is delayed (FIRE_ROTATING /
-// FIRE_FACING), every eligible tank of the house gets the same tick's jitter:
-// 12-tick (~0.8 s) move-stop with a 1-2-cell step toward its own enemy, then
-// the whole group resumes in ONE tick (Assign_Target + MISSION_ATTACK) -> one
-// synchronized volley, like the human player's group maneuver. When >= 2
-// eligible stationary tanks exist, the house drills them on cooldown expiry
-// WITHOUT waiting for a delayed tank (periodic drill, round 4); a single tank
-// only drills when delayed. Move+Stop only
-// (no force-fire, no friendly fire); Arm (rearm) is never interrupted; ~6 s
-// house cooldown between volleys; slot cap 16. Called from HouseClass::AI
-// (!IsHuman, outside the Rule.AIUseLLM gate) every tick.
+// SPEC 2027-01-02 (fire-rate micro): periodic target rotation for bot tanks.
+// Every eligible tank (Heavy/Mammoth/Medium, MISSION_ATTACK with a legal
+// object TarCom, no Team / amphib / harv-guard) is given a DIFFERENT legal
+// enemy object target within its own primary weapon range every ~2 s
+// (round-robin), and its reload countdown is reset (Arm = 0) on the switch so
+// it fires at the new target sooner ("переключение цели должно ускорить
+// стрельбу за счет сброса перезарядки"). Movement / mission / NavCom are never
+// touched. Called from HouseClass::AI (!IsHuman, outside the Rule.AIUseLLM
+// gate) every tick; per-tank cadence and a 16-slot table cap internally.
 void LLMStrategist_UnitMicroTick(HouseClass* house);
 
 // AIBoost 28.12.2026 (user: "ПОСТОЯННО ЗАГРУЖАЮТСЯ И РАЗГРУЖАЮТСЯ"): ownership
